@@ -13,13 +13,15 @@ On one M5 Max laptop chip with 128 GB:
 
 Apple M5 Max, 128 GB; `unsloth/Qwen4-35B-A3B-GGUF`, `UD-Q8_K_XL`. The engine holds the file's BF16 matrices at Q8_0 unless marked BF16 (see [Exactness](#exactness)). Timings vary by 10–40% with other load on the machine; these are typical figures.
 
+The drafting figures were measured with the MTP drafter released with the model, one draft a pass. Qwen updated the drafter on 2026-12-07, and the download below now fetches that one; the default is now two drafts a pass for a conversation decoding alone. The tables have not been remeasured with it.
+
 ### One conversation
 
 | | this engine | llama.cpp (same GGUF, Metal) |
 |---|---|---|
 | Generation, no drafting, BF16 as in the file | **80 tok/s** | 68.5 tok/s |
 | Generation, no drafting, default (Q8_0) | **100 tok/s** | – |
-| Generation, MTP drafting (default) | **130–133 tok/s** | not measured |
+| Generation, MTP drafting, one draft a pass | **130–133 tok/s** | not measured |
 | Prompt reading, default | 1,350 tok/s at 4k, 1,180 at 64k | 2,040 tok/s (512 tokens) |
 | Prompt reading, `--fast-read` | 2,040–2,110 tok/s (prompts of 5–13k) | |
 
@@ -68,7 +70,7 @@ A separate run of six workers on the server's pool port measured about 207 tok/s
 
 Reading does still slow with context, to roughly half its short-context speed at 500k, because that scoring grows with length.
 
-**Drafting with the model's own MTP block.** It drafts one token, and the main model checks that draft along with the current token in a single two-token pass; 79–93% of drafts are kept. The server stops drafting above 3 concurrent requests, where checking drafts costs more than it saves.
+**Drafting with the model's own MTP block.** For a conversation decoding alone it drafts two tokens (`--draft` sets how many), and the main model checks them along with the current token in a single three-token pass. Several conversations together draft one each. With the original drafter and one draft, 79–93% were kept; the updated one is mainly better at the second and third. The server stops drafting above 3 concurrent requests, where checking drafts costs more than it saves.
 
 The [engine notes](qwen4/README.md) have every measurement with its conditions, and [MODEL.md](qwen4/MODEL.md) describes the architecture (hyper-connections, Gated DeltaNet, sparse attention, the n-gram table, MTP) as worked out from the GGUF and llama.cpp's implementation.
 

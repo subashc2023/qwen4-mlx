@@ -45,7 +45,7 @@ def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--kv", choices=["f16", "f32"], default="f16", help="key/value cache precision while decoding (default f16, as llama.cpp)")
     p.add_argument("--mtp", type=Path, default=None, help=f"the MTP drafter GGUF (default: the one in {DEFAULT_MTP_DIR}, if any)")
     p.add_argument("--no-mtp", action="store_true", help="decode without drafting")
-    p.add_argument("--draft", type=int, default=1, help="tokens the MTP block drafts per pass (default 1: the second is kept too rarely to pay)")
+    p.add_argument("--draft", type=int, default=2, help="tokens the MTP block drafts per pass while one conversation is decoding (default 2; several together draft one each)")
 
 
 def _resolve(args) -> None:
