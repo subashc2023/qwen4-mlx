@@ -1,0 +1,1144 @@
+"""`qwen4 serve`: an OpenAI-compatible HTTP server on 127.0.0.1 for Qwen4-35B-A3B.
+
+    POST /v1/chat/completions    messages, tools, stream, max_tokens, temperature, top_p, top_k, min_p, seed, reasoning_effort
+    GET  /v1/models, GET /health
+
+One thread owns MLX (the engine, on the main thread). HTTP threads validate and encode a request, hand it
+over as a `Job`, and read its events from the job's queue; a client that goes away sets `job.cancel`, and
+the engine stops that request at its next token or prompt chunk.
+
+Several requests at once. Up to `parallel` are in flight; the rest wait in arrival order. Their tokens are
+decoded together, each in its own lane of one pass (`step.advance`: the weights are read once for all of
+them, and each lane drafts with the MTP block), and a lane's logits are bit-identical to what it would get
+alone, so a seeded request gives the same answer however busy the server is. Prompts are read one chunk
+(2,048 tokens) at a time, the one with the least left to read first, and after each chunk the lanes decode
+for as long as the chunk took, so a long prompt slows the others down without stalling them.
+
+On demand (`--idle-unload MINUTES`). The server listens without the model; the first request loads it (requests
+wait in the App's inbox meanwhile), and once nothing has been in flight or waiting for that long the engine
+returns, and the model, its kept sessions and its traced steps are dropped until the next request. `/health`
+says which: "unloaded" or "unloading" (200), "loading" (503), "ready" (200). With `--cache-dir` the host's kept
+sessions are written to disk (`store.py`): as the model is dropped with `--cache-dir-on-unload`, else every
+prompt of `--cache-dir-min-tokens` or more past what is stored; a new prompt then takes the longest stored prefix.
+
+Guests (`--guest-port`). A second listener whose requests are guests': at most `--guest-parallel` in flight,
+admitted after any waiting host request, with a shelf of kept sessions of their own (never the host's, never
+on disk) that is emptied first when memory runs short. A second guest class
+(`--pool-port`, `--pool-parallel`) has its own limit and shelf, so a pool of workers (a coding agent's subagents)
+and the guests cannot take each other's slots; host requests still go before both.
+
+Prefix reuse. The linear-attention state cannot be rolled back, so a kept session is reused only when its
+tokens are a whole prefix of the new prompt: it is forked (arrays shared, copied on first write) and only
+the rest is ingested. Kept, least recently used out first, within a count and a byte budget:
+
+  * the session at the end of every prompt, before generation. A follow-up turn hits it: the client sends
+    the conversation back, which renders to the previous prompt plus the answer plus the new message;
+  * the session at the end of a turn, if rendering the turn as a client sends it back (reasoning_content,
+    content, tool_calls) gives exactly the tokens the session holds; then nothing is ingested twice.
+
+The wire format is the one the Pi coding agent speaks: reasoning streams as
+`reasoning_content`, tool calls arrive whole, and the final chunk carries llama.cpp-style `timings`.
+Images: `image_url` parts with a data: URL (PNG, JPEG, ...; nothing is fetched), when there is a vision encoder
+(--mmproj). An image takes one token per 32 x 32 pixels, at most --image-rows.
+
+Not implemented: n > 1, stop sequences, logprobs, response_format, penalties, video.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import gc
+import hashlib
+import hmac
+import json
+import os
+import queue
+import select
+import shutil
+import signal
+import socket
+import sys
+import threading
+import time
+import traceback
+import uuid
+from collections import OrderedDict
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+
+from .tokenizer import ChatEncoder, Qwen4Tokenizer, ResponseParser, normalize_effort
+
+MAX_CONTEXT = 1 << 20
+MAX_BODY = 64 << 20
+
+
+class BadRequest(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass
+class Sampling:
+    temperature: float
+    top_p: float
+    top_k: int
+    min_p: float
+
+
+# Qwen's recommended settings (generation_config.json and the model card), used for what a request leaves out
+SAMPLING_THINKING = Sampling(1.0, 0.95, 20, 0.0)
+SAMPLING_DIRECT = Sampling(0.7, 0.8, 20, 0.0)
+
+
+def sample(logits: mx.array, s: Sampling, key: mx.array) -> mx.array:
+    """One token from logits [vocab]: temperature, then top-k, top-p and min-p over what is left."""
+    if s.temperature <= 0:
+        return mx.argmax(logits)
+    lg = logits.astype(mx.float32) / s.temperature
+    idx = None
+    if 0 < s.top_k < lg.size:
+        idx = mx.argpartition(-lg, s.top_k - 1)[: s.top_k]
+        lg = lg[idx]
+    if s.top_p < 1.0 or s.min_p > 0.0:
+        order = mx.argsort(-lg)
+        sv = lg[order]
+        p = mx.softmax(sv)
+        keep = (mx.cumsum(p) - p) < s.top_p
+        if s.min_p > 0.0:
+            keep = keep & (p >= s.min_p * p[0])
+        pick = order[mx.random.categorical(mx.where(keep, sv, -mx.inf), key=key)]
+    else:
+        pick = mx.random.categorical(lg, key=key)
+    return idx[pick] if idx is not None else pick
+
+
+@dataclass
+class Picture:
+    """An image of a prompt: its rows are tokens at .. at + nx * ny - 1 (ids `model.image_ids(digest, nx * ny)`)."""
+
+    at: int
+    nx: int
+    ny: int
+    digest: bytes
+    pixels: np.ndarray  # uint8 [ny * 32, nx * 32, 3], as the encoder reads it
+
+
+class Job:
+    def __init__(self, tokens, sampling: Sampling, max_tokens: int, seed, thinking: bool, use_cache: bool, head: int = 0, guest: bool = False,
+                 pictures: list | None = None):
+        self.pictures = pictures or []
+        self.id = "chatcmpl-" + uuid.uuid4().hex[:24]
+        self.created = time.time()
+        self.tokens, self.sampling, self.max_tokens, self.seed = tokens, sampling, max_tokens, seed
+        self.head = head  # tokens of every message but the last (a prefix of `tokens`), 0 if none
+        self.thinking, self.use_cache, self.guest = thinking, use_cache, guest
+        self.out: queue.Queue = queue.Queue()
+        self.cancel = threading.Event()
+
+
+class Kept:
+    def __init__(self, kind, tokens, session, logits, nbytes):
+        self.kind, self.tokens, self.session, self.logits, self.nbytes = kind, tokens, session, logits, nbytes
+        self.own = max(0, nbytes - session.attn_nbytes())  # without the attention buffers, which kept sessions may share
+
+
+class Shelf:
+    """Kept sessions, least recently used first out."""
+
+    def __init__(self, max_entries: int, max_bytes: int):
+        self.items: OrderedDict[tuple, Kept] = OrderedDict()
+        self.max_entries, self.max_bytes = max_entries, max_bytes
+
+    def nbytes(self) -> int:
+        """Bytes held: each session's own states, and each set of attention buffers once (the kept sessions of one
+        conversation share theirs, which grow as it goes on)."""
+        shared: dict[int, int] = {}
+        for e in list(self.items.values()):
+            k = id(e.session.cache.shared)
+            shared[k] = max(shared.get(k, 0), e.nbytes - e.own, e.session.attn_nbytes())
+        return sum(e.own for e in list(self.items.values())) + sum(shared.values())
+
+    def best(self, tokens) -> Kept | None:
+        """The longest kept session whose tokens are a prefix of `tokens`."""
+        best = None
+        for e in self.items.values():
+            n = len(e.tokens)
+            if n <= len(tokens) and (best is None or n > len(best.tokens)) and tokens[:n] == e.tokens:
+                best = e
+        if best is not None:
+            self.items.move_to_end(tuple(best.tokens))
+        return best
+
+    def put(self, kind, tokens, session, logits) -> None:
+        key = tuple(tokens)
+        self.items.pop(key, None)
+        self.items[key] = Kept(kind, list(tokens), session, logits, session.nbytes())
+        # the one just put stays even if it alone is over the limit (a conversation past ~500k tokens is, at 16 GB:
+        # dropped, every turn of it would be read again from its start, minutes each); the memory limit still holds
+        while len(self.items) > 1 and (len(self.items) > self.max_entries or self.nbytes() > self.max_bytes):
+            self.items.popitem(last=False)
+
+    def evict_one(self) -> bool:
+        if not self.items:
+            return False
+        self.items.popitem(last=False)
+        return True
+
+
+def memory() -> dict:
+    return {"active": mx.get_active_memory(), "cache": mx.get_cache_memory(), "peak": mx.get_peak_memory()}
+
+
+def _key(tokens) -> str:
+    return hashlib.sha256(np.asarray(tokens, dtype=np.int32).tobytes()).hexdigest()[:32]
+
+
+class DiskCache:
+    """Kept sessions on disk (`store.save`), found again by their tokens after an unload or a restart.
+
+    Only files this class wrote are indexed, and so only those are ever evicted: named by the hash of their
+    tokens and marked in their header. Files of another model or cache form are left alone.
+    """
+
+    SUFFIX = ".qwen4"
+    MARK = "kept session"
+    RESERVE = 8 << 30  # free space to leave on the volume
+
+    def __init__(self, stepper, root, max_bytes: int, min_tokens: int, log=lambda s: None):
+        from . import store
+
+        self.store, self.stepper = store, stepper
+        self.root, self.max_bytes, self.min_tokens, self.log = Path(root), max_bytes, min_tokens, log
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.items: dict[str, list] = {}  # key -> [tokens (int32), bytes, last used]
+        skipped = 0
+        for p in self.root.glob("*" + self.SUFFIX + ".tmp*"):  # a write that was cut short
+            p.unlink(missing_ok=True)
+        for p in sorted(self.root.glob("*" + self.SUFFIX)):
+            key = p.name[: -len(self.SUFFIX)]
+            try:
+                info, tokens = store.peek(p)
+                store.check(stepper, info)
+            except (OSError, ValueError, KeyError):
+                skipped += 1
+                continue
+            t = np.asarray(tokens, dtype=np.int32)
+            if info["meta"].get("server") == self.MARK and _key(t) == key:
+                self.items[key] = [t, p.stat().st_size, p.stat().st_mtime]
+        self.log(f"cache dir {self.root}: {len(self.items)} sessions, {self.nbytes / 1e9:.2f} GB"
+                 + (f" ({skipped} files not usable with this model and cache form, left alone)" if skipped else ""))
+
+    @property
+    def nbytes(self) -> int:
+        return sum(v[1] for v in self.items.values())
+
+    def path(self, key: str) -> Path:
+        return self.root / (key + self.SUFFIX)
+
+    def best(self, tokens: np.ndarray, more_than: int = 0) -> str | None:
+        """Key of the longest stored whole prefix of `tokens`, if it beats what is in memory (`more_than` tokens) by
+        enough to pay for reading the file (about 100 tokens of reading per GB, and 32 at least)."""
+        best, n_best = None, more_than
+        for k, (t, size, _) in self.items.items():
+            n = len(t)
+            if n <= len(tokens) and n > n_best and n - more_than >= max(32, size // 10_000_000) and np.array_equal(t, tokens[:n]):
+                best, n_best = k, n
+        return best
+
+    def wants(self, tokens, nbytes: int) -> bool:
+        """Whether a session of these tokens is worth a file: long enough, and `min_tokens` past the nearest stored prefix."""
+        t = np.asarray(tokens, dtype=np.int32)
+        if len(t) < self.min_tokens or nbytes > self.max_bytes or _key(t) in self.items:
+            return False
+        near = max((len(x) for x, _, _ in self.items.values() if len(x) <= len(t) and np.array_equal(x, t[: len(x)])), default=0)
+        return len(t) - near >= self.min_tokens
+
+    def put(self, session, logits) -> bool:
+        t = np.asarray(session.cache.tokens, dtype=np.int32)
+        size = session.nbytes()
+        if shutil.disk_usage(self.root).free < size + self.RESERVE:
+            self.log(f"cache dir: not writing a {size / 1e9:.1f} GB session, the volume is nearly full")
+            return False
+        k = _key(t)
+        try:
+            done = self.store.save(session, self.path(k), meta={"server": self.MARK}, logits=logits)
+        except OSError as e:
+            self.log(f"cache dir: could not write a session: {e}")
+            return False
+        self.items[k] = [t, done["bytes"], time.time()]
+        while self.nbytes > self.max_bytes and len(self.items) > 1:
+            self._drop(min((x for x in self.items if x != k), key=lambda x: self.items[x][2]))
+        self.log(f"cache dir: wrote {len(t)} tokens, {done['bytes'] / 1e6:.0f} MB in {done['seconds']:.2f}s "
+                 f"({len(self.items)} sessions, {self.nbytes / 1e9:.2f} GB)")
+        return True
+
+    def _drop(self, key: str) -> None:
+        self.items.pop(key, None)
+        try:
+            self.path(key).unlink()
+        except OSError:
+            pass
+
+    def load(self, key: str):
+        """The stored session as `store.Loaded`, or None if the file has gone bad (it is then forgotten)."""
+        try:
+            got = self.store.load(self.stepper, self.path(key))
+        except (OSError, ValueError, KeyError) as e:
+            self.log(f"cache dir: dropping {key}: {e}")
+            self._drop(key)
+            return None
+        self.items[key][2] = time.time()
+        try:
+            os.utime(self.path(key))
+        except OSError:
+            pass
+        return got
+
+
+class Chooser:
+    """A request's token picker: its sampling settings and its own random key. Kept apart from the Stream so the
+    lane holding it does not hold the stream: that cycle (stream -> lane -> stream.choose -> stream) kept every
+    finished request's session in memory until a full collection, which a long-lived server seldom runs
+    (tests/qwen4_server_memory.py)."""
+
+    def __init__(self, sampling: Sampling, seed: int | None):
+        self.sampling = sampling
+        self.key = mx.random.key(seed if seed is not None else int.from_bytes(uuid.uuid4().bytes[:4], "little"))
+
+    def __call__(self, lg: mx.array) -> mx.array:
+        """A token from each row of lg [n, vocab], each with its own key."""
+        picks = []
+        for row in range(lg.shape[0]):
+            self.key, sub = mx.random.split(self.key)
+            picks.append(sample(lg[row], self.sampling, sub))
+        return mx.stack(picks)
+
+
+class Stream:
+    """A request in flight: its prompt being read (`at` tokens so far), then its tokens decoded in `lane`."""
+
+    def __init__(self, job: Job, sess, cached: int, how: str, cuts: list[int], logits):
+        self.job, self.sess, self.cached, self.how, self.cuts, self.logits = job, sess, cached, how, cuts, logits
+        self.at = cached
+        self.lane = None
+        self.parser = None
+        self.generated: list[int] = []
+        self.reasoning_n = 0
+        self.rounds = self.lanes_seen = 0  # decode rounds, and the lanes in them summed (for the average batch)
+        self.t_start = time.perf_counter()
+        self.queue_s = self.t_start - job.created
+        self.t_prompt = None
+        self.choose = Chooser(job.sampling, job.seed)
+
+
+class Engine:
+    def __init__(self, stepper, tok: Qwen4Tokenizer, inbox: queue.Queue, cache_entries: int = 16, cache_gb: float = 8.0, log=print,
+                 n_draft: int = 1, parallel: int = 4, memory_gb: float | None = None, guest_parallel: int | None = None, guest_cache_gb: float = 8.0, pool_parallel: int | None = None,
+                 cache_dir=None, cache_dir_gb: float = 64.0, cache_dir_min_tokens: int = 2048, cache_dir_on_unload: bool = False, mmproj=None):
+        from . import step
+
+        self.unload = threading.Event()  # set (POST /unload) to drop the model as soon as nothing is in flight or waiting
+        self.mmproj, self.vision = mmproj, None  # the vision encoder: loaded at the first image
+        self.rows: OrderedDict[bytes, mx.array] = OrderedDict()  # encoded images by digest, least recently used first out
+
+        self.step = step
+        self.n_draft, self.parallel = n_draft, max(1, parallel)
+        self.guest_parallel = guest_parallel  # most guest requests in flight (None: no guest port)
+        self.pool_parallel = pool_parallel  # most pool requests in flight (None: no pool port)
+        self.stepper, self.tok, self.inbox, self.log = stepper, tok, inbox, log
+        self.enc = ChatEncoder(tok)
+        self.shelf = Shelf(cache_entries, int(cache_gb * 2**30))
+        self.guest_shelf = Shelf(16, int(guest_cache_gb * 2**30))
+        self.pool_shelf = Shelf(16, int(guest_cache_gb * 2**30))  # job.guest == "pool"
+        self.disk = DiskCache(stepper, cache_dir, int(cache_dir_gb * 2**30), cache_dir_min_tokens, log) if cache_dir else None
+        self.disk_on_unload = cache_dir_on_unload
+        self.memory_limit = int(memory_gb * 2**30) if memory_gb else None
+        self.stopping = threading.Event()
+        self.nl = tok.encode("\n", special=True)
+        self.served = 0
+        self.waiting: list[Job] = []
+        self.streams: list[Stream] = []
+
+    HEAD_MIN = 1024  # keep the session before a prompt's last message when that saves at least this many tokens
+    ROWS_KEPT = 1 << 16  # image rows kept encoded (8 KB each): a conversation's images are read again whenever its prompt is
+
+    def _picture_rows(self, pic: Picture) -> mx.array:
+        """The vision encoder's rows for an image [nx * ny, d]."""
+        rows = self.rows.get(pic.digest)
+        if rows is None:
+            if self.vision is None:
+                from .vision import Vision
+
+                self.vision = Vision.from_gguf(self.mmproj)
+            t0 = time.perf_counter()
+            rows, nx, ny = self.vision.encode(self.vision.prepare(pic.pixels))
+            assert (nx, ny) == (pic.nx, pic.ny), ((nx, ny), (pic.nx, pic.ny))
+            self.log(f"image {pic.nx * 32}x{pic.ny * 32}: {nx * ny} rows encoded in {time.perf_counter() - t0:.2f}s")
+            self.rows[pic.digest] = rows
+            while len(self.rows) > 1 and sum(r.shape[0] for r in self.rows.values()) > self.ROWS_KEPT:
+                self.rows.popitem(last=False)
+        else:
+            self.rows.move_to_end(pic.digest)
+        return rows
+    # Lanes draft while at most this many decode together. Measured 2026-12-06 (M5 Max, 128 GB, 500-token replies,
+    # total tok/s at 1/2/4/6 lanes): drafting up to 6 lanes 104/137/159/157, never 91/126/164/181, up to 3 lanes
+    # 103/134/166/182 (and 192 at 8). A wide batch already fills the GPU, so checking drafts there costs more than
+    # it saves. QWEN4_DRAFT_LANES overrides it.
+    DRAFT_LANES = int(os.environ.get("QWEN4_DRAFT_LANES", 3))
+
+    @property
+    def health(self) -> dict:
+        reading = sum(st.lane is None for st in self.streams)
+        return {"in_flight": len(self.streams), "reading": reading, "decoding": len(self.streams) - reading, "parallel": self.parallel,
+                "waiting": len(self.waiting) + self.inbox.qsize(), "kept_sessions": len(self.shelf.items),
+                "kept_gb": round(self.shelf.nbytes() / 2**30, 2), "served": self.served, "memory_gb": round(mx.get_active_memory() / 2**30, 1),
+                "memory": {**memory(), "limit": self.memory_limit},
+                "disk": None if self.disk is None else {"sessions": len(self.disk.items), "bytes": self.disk.nbytes},
+                "guests": {"in_flight": self._guests_in_flight(), "waiting": sum(j.guest is True for j in self.waiting), "parallel": self.guest_parallel,
+                           "kept": len(self.guest_shelf.items), "kept_bytes": self.guest_shelf.nbytes()},
+                **({"pool": {"in_flight": self._guests_in_flight("pool"), "waiting": sum(j.guest == "pool" for j in self.waiting), "parallel": self.pool_parallel,
+                             "kept": len(self.pool_shelf.items), "kept_bytes": self.pool_shelf.nbytes()}} if self.pool_parallel is not None else {})}
+
+    def warm(self) -> None:
+        """Trace the steps requests need (1..parallel lanes, drafts and their checks, the two tokens that close a
+        turn) before the first one arrives."""
+        step = self.step
+        s = step.Session(self.stepper)
+        logits = s.prefill(self.tok.encode("Count from one to twenty: one, two, three,"))
+        for n in range(1, self.parallel + 1):
+            lanes = [step.Lane(s.fork(), lambda lg: mx.argmax(lg, axis=-1), self.n_draft) for _ in range(n)]
+            for ln in lanes:
+                ln.start(logits)
+            for _ in range(3):
+                step.advance(lanes)
+        s.step([self.tok.im_end] + self.nl)
+        mx.eval(s.step([self.tok.encode("!")[0]]))
+
+    # --- the loop ------------------------------------------------------------------------
+
+    def run(self, idle_exit: float | None = None) -> bool:
+        """Serve until stopped (-> False), or, given `idle_exit`, until nothing has been in flight or waiting for that
+        many seconds (-> True; a request that arrives after that stays in the inbox for the next engine)."""
+        busy = time.perf_counter()
+        while not self.stopping.is_set():
+            self._collect(block=not self.streams and not self.waiting)
+            self.waiting = [j for j in self.waiting if not j.cancel.is_set()]
+            if self.streams or self.waiting:
+                busy = time.perf_counter()
+            elif idle_exit is not None and (time.perf_counter() - busy >= idle_exit or self.unload.is_set()):
+                self.unload.clear()
+                return True
+            self._admit()
+            if not self.streams:
+                continue
+            budget = 0.0
+            for st in [st for st in self.streams if st.lane is None and st.job.cancel.is_set()]:
+                self._drop(st)
+            reading = [st for st in self.streams if st.lane is None]
+            if reading:
+                st = min(reading, key=lambda x: len(x.job.tokens) - x.at)
+                t0 = time.perf_counter()
+                self._guard(st, self._read, st)
+                budget = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            while True:  # decode for as long as the chunk took (one round when nothing is being read)
+                lanes = [st for st in self.streams if st.lane is not None]
+                if not lanes:
+                    break
+                self._round(lanes)
+                if time.perf_counter() - t0 >= budget:
+                    break
+            st = reading = lanes = None  # each holds streams, so sessions: not while waiting for the next request
+        for job in self.waiting + [st.job for st in self.streams]:
+            job.out.put(("error", 503, "the server is shutting down"))
+        self.waiting, self.streams = [], []
+        return False
+
+    def stop(self) -> None:
+        self.stopping.set()
+
+    def spill(self) -> tuple[int, int]:
+        """Write the host's kept sessions where a conversation stands to the cache dir: those no kept prompt snapshot
+        extends (the end of each conversation's last prompt, and of its last turn when that is `min_tokens` longer),
+        least recently used first. Returns (files written, bytes)."""
+        if self.disk is None:
+            return 0, 0
+        items = list(self.shelf.items.values())
+        prompts = [o for o in items if o.kind == "prompt"]
+        ends = [e for e in items if e.session.n_tokens == len(e.tokens)
+                and not any(len(o.tokens) > len(e.tokens) and o.tokens[: len(e.tokens)] == e.tokens for o in prompts)]
+        written = nbytes = 0
+        for e in ends:
+            if self.disk.wants(e.tokens, e.nbytes) and self.disk.put(e.session, e.logits):
+                written, nbytes = written + 1, nbytes + e.nbytes
+        return written, nbytes
+
+    def close(self) -> None:
+        """Let go of the model and every session, so that dropping the engine and the model frees their memory."""
+        self.shelf.items.clear()
+        self.guest_shelf.items.clear()
+        self.pool_shelf.items.clear()
+        self.streams, self.waiting = [], []
+        if self.stepper is not None:
+            self.stepper._fns.clear()  # its traced steps hold it (and so the model) through their closures
+        self.disk = self.stepper = None
+
+    def _collect(self, block: bool) -> None:
+        try:
+            self.waiting.append(self.inbox.get(timeout=0.5) if block else self.inbox.get_nowait())
+            while True:
+                self.waiting.append(self.inbox.get_nowait())
+        except queue.Empty:
+            pass
+
+    def _over(self) -> bool:
+        return self.memory_limit is not None and mx.get_active_memory() > self.memory_limit
+
+    def _room(self) -> bool:
+        """Drop kept sessions while memory is over the limit, the guests' first, least recently used first; True if under it."""
+        if self._over():
+            gc.collect()  # anything held only in a reference cycle first
+            mx.clear_cache()
+        while self._over() and (self.guest_shelf.items or self.pool_shelf.items or self.shelf.items):
+            next(s for s in (self.guest_shelf, self.pool_shelf, self.shelf) if s.items).evict_one()
+            mx.clear_cache()
+        return not self._over()
+
+    def _guests_in_flight(self, kind=True) -> int:
+        """Requests in flight of one guest class: True (the guest port) or "pool"."""
+        return sum(1 for st in self.streams if st.job.guest == kind)
+
+    def _next_waiting(self) -> Job | None:
+        """The request to start next: the first host request waiting, else the first guest's whose class (guest or
+        pool) has fewer than its limit in flight; a full class does not hold up the other."""
+        for i, job in enumerate(self.waiting):
+            if not job.guest:
+                return self.waiting.pop(i)
+        for i, job in enumerate(self.waiting):
+            limit = self.pool_parallel if job.guest == "pool" else self.guest_parallel
+            if limit is None or self._guests_in_flight(job.guest) < limit:
+                return self.waiting.pop(i)
+        return None
+
+    def _shelf(self, job: Job) -> Shelf:
+        """Where a request's sessions are kept and looked for: a guest never sees the host's, nor the host a guest's,
+        nor one guest class the other's."""
+        return self.pool_shelf if job.guest == "pool" else self.guest_shelf if job.guest else self.shelf
+
+    def _admit(self) -> None:
+        while self.waiting and len(self.streams) < self.parallel:
+            if self.streams and not self._room():
+                return  # memory is short: wait for a request in flight to finish
+            job = self._next_waiting()
+            if job is None:
+                return
+            try:
+                self._begin(job)
+            except Exception as e:  # noqa: BLE001
+                self.log("".join(traceback.format_exception(e)).rstrip())
+                job.out.put(("error", 500, f"{type(e).__name__}: {e}"))
+                self.served += 1
+
+    def _guard(self, st: Stream, fn, *args) -> None:
+        try:
+            fn(*args)
+        except Exception as e:  # noqa: BLE001
+            self.log("".join(traceback.format_exception(e)).rstrip())
+            st.job.out.put(("error", 500, f"{type(e).__name__}: {e}"))
+            self._drop(st)
+
+    def _drop(self, st: Stream) -> None:
+        if st in self.streams:
+            self.streams.remove(st)
+            self.served += 1
+
+    # --- a request's prompt ------------------------------------------------------------------
+
+    def _begin(self, job: Job) -> None:
+        shelf = self._shelf(job)
+        kept = shelf.best(job.tokens) if job.use_cache else None
+        from_disk = False
+        if job.use_cache and self.disk is not None and not job.guest:
+            key = self.disk.best(np.asarray(job.tokens, dtype=np.int32), len(kept.tokens) if kept is not None else 0)
+            got = self.disk.load(key) if key is not None else None
+            if got is not None:
+                shelf.put("prompt", got.tokens, got.session, got.logits)
+                kept = shelf.best(job.tokens)
+                if kept is None or len(kept.tokens) < len(got.tokens):  # too large to keep on the shelf: this request takes it
+                    kept = Kept("prompt", got.tokens, got.session, got.logits, 0)
+                from_disk = True
+        if kept is not None and len(kept.tokens) == len(job.tokens):
+            st = Stream(job, kept.session.fork(), len(kept.tokens), kept.kind, [], kept.logits)
+        else:
+            if kept is not None and kept.session.n_tokens == len(kept.tokens):
+                sess, cached, how = kept.session.fork(), len(kept.tokens), kept.kind
+            else:
+                sess, cached, how = self.step.Session(self.stepper), 0, "none"
+            # a new conversation shares its system prompt and tool list with the previous ones (Pi starts every
+            # session and subagent with the same ~8k tokens): keep the session after every message but the last
+            cuts = [job.head] if job.use_cache and job.head - cached >= self.HEAD_MIN and job.head < len(job.tokens) else []
+            st = Stream(job, sess, cached, how, cuts, None)
+        if from_disk:
+            st.how = "disk"
+        self.streams.append(st)
+        if st.at == len(job.tokens):
+            self._guard(st, self._start, st)
+
+    def _read(self, st: Stream) -> None:
+        """Read the next chunk of a stream's prompt (up to the next cut); start decoding after the last."""
+        job = st.job
+        if job.cancel.is_set():
+            return self._drop(st)
+        self._room()
+        end = self._chunk_end(st, st.at)
+        nxt = self._chunk_end(st, end) if end < len(job.tokens) else end
+        images = [(p.at - st.at, p.nx, p.ny, self._picture_rows(p)) for p in job.pictures if p.at < end and p.at + p.nx * p.ny > st.at]
+        st.logits = st.sess.prefill(job.tokens[st.at : end], ahead=job.tokens[end:nxt] or None, images=images)  # the next chunk's n-gram rows read meanwhile
+        st.at = end
+        if end in st.cuts:
+            self._shelf(job).put("head", job.tokens[:end], st.sess.snapshot(apart=True), st.logits)  # its own rows: many conversations start from it
+        if end == len(job.tokens):
+            self._start(st)
+
+    @staticmethod
+    def _chunk_end(st: Stream, at: int) -> int:
+        """Where the prompt chunk starting at `at` ends: a chunk's length, a cut, or the prompt's end."""
+        return min([c for c in st.cuts if c > at] + [len(st.job.tokens), at + st.sess.prefill_chunk])
+
+    def _start(self, st: Stream) -> None:
+        job = st.job
+        if job.use_cache:
+            self._shelf(job).put("prompt", job.tokens, st.sess.snapshot(), st.logits)
+            if self.disk is not None and not self.disk_on_unload and not job.guest and self.disk.wants(job.tokens, st.sess.nbytes()):
+                self.disk.put(st.sess, st.logits)
+        st.t_prompt = time.perf_counter()
+        job.out.put(("start",))
+        st.parser = ResponseParser(self.tok, job.thinking)
+        st.lane = self.step.Lane(st.sess, st.choose, self.n_draft)
+        self._emit(st, st.lane.start(st.logits))
+
+    # --- decoding ----------------------------------------------------------------------------
+
+    def _round(self, streams: list[Stream]) -> None:
+        live = []
+        for st in streams:
+            if st.job.cancel.is_set():
+                self._finish(st, "cancelled")
+            else:
+                live.append(st)
+        if not live:
+            return
+        try:
+            got = self.step.advance([st.lane for st in live], self.tok.stop_ids, draft=len(live) <= self.DRAFT_LANES)
+        except Exception as e:  # noqa: BLE001  (the sessions of a failed pass are not usable)
+            self.log("".join(traceback.format_exception(e)).rstrip())
+            for st in live:
+                st.job.out.put(("error", 500, f"{type(e).__name__}: {e}"))
+                self._drop(st)
+            return
+        for st, toks in zip(live, got):
+            st.rounds += 1
+            st.lanes_seen += len(live)
+            for t in toks:
+                if self._emit(st, t):
+                    break
+
+    def _emit(self, st: Stream, t: int) -> bool:
+        """Pass one token to the request; True when that ended it."""
+        job = st.job
+        st.generated.append(t)
+        if st.parser.state == "reasoning":
+            st.reasoning_n += 1
+        for ev in st.parser.feed(t):
+            job.out.put(("event", ev))
+        stop = ("stop" if t in self.tok.stop_ids else "max tokens" if len(st.generated) >= job.max_tokens else "cancelled" if job.cancel.is_set()
+                else "context" if st.sess.n_tokens + 2 + st.lane.n_draft >= MAX_CONTEXT else None)
+        if stop is None:
+            return False
+        self._finish(st, stop)
+        return True
+
+    def _finish(self, st: Stream, stop: str) -> None:
+        job = st.job
+        for ev in st.parser.finish():
+            job.out.put(("event", ev))
+        t_end = time.perf_counter()
+        info = {"prompt_tokens": len(job.tokens), "completion_tokens": len(st.generated), "cached_tokens": st.cached, "cache": st.how,
+                "reasoning_tokens": st.reasoning_n, "prompt_seconds": st.t_prompt - st.t_start, "decode_seconds": t_end - st.t_prompt,
+                "queue_seconds": st.queue_s, "stop": stop, "drafted": st.lane.drafted, "accepted": st.lane.accepted,
+                "batch": st.lanes_seen / st.rounds if st.rounds else 1.0}
+        job.out.put(("done", info))
+        self._drop(st)
+        if stop == "stop" and job.use_cache and st.generated[-1] == self.tok.im_end:
+            self._guard(st, self._keep_turn, job, st.sess, st.parser)
+
+    def _keep_turn(self, job: Job, sess, parser: ResponseParser) -> None:
+        """Keep the finished turn if a client sending it back would render exactly what the session holds."""
+        tok = self.tok
+        head = len(job.tokens) - (1 if job.thinking else 2)  # the prompt ends "<think>" (or "<think></think>" with effort off)
+        calls = [{"function": {"name": c["name"], "arguments": c["arguments"]}} for c in parser.tool_calls]
+        turn = self.enc.assistant_turn("".join(parser.reasoning), "".join(parser.content), calls)
+        expect = job.tokens[:head] + turn
+        held = sess.cache.tokens + [tok.im_end] + self.nl
+        if expect != held:
+            return
+        logits = sess.step([tok.im_end] + self.nl)[-1]
+        self._shelf(job).put("turn", held, sess, logits)
+
+
+# --------------------------------------------------------------------------- HTTP
+
+
+class Reply:
+    """Folds the parser's events into OpenAI's shapes: content, reasoning_content, tool_calls."""
+
+    def __init__(self):
+        self.content: list[str] = []
+        self.reasoning: list[str] = []
+        self.calls: list[dict] = []
+
+    def feed(self, ev) -> dict:
+        kind, val = ev
+        if kind == "reasoning":
+            self.reasoning.append(val)
+            return {"reasoning_content": val}
+        if kind == "content":
+            self.content.append(val)
+            return {"content": val}
+        call = {"index": len(self.calls), "id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                "function": {"name": val["name"], "arguments": json.dumps(val["arguments"], ensure_ascii=False)}}
+        self.calls.append(call)
+        return {"tool_calls": [call]}
+
+    def message(self) -> dict:
+        msg: dict = {"role": "assistant", "content": "".join(self.content).strip()}
+        if self.reasoning:
+            msg["reasoning_content"] = "".join(self.reasoning).strip()
+        if self.calls:
+            msg["tool_calls"] = [{k: v for k, v in c.items() if k != "index"} for c in self.calls]
+            msg["content"] = msg["content"] or None
+        return msg
+
+    def finish_reason(self, stop: str) -> str:
+        return "length" if stop in ("max tokens", "context") else "tool_calls" if self.calls else "stop"
+
+
+def usage_of(info: dict) -> tuple[dict, dict]:
+    p, c, cached = info["prompt_tokens"], info["completion_tokens"], info["cached_tokens"]
+    usage = {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c, "prompt_tokens_details": {"cached_tokens": cached},
+             "completion_tokens_details": {"reasoning_tokens": info["reasoning_tokens"]}}
+    ps, ds = info["prompt_seconds"], info["decode_seconds"]
+    timings = {"cache": info["cache"], "cache_n": cached, "prompt_n": p - cached, "prompt_ms": round(ps * 1e3, 1),
+               "prompt_per_second": round((p - cached) / ps, 1) if ps > 0 else None, "predicted_n": c, "predicted_ms": round(ds * 1e3, 1),
+               "predicted_per_second": round(c / ds, 1) if ds > 0 else None, "queue_ms": round(max(info["queue_seconds"], 0.0) * 1e3, 1),
+               "draft_n": info["drafted"], "draft_n_accepted": info["accepted"], "batch": round(info["batch"], 2)}
+    return usage, timings
+
+
+class App:
+    def __init__(self, tok: Qwen4Tokenizer, model_id: str, max_tokens: int, effort: str | None, api_key: str | None, log,
+                 vision: bool = False, image_rows: int = 4096):
+        self.vision, self.image_rows = vision, image_rows  # whether messages may hold images, and the most rows one takes
+        self.tok, self.enc = tok, ChatEncoder(tok)
+        self.model_id, self.max_tokens, self.effort, self.api_key, self.log = model_id, max_tokens, effort, api_key, log
+        self.engine: Engine | None = None
+        self.state, self.memory = "loading", memory()  # what /health says while there is no engine
+        self.inbox: queue.Queue = queue.Queue()  # outlives an engine: requests wait here while the model loads
+        self.started = int(time.time())
+
+    def _picture(self, part: dict, at: int) -> Picture:
+        """An image part's picture, sized as the encoder reads it."""
+        from .vision import decode, sized
+
+        url = part["url"]
+        if not url.startswith("data:") or "," not in url:
+            raise BadRequest("an image must be a data: URL (base64); this server fetches nothing")
+        try:
+            head, data = url.split(",", 1)
+            px = sized(decode(base64.b64decode(data, validate=False) if head.endswith(";base64") else data.encode()), max_rows=self.image_rows)
+        except BadRequest:
+            raise
+        except Exception as e:  # noqa: BLE001  (whatever the decoder makes of bad bytes)
+            raise BadRequest(f"could not read an image: {type(e).__name__}: {e}") from None
+        digest = hashlib.sha256(np.array(px.shape, dtype=np.int64).tobytes() + px.tobytes()).digest()
+        return Picture(at, px.shape[1] // 32, px.shape[0] // 32, digest, px)
+
+    def _message(self, m) -> dict:
+        if not isinstance(m, dict) or not isinstance(m.get("role"), str):
+            raise BadRequest("every message must be an object with a `role`")
+        out = {k: m[k] for k in ("role", "content", "name", "tool_calls", "tool_call_id", "reasoning_content", "reasoning") if m.get(k) is not None}
+        content = out.get("content")
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                kind = part.get("type", "text") if isinstance(part, dict) else "text" if isinstance(part, str) else None
+                if kind in ("image_url", "input_image") and self.vision and out["role"] != "assistant":
+                    url = part.get("image_url")
+                    url = url.get("url") if isinstance(url, dict) else url
+                    if not isinstance(url, str):
+                        raise BadRequest("an image part needs `image_url.url`")
+                    parts.append({"type": "image_url", "url": url})
+                    continue
+                if kind not in ("text", "input_text"):
+                    raise BadRequest(f"unsupported content part {kind!r}: this server takes text{' and images (image_url)' if self.vision else ' only'}")
+                parts.append(part if isinstance(part, str) else {"type": "text", "text": part.get("text", "")})
+            out["content"] = parts
+        elif content is not None and not isinstance(content, str):
+            raise BadRequest("message `content` must be a string or a list of text parts")
+        for tc in out.get("tool_calls") or []:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+                raise BadRequest("every tool call needs `function.name`")
+        return out
+
+    def job(self, body, guest: bool = False) -> Job:
+        if not isinstance(body, dict):
+            raise BadRequest("the request body must be a JSON object")
+        if not isinstance(body.get("messages"), list) or not body["messages"]:
+            raise BadRequest("`messages` must be a non-empty list")
+        if body.get("n") not in (None, 1):
+            raise BadRequest("only n = 1 is supported")
+        messages = [self._message(m) for m in body["messages"]]
+        kwargs = body.get("chat_template_kwargs") or {}
+        try:
+            effort = normalize_effort(body.get("reasoning_effort", self.effort), kwargs.get("enable_thinking"))
+        except ValueError as e:
+            raise BadRequest(str(e)) from None
+        thinking = effort != "off"
+        base = SAMPLING_THINKING if thinking else SAMPLING_DIRECT
+
+        def num(name, default, lo, hi, kind=float):
+            v = body.get(name)
+            if v is None:
+                return default
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+                raise BadRequest(f"`{name}` must be a number in [{lo}, {hi}]")
+            return kind(v)
+
+        sampling = Sampling(num("temperature", base.temperature, 0, 100), num("top_p", base.top_p, 0, 1), num("top_k", base.top_k, 0, 1 << 20, int),
+                            num("min_p", base.min_p, 0, 1))
+        if sampling.top_p <= 0:
+            raise BadRequest("`top_p` must be above 0")
+        max_tokens = num("max_completion_tokens", None, 1, MAX_CONTEXT, int) or num("max_tokens", None, 1, MAX_CONTEXT, int) or self.max_tokens
+        seed = num("seed", None, -(1 << 63), 1 << 64, int)
+        from .model import image_ids
+
+        pictures: dict[int, Picture] = {}  # by the image's position: the encoder deep-copies the messages, so the
+        # head encoding meets new part objects (an id() key registered the same image twice whenever it was not in
+        # the last message, and prefill's rows then covered T + the image's rows: the assert in Model.__call__ fired)
+
+        def image(part: dict, at: int) -> list[int]:
+            pic = pictures.get(at)
+            if pic is None:
+                pic = pictures[at] = self._picture(part, at)
+            return image_ids(pic.digest, pic.nx * pic.ny)
+
+        enc = ChatEncoder(self.tok)  # its own: requests are parsed on several threads, and an encoder holds the callback
+        try:
+            tokens = enc.encode(messages, body.get("tools") or None, reasoning_effort=effort,
+                                preserve_thinking=kwargs.get("preserve_thinking", True) is not False, image=image)
+        except (ValueError, TypeError, KeyError) as e:
+            raise BadRequest(f"could not encode the conversation: {e}") from None
+        if len(tokens) >= MAX_CONTEXT:
+            raise BadRequest(f"the prompt is {len(tokens)} tokens; the context is {MAX_CONTEXT}")
+        pics = sorted(pictures.values(), key=lambda p: p.at)  # what the whole prompt registered: the head encoding below must not add to it
+        head = 0
+        if len(messages) > 1:
+            try:
+                h = enc.encode(messages[:-1], body.get("tools") or None, add_generation_prompt=False, reasoning_effort=effort,
+                               preserve_thinking=kwargs.get("preserve_thinking", True) is not False, image=image)
+                head = len(h) if 0 < len(h) < len(tokens) and tokens[: len(h)] == h else 0
+            except (ValueError, TypeError, KeyError):
+                head = 0
+        return Job(tokens, sampling, min(max_tokens, MAX_CONTEXT - len(tokens)), None if seed is None else seed % (1 << 32), thinking,
+                   body.get("cache_prompt") is not False, head, guest, pics)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "qwen4"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):
+        pass
+
+    @property
+    def app(self) -> App:
+        return self.server.app
+
+    def _send(self, status: int, obj) -> None:
+        data = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _fail(self, status: int, message: str) -> None:
+        self.close_connection = True
+        self._send(status, {"error": {"message": message, "type": "invalid_request_error" if status < 500 else "server_error", "param": None, "code": None}})
+
+    def _authorized(self) -> bool:
+        key = self.app.api_key
+        return not key or hmac.compare_digest(self.headers.get("Authorization", "").encode(), f"Bearer {key}".encode())
+
+    def _gone(self) -> bool:
+        try:
+            ready, _, _ = select.select([self.connection], [], [], 0)
+            return bool(ready) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
+    def do_GET(self):
+        path = self.path.split("?")[0].rstrip("/")
+        app = self.app
+        if path == "/health":
+            engine = app.engine
+            if engine is not None:
+                return self._send(200, {"status": "ok", "state": "ready", "model": app.model_id, **engine.health})
+            if app.state in ("unloaded", "unloading"):  # up: a request (waits for the unload to finish and) loads the model
+                return self._send(200, {"status": "ok", "state": app.state, "model": app.model_id, "waiting": app.inbox.qsize(), "memory": app.memory})
+            return self._send(503, {"status": "loading model", "state": "loading", "waiting": app.inbox.qsize(), "memory": app.memory})
+        if not self._authorized():
+            return self._fail(401, "missing or wrong API key")
+        if path in ("/v1/models", "/models"):
+            return self._send(200, {"object": "list", "data": [{"id": app.model_id, "object": "model", "created": app.started, "owned_by": "qwen4"}]})
+        self._fail(404, f"no such endpoint: GET {path}")
+
+    def do_POST(self):
+        path = self.path.split("?")[0].rstrip("/")
+        app = self.app
+        if path not in ("/v1/chat/completions", "/chat/completions", "/unload"):
+            return self._fail(404, f"no such endpoint: POST {path}")
+        if not self._authorized():
+            return self._fail(401, "missing or wrong API key")
+        if path == "/unload":
+            # drop the model now instead of after --idle-unload minutes (once what is in flight has finished)
+            if self.server.guest or not app.lazy:
+                return self._fail(409, "this server does not unload its model (--idle-unload)")
+            engine = app.engine
+            if engine is not None:
+                engine.unload.set()
+            return self._send(200, {"state": app.state, "unloading": engine is not None})
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return self._fail(411, "Content-Length is required")
+        if not 0 < length <= MAX_BODY:
+            return self._fail(413, f"the request body must be 1 to {MAX_BODY} bytes")
+        try:
+            body = json.loads(self.rfile.read(length))
+            job = app.job(body, self.server.guest)
+        except ValueError:
+            return self._fail(400, "the request body is not valid JSON")
+        except BadRequest as e:
+            return self._fail(e.status, str(e))
+        app.inbox.put(job)
+        try:
+            self._respond(job, bool(body.get("stream")), bool((body.get("stream_options") or {}).get("include_usage")))
+        except (BrokenPipeError, ConnectionError, TimeoutError):
+            self.close_connection = True
+        finally:
+            job.cancel.set()
+
+    def _next(self, job: Job):
+        while True:
+            try:
+                return job.out.get(timeout=0.25)
+            except queue.Empty:
+                if self._gone():
+                    return None
+
+    def _respond(self, job: Job, stream: bool, with_usage: bool) -> None:
+        app, reply = self.app, Reply()
+        base = {"id": job.id, "created": int(job.created), "model": app.model_id}
+
+        def chunk(delta: dict, finish=None, **extra) -> bytes:
+            return b"data: " + json.dumps({**base, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **extra}).encode() + b"\n\n"
+
+        started = False
+        while True:
+            ev = self._next(job)
+            if ev is None:
+                self.close_connection = True
+                return app.log(f"{job.id[-6:]} client went away")
+            if ev[0] == "error":
+                if not started:
+                    return self._fail(ev[1], ev[2])
+                self.wfile.write(b"data: " + json.dumps({"error": {"message": ev[2], "type": "server_error", "param": None, "code": None}}).encode() + b"\n\n")
+                return
+            if ev[0] == "start":
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    self.wfile.write(chunk({"role": "assistant", "content": ""}))
+                    self.wfile.flush()
+                started = stream
+            elif ev[0] == "event":
+                delta = reply.feed(ev[1])
+                if stream and delta:
+                    self.wfile.write(chunk(delta))
+                    self.wfile.flush()
+            elif ev[0] == "done":
+                info = ev[1]
+                usage, timings = usage_of(info)
+                finish = reply.finish_reason(info["stop"])
+                if stream:
+                    self.wfile.write(chunk({}, finish, timings=timings))
+                    if with_usage:
+                        self.wfile.write(b"data: " + json.dumps({**base, "object": "chat.completion.chunk", "choices": [], "usage": usage}).encode() + b"\n\n")
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                else:
+                    self._send(200, {**base, "object": "chat.completion", "choices": [{"index": 0, "message": reply.message(), "finish_reason": finish}],
+                                     "usage": usage, "timings": timings})
+                drafts = f", {info['accepted']}/{info['drafted']} drafts kept" if info["drafted"] else ""
+                drafts += f", {info['batch']:.1f} lanes on average" if info["batch"] > 1.05 else ""
+                return app.log(f"{job.id[-6:]} prompt {usage['prompt_tokens']} tok ({info['cached_tokens']} cached, {info['cache']}) "
+                               f"{timings['prompt_ms'] / 1e3:.2f}s | generated {usage['completion_tokens']} tok at "
+                               f"{timings['predicted_per_second'] or 0:.1f} tok/s{drafts} | {finish} ({info['stop']})")
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    app: App
+    guest = False  # the --guest-port listener: True, its requests are guests'; the --pool-port listener: "pool"
+
+
+def _first_job(inbox: queue.Queue, stopping: threading.Event) -> Job | None:
+    """The next request whose client is still there, or None once the server is stopping."""
+    while not stopping.is_set():
+        try:
+            job = inbox.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        if not job.cancel.is_set():
+            return job
+    return None
+
+
+def serve(args) -> None:
+    """Run until interrupted. The sockets are bound first, so clients can poll /health while the model loads.
+
+    With `--idle-unload` the model is not loaded at start: the first request loads it, and once nothing has been in
+    flight or waiting for that many minutes the engine returns and the model and every kept session are dropped,
+    until the next request."""
+    from .model import Qwen4
+    from .step import Stepper
+
+    def log(s: str) -> None:
+        if not args.quiet:
+            print(s, file=sys.stderr, flush=True)
+
+    if os.environ.get("QWEN4_SERVE_LIFELINE"):  # tests: exit when whoever started us goes away (they hold the other end of our stdin)
+        def lifeline(fd=sys.stdin.fileno()):
+            while os.read(fd, 4096):
+                pass
+            os._exit(0)
+
+        threading.Thread(target=lifeline, name="lifeline", daemon=True).start()
+    lazy = args.idle_unload is not None
+    idle_exit = max(args.idle_unload, 0.0) * 60 if lazy else None
+    if args.cache_dir_on_unload and not (args.cache_dir and lazy):
+        raise SystemExit("qwen4 serve: --cache-dir-on-unload needs --cache-dir and --idle-unload")
+    stopping = threading.Event()
+    tok = Qwen4Tokenizer()
+    app = App(tok, args.model_id, args.max_tokens, args.effort, args.api_key, log, vision=bool(getattr(args, "mmproj", None)), image_rows=getattr(args, "image_rows", 4096))
+    app.state = "unloaded" if lazy else "loading"
+    app.lazy = lazy
+
+    def on_term(*_):
+        stopping.set()
+        if app.engine is not None:
+            app.engine.stop()  # it ends what is in flight and returns
+        else:
+            raise KeyboardInterrupt  # waiting for a request, loading or unloading: nothing to finish
+
+    signal.signal(signal.SIGTERM, on_term)
+    servers = [Server(("127.0.0.1", args.port), Handler)]
+    if args.guest_port is not None:
+        servers.append(Server(("127.0.0.1", args.guest_port), Handler))
+        servers[-1].guest = True
+    if getattr(args, "pool_port", None) is not None:
+        servers.append(Server(("127.0.0.1", args.pool_port), Handler))
+        servers[-1].guest = "pool"
+    for httpd in servers:
+        httpd.app = app
+        threading.Thread(target=httpd.serve_forever, name="http", daemon=True).start()
+    listening = f"listening on http://127.0.0.1:{args.port}"
+    if args.guest_port is not None:
+        listening += f", guests on {args.guest_port} (at most {args.guest_parallel} at once)"
+    if getattr(args, "pool_port", None) is not None:
+        listening += f", pool on {args.pool_port} (at most {args.pool_parallel} at once)"
+    try:
+        if lazy:
+            print(f"qwen4: {listening}; the model loads on the first request and is dropped after {args.idle_unload:g} min idle", file=sys.stderr, flush=True)
+        while not stopping.is_set():
+            first = _first_job(app.inbox, stopping) if lazy else None
+            if lazy and first is None:
+                break
+            app.memory, app.state = memory(), "loading"
+            t0 = time.perf_counter()
+            model = stepper = engine = None
+            try:
+                model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None)
+                stepper = Stepper(model, kv_dtype=mx.float32 if args.kv == "f32" else mx.float16, fast_read=args.fast_read)
+                engine = Engine(stepper, tok, app.inbox, args.cache_entries, args.cache_gb, log, n_draft=args.draft if args.mtp else 0,
+                                parallel=args.parallel, memory_gb=args.memory_gb, guest_parallel=args.guest_parallel if args.guest_port is not None else None,
+                                pool_parallel=args.pool_parallel if getattr(args, "pool_port", None) is not None else None,
+                                guest_cache_gb=args.guest_cache_gb, cache_dir=args.cache_dir, cache_dir_gb=args.cache_dir_gb,
+                                cache_dir_min_tokens=args.cache_dir_min_tokens, cache_dir_on_unload=args.cache_dir_on_unload, mmproj=getattr(args, "mmproj", None))
+                engine.warm()
+            except Exception as e:  # noqa: BLE001
+                if not lazy:
+                    raise
+                log("".join(traceback.format_exception(e)).rstrip())
+                model = stepper = engine = None
+                failed = [first]
+                while not app.inbox.empty():
+                    failed.append(app.inbox.get_nowait())
+                for job in failed:
+                    job.out.put(("error", 503, f"the model could not be loaded: {type(e).__name__}: {e}"))
+                gc.collect()
+                mx.clear_cache()
+                app.memory, app.state = memory(), "unloaded"
+                continue
+            if first is not None:
+                engine.waiting.append(first)
+            app.engine, app.state = engine, "ready"
+            notes = [n for n in ("dense matrices at Q8_0" if args.q8 else "", "prompts read in TF32" if args.fast_read else "", f"MTP drafting, {args.draft} per pass" if args.mtp and args.draft else "",
+                                 f"{engine.parallel} requests at once") if n]
+            print(f"qwen4: loaded in {time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 2**30:.1f} GB"
+                  f"{' (' + '; '.join(notes) + ')' if notes else ''}; {listening}", file=sys.stderr, flush=True)
+            idle = engine.run(idle_exit)
+            app.engine = None
+            if not idle:
+                break
+            app.memory, app.state = memory(), "unloading"  # a request from here on waits in the inbox and loads the model again
+            if engine.disk is not None and engine.disk_on_unload:
+                t1 = time.perf_counter()
+                written, nbytes = engine.spill()
+                print(f"qwen4: wrote {written} kept sessions to the cache dir, {nbytes / 1e9:.1f} GB in {time.perf_counter() - t1:.1f}s", file=sys.stderr, flush=True)
+            engine.close()
+            del engine, stepper, model
+            gc.collect()
+            mx.clear_cache()
+            app.memory, app.state = memory(), "unloaded"  # in this order, so "unloaded" never shows the memory of before
+            print(f"qwen4: unloaded after {args.idle_unload:g} min idle; {app.memory['active'] / 1e9:.2f} GB still in use", file=sys.stderr, flush=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for httpd in servers:
+            httpd.shutdown()
+            httpd.server_close()

@@ -1,0 +1,223 @@
+"""Save and load a `Session` (step.py): one file per session, for the server's cache dir.
+
+    save(session, "ctx.qwen4", meta={...}, logits=lg)
+    got = load(stepper, "ctx.qwen4")          # Loaded(session, tokens, meta, logits)
+    info, tokens = peek("ctx.qwen4")          # the header, without the arrays
+
+A restored session gives the original's logits on its next steps, bit for bit (tests/qwen4_store.py):
+
+  * every array is written as it is (same dtype, same layout), the recurrent states whole;
+  * of the attention buffers only the context's rows are written (rows past the context are never
+    read: they hold zeros or the keys of drafts that were not kept), and on load the buffers get back
+    the capacity they had, so the step runs with the shapes, and the traces, of the original;
+  * the MTP block's buffers and its pending residuals are kept with the session.
+
+The file is a safetensors file (8-byte little-endian header length, JSON header, raw data) written by
+hand, array by array from MLX's memory through the buffer protocol, so nothing is held twice. The
+header names the model (its config and a hash of a few small weights) and the form of the cache
+(key/value dtype, dense matrices BF16 or Q8_0, MTP state or not); `load` refuses a file of another model or form.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import os
+import struct
+import time
+from typing import NamedTuple
+
+import mlx.core as mx
+import numpy as np
+
+from .model import AttnState, LinState
+
+FORMAT = "qwen4-session"
+VERSION = 1
+_DT = {mx.float32: ("F32", np.float32), mx.float16: ("F16", np.float16), mx.uint32: ("U32", np.uint32), mx.int32: ("I32", np.int32)}
+_NP = {name: np_t for name, np_t in _DT.values()}
+_KV = {"float16": mx.float16, "float32": mx.float32}
+
+
+class Loaded(NamedTuple):
+    session: object  # step.Session
+    tokens: list[int]
+    meta: dict
+    logits: mx.array | None
+
+
+def _dense(model) -> str:
+    """The form of the dense matrices (the fingerprint's weights are the same in both): the states a session holds
+    were computed with them, so a session continues only under the same form."""
+    return "q8" if model.w.dense_q8 else "bf16"
+
+
+def fingerprint(model) -> dict:
+    """What a saved session belongs to: the architecture, and a hash of a few small weights of this checkpoint."""
+    fp = getattr(model, "_store_fingerprint", None)
+    if fp is None:
+        d = dataclasses.asdict(model.cfg)
+        d.pop("ple_image", None)  # a field added after sessions were first saved (2026-12-05): theirs stay good
+        cfg = json.dumps(d, sort_keys=True, default=str)
+        h = hashlib.sha256()
+        for a in (model.w.out_hc["norm"], model.w.layers[0]["hc_attn"]["norm"], model.w.layers[-1]["hc_ffn"]["norm"]):
+            h.update(np.asarray(a.astype(mx.float32)).tobytes())
+        fp = {"config": hashlib.sha256(cfg.encode()).hexdigest()[:16], "weights": h.hexdigest()[:16]}
+        model._store_fingerprint = fp
+    return fp
+
+
+def _rows(c, n: int, st: AttnState) -> dict:
+    """The first n positions' rows of an attention state's buffers (the pooled row of the block holding position n - 1 too)."""
+    kp = c.kpool
+    return {"kv": st.kv[:n], "kidx": st.kidx[:n], "pooled": st.pooled[: min(st.pooled.shape[0], n // kp + 1)]}
+
+
+def _arrays(session) -> dict:
+    model, cache = session.model, session.cache
+    c = model.cfg
+    out = {"ple_hist": cache.ple_hist}
+    for i, st in enumerate(cache.layers):
+        if isinstance(st, LinState):
+            out[f"L{i}.conv"], out[f"L{i}.S"] = st.conv, st.S
+        elif cache.cap:
+            for k, v in _rows(c, cache.pos, st).items():
+                out[f"L{i}.{k}"] = v
+    if cache.mtp is not None and cache.cap:
+        for k, v in _rows(c, cache.mtp_n, cache.mtp).items():
+            out[f"mtp.{k}"] = v
+        hs = cache.mtp_pending()
+        if hs is not None:
+            out["mtp.hs"] = hs
+    return out
+
+
+def save(session, path, meta: dict | None = None, logits: mx.array | None = None) -> dict:
+    """Write the session, with its token ids, to `path` (atomically: a temporary file renamed into place).
+    Returns {"bytes", "seconds"}."""
+    assert session._pending is None, "save() between verify() and accept()"
+    t0 = time.perf_counter()
+    cache = session.cache
+    arrays = _arrays(session)
+    if logits is not None:
+        arrays["logits"] = logits.reshape(-1).astype(mx.float32)
+    mx.eval(*arrays.values())
+    header, offset = {}, 0
+    for name, a in arrays.items():
+        n = a.nbytes
+        header[name] = {"dtype": _DT[a.dtype][0], "shape": list(a.shape), "data_offsets": [offset, offset + n]}
+        offset += n
+    header["__metadata__"] = {"format": FORMAT, "version": str(VERSION), "info": json.dumps({
+        "model": fingerprint(session.model), "dense": _dense(session.model), "pos": cache.pos, "cap": cache.cap,
+        "kv_dtype": "float16" if cache.kv_dtype == mx.float16 else "float32",
+        "mtp": cache.mtp is not None, "mtp_n": cache.mtp_n, "tokens": list(map(int, cache.tokens)), "images": [list(map(int, im)) for im in cache.images], "meta": meta or {}})}
+    head = json.dumps(header, separators=(",", ":")).encode()
+    head += b" " * (-len(head) % 8)
+    tmp = f"{path}.tmp{os.getpid()}"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(struct.pack("<Q", len(head)))
+            f.write(head)
+            for a in arrays.values():
+                f.write(memoryview(mx.contiguous(a) if not _row_contiguous(a) else a).cast("B"))
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return {"bytes": 8 + len(head) + offset, "seconds": time.perf_counter() - t0}
+
+
+def _row_contiguous(a: mx.array) -> bool:
+    try:
+        return memoryview(a).c_contiguous
+    except (TypeError, ValueError):
+        return False
+
+
+def read_header(f) -> tuple[dict, dict, int]:
+    """(tensor entries, info, offset of the data) of an open file."""
+    raw = f.read(8)
+    if len(raw) != 8:
+        raise ValueError("not a session file")
+    n = struct.unpack("<Q", raw)[0]
+    if n > 64 << 20:
+        raise ValueError("not a session file")
+    header = json.loads(f.read(n))
+    md = header.pop("__metadata__", {})
+    if md.get("format") != FORMAT or md.get("version") != str(VERSION):
+        raise ValueError(f"not a {FORMAT} v{VERSION} file")
+    return header, json.loads(md["info"]), 8 + n
+
+
+def peek(path) -> tuple[dict, list[int]]:
+    """The file's info and token ids, without reading its arrays."""
+    with open(path, "rb") as f:
+        _, info, _ = read_header(f)
+    return info, info.get("tokens")
+
+
+def check(stepper, info: dict) -> None:
+    """Raise ValueError unless a session of this info can be loaded into this model and step form."""
+    model = stepper.model
+    if info["model"] != fingerprint(model):
+        raise ValueError("saved from another model")
+    if info.get("dense", "bf16") != _dense(model):  # files from before this key: every server held BF16 matrices then
+        raise ValueError(f"saved with {info.get('dense', 'bf16')} dense matrices")
+    if _KV[info["kv_dtype"]] != stepper.kv_dtype:
+        raise ValueError(f"saved with a {info['kv_dtype']} key/value cache")
+    if info["mtp"] != (model.mtp is not None):
+        raise ValueError("saved with" + ("" if info["mtp"] else "out") + " the MTP block")
+
+
+def load(stepper, path) -> Loaded:
+    """Read a session saved by `save` into a new `step.Session` of `stepper`."""
+    from .step import Session
+
+    model = stepper.model
+    c = model.cfg
+    with open(path, "rb") as f:
+        entries, info, base = read_header(f)
+        check(stepper, info)
+
+        def read(name):
+            e = entries[name]
+            a, b = e["data_offsets"]
+            f.seek(base + a)
+            buf = np.empty(e["shape"], dtype=_NP[e["dtype"]])
+            if f.readinto(memoryview(buf).cast("B")) != b - a:
+                raise ValueError(f"{name}: the file is cut short")
+            return mx.array(buf)
+
+        def grown(name, rows):  # a buffer back at its capacity: the saved rows, then zeros
+            a = read(name)
+            if a.shape[0] < rows:
+                a = mx.concatenate([a, mx.zeros((rows - a.shape[0], *a.shape[1:]), dtype=a.dtype)])
+            mx.eval(a)
+            return a
+
+        sess = Session(stepper)
+        cache = sess.cache
+        cache.pos, cache.cap, cache.mtp_n = info["pos"], info["cap"], info["mtp_n"]
+        cache.tokens = list(info["tokens"])
+        cache.images = [tuple(im) for im in info.get("images", [])]
+        cache.ple_hist = read("ple_hist")
+        states = [(f"L{i}", st) for i, st in enumerate(cache.layers)] + ([("mtp", cache.mtp)] if cache.mtp is not None else [])
+        for name, st in states:
+            if isinstance(st, LinState):
+                st.conv, st.S = read(f"{name}.conv"), read(f"{name}.S")
+                mx.eval(st.conv, st.S)
+            elif cache.cap:
+                st.kv, st.kidx, st.pooled = grown(f"{name}.kv", cache.cap), grown(f"{name}.kidx", cache.cap), grown(f"{name}.pooled", cache.cap // c.kpool)
+        cache.mtp_hs = [read("mtp.hs")] if "mtp.hs" in entries else []
+        logits = read("logits") if "logits" in entries else None
+    if len(cache.tokens) != cache.pos:
+        raise ValueError("the token ids do not match the context")
+    return Loaded(sess, info["tokens"], info["meta"], logits)
+
+
+def state_bytes(session) -> int:
+    return session.nbytes()

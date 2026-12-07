@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# weights are downloaded (README)
+*.gguf
+*.safetensors
+
+# saved sessions hold the conversation's token ids
+*.qwen4
+
+.DS_Store
+.claude/

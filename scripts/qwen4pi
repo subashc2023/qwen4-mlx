@@ -1,0 +1,141 @@
+#!/bin/bash
+# qwen4pi: run the Pi coding agent on the local Qwen4 server (`qwen4 serve`, this repository).
+#
+#   qwen4pi [pi arguments]   start the server if it is not up, run Pi on it, stop the server afterwards
+#   qwen4pi --keep [...]     the same, but leave the server running when Pi exits
+#   qwen4pi --stop           stop a server that was left running (not a launchd agent's)
+#   qwen4pi --status         say whether the server is up
+#
+# The server is stopped on exit only if qwen4pi started it (the pid it recorded is the one on the port) and no
+# other qwen4pi session is still using it.
+# It holds the dense matrices at Q8_0 (the server's default: faster decoding, close to the checkpoint but not
+# equal; README); QWEN4_BF16=1 in front runs the checkpoint's own BF16 matrices instead. It keeps up to 16 GB of sessions for reuse
+# (QWEN4_CACHE_GB sets another budget). A server that is already up is used as it is, which includes one run
+# by a launchd agent, if you set one up under the label local.qwen4.serve.
+# Pi must know the model already: provider "qwen4" in ~/.pi/agent/models.json. `qwenpi` is the same
+# command under a shorter name (a second link to this file); the two share a server.
+# Pi runs at the model's highest thinking level (xhigh) unless you pass --thinking, or a --model with
+# a :level suffix (pi --model qwen4/qwen4-35b-a3b:off, for fast answer-only runs).
+
+set -u
+REPO=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
+NAME=$(basename "$0")  # qwen4pi or qwenpi, for messages
+PORT=8080  # the port in Pi's models.json
+BF16=${QWEN4_BF16:-}  # non-empty: start the server with --no-q8
+CACHE_GB=${QWEN4_CACHE_GB:-16}  # kept sessions of a server qwen4pi starts: `qwen4 serve` alone keeps 8 GB and 16 of them
+CACHE_ENTRIES=32
+MODEL=qwen4/qwen4-35b-a3b
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/qwen4
+LOG=$STATE/serve.log
+PIDFILE=$STATE/serve.pid  # the pid of a server that qwen4pi started and may stop (stale after a restart: checked against the port)
+AGENT=gui/$(id -u)/local.qwen4.serve  # a launchd agent, if there is one: never stopped from here (it would stay down, a clean exit is not restarted)
+HEALTH=http://127.0.0.1:$PORT/health
+
+status() { curl -s -o /dev/null -m 2 -w '%{http_code}' "$HEALTH" 2>/dev/null; }  # 200 ready, 503 loading, 000 nothing there
+server_pid() { lsof -nP -ti "tcp:$PORT" -s tcp:listen 2>/dev/null | head -1; }
+agent_pid() { launchctl print "$AGENT" 2>/dev/null | awk '$1 == "pid" && $2 == "=" {print $3; exit}'; }
+own_pid() { local pid; pid=$(cat "$PIDFILE" 2>/dev/null); [ -n "$pid" ] && [ "$pid" = "$(server_pid)" ] && echo "$pid"; }  # the recorded server, if it is the one on the port
+
+stop_server() {  # stop_server <pid>
+    local pid=$1
+    rm -f "$PIDFILE"
+    [ -n "$pid" ] || return 1
+    kill "$pid" 2>/dev/null
+    for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.2; done
+    kill -9 "$pid" 2>/dev/null
+}
+
+keep=0
+case "${1:-}" in
+    --stop)
+        case $(status) in
+            200|503)
+                pid=$(server_pid)
+                if [ -n "$pid" ] && [ "$pid" = "$(agent_pid)" ]; then
+                    echo "$NAME: the server on port $PORT is the launchd agent's (${AGENT##*/}); with --idle-unload it drops the model itself. To stop it anyway: launchctl kill TERM $AGENT, and launchctl kickstart $AGENT to start it again"
+                else
+                    stop_server "$pid"; echo "$NAME: server stopped"
+                fi ;;
+            *) echo "$NAME: no Qwen4 server on port $PORT" ;;
+        esac
+        exit 0 ;;
+    --status)
+        case $(status) in
+            200) echo "$NAME: server is up on port $PORT (pid $(server_pid)); log: $LOG" ;;
+            503) echo "$NAME: server is loading the model" ;;
+            *) echo "$NAME: no server on port $PORT" ;;
+        esac
+        exit 0 ;;
+    --keep) keep=1; shift ;;
+    -h|--help) sed -n '2,18s/^# \{0,1\}//p' "$0"; exit 0 ;;
+esac
+
+command -v pi >/dev/null || { echo "$NAME: pi is not on PATH" >&2; exit 1; }
+[ -x "$REPO/.venv/bin/qwen4" ] || { echo "$NAME: $REPO/.venv/bin/qwen4 is missing; install the project first" >&2; exit 1; }
+mkdir -p "$STATE"
+
+others() { pgrep -f "^qwen4pi-session:$PORT " | grep -v -x "$session" | grep -q .; }  # other qwen4pi sessions on this server (anchored, so another qwen4pi's pgrep does not count)
+
+cleanup() {
+    trap - EXIT INT TERM HUP
+    if [ -n "${session:-}" ]; then kill "$session" 2>/dev/null; wait "$session" 2>/dev/null; fi
+    if [ -f "$PIDFILE" ] && ! others; then
+        local pid
+        pid=$(own_pid)
+        rm -f "$PIDFILE"  # stale (the server it names is gone, or the port is someone else's now): nothing of ours to stop
+        [ -n "$pid" ] && stop_server "$pid" && echo "$NAME: server stopped" >&2
+    fi
+}
+# a do-nothing process whose name marks this session, so other qwen4pi sessions can tell the server is in use
+bash -c 'exec -a "qwen4pi-session:'"$PORT"'" sleep 2147483647' &
+session=$!
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+code=$(status)
+if [ "$code" = 000 ]; then
+    if [ -n "$(server_pid)" ]; then echo "$NAME: port $PORT is taken by something that is not the Qwen4 server" >&2; trap - EXIT; exit 1; fi
+    form="Q8_0 matrices"; [ -n "$BF16" ] && form="BF16 matrices"
+    printf '%s: starting the server (%s, %s GB of kept sessions)' "$NAME" "$form" "$CACHE_GB" >&2
+    nohup "$REPO/.venv/bin/qwen4" serve --port "$PORT" --cache-gb "$CACHE_GB" --cache-entries "$CACHE_ENTRIES" --fast-read ${BF16:+--no-q8} >>"$LOG" 2>&1 </dev/null &
+    server=$!
+    [ "$keep" = 1 ] || echo "$server" >"$PIDFILE"
+    code=503
+    started=1
+fi
+while [ "$code" != 200 ]; do  # also when another qwen4pi started it a moment ago
+    if [ -n "${started:-}" ] && ! kill -0 "$server" 2>/dev/null; then
+        printf '\n%s: the server exited while starting; the end of %s:\n' "$NAME" "$LOG" >&2
+        tail -15 "$LOG" >&2
+        rm -f "$PIDFILE"
+        exit 1
+    fi
+    printf . >&2
+    sleep 0.5
+    code=$(status)
+    if [ -z "${started:-}" ] && [ "$code" = 000 ]; then echo "$NAME: the server that was loading went away; run $NAME again" >&2; exit 1; fi
+done
+[ -n "${started:-}" ] && printf ' ready\n' >&2
+[ "$keep" = 1 ] && rm -f "$PIDFILE"  # --keep on a server another qwen4pi started: nobody stops it now
+
+model=(--model "$MODEL")
+own=1  # running the default model: another model's thinking levels are its own, we do not touch them
+level=  # a thinking level the arguments already chose: --thinking X, --thinking=X, or --model <pattern>:level
+orig=("$@")
+while [ $# -gt 0 ]; do
+    a=$1; shift
+    case "$a" in
+        --model|--provider)
+            model=(); own=0
+            [ "$a" = --model ] && [ $# -gt 0 ] && [[ $1 == *:* ]] && level=${1##*:} ;;
+        --thinking)
+            [ $# -gt 0 ] && level=$1 && shift ;;
+        --thinking=*) level=${a#--thinking=} ;;
+        --model=?*) model=(); own=0; [[ ${a#--model=} == *:* ]] && level=${a##*:} ;;
+    esac
+done
+if [ -z "$level" ] && [ "$own" = 1 ]; then orig=(--thinking xhigh ${orig[@]+"${orig[@]}"}); fi  # the model's highest: EFFORT_ALIASES sends max as xhigh too
+set -- "${orig[@]}"
+trap : INT  # Ctrl-C belongs to Pi while it runs
+pi ${model[@]+"${model[@]}"} "$@"
+exit $?

@@ -1,0 +1,960 @@
+"""Qwen4-35B-A3B forward pass in MLX: the reference path, written for correctness first.
+
+See MODEL.md for what each part does. One conversation at a time; activations in float32.
+Q8_0 weights become MLX 8-bit affine arrays (exact); BF16 weights stay BF16 and are promoted
+to float32 inside the matmul.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+import weakref
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+
+import mlx.core as mx
+import numpy as np
+
+from .gguf import BF16, F16, F32, GGUF, Q8_0
+from . import kernels_step as K
+from .kernels import gated_delta
+
+EPS = 1e-6
+
+# Forms of the prompt pass (tests/qwen4_prompt_exact.py compares them on what the model writes after a prompt):
+PROMPT_ATTN_F16 = False  # a chunk's attention in float16 through MLX's kernel (the queries rounded, the cache's
+#   float16 keys and values as they are), and past 2,051 tokens through a mask of each token's selected blocks up to
+#   MASKED_ATTN_MAX of context (faster than attn_many up to ~32k): ~10% faster prompts, but answers move ~2.5x further
+#   from the step's (median KL 1.2e-5 against 4.5e-6, 2026-12-05), so off: float32, attn_many past 2,051
+MASKED_ATTN_MAX = 24576
+MOE_LHS = False  # the experts' input rows read through lhs_indices: ~3x slower (the old form)
+
+ROPE_SECTIONS = (11, 11, 10)  # rotated pairs turned by a position's time, height and width (`rope_sections`)
+IMAGE_BASE = 1 << 30  # ids from here up, in a token list, are image rows (`image_ids`); below 2**31, as token lists are int32
+
+
+# --------------------------------------------------------------------------- config
+
+
+@dataclass
+class Config:
+    n_layer: int  # trunk layers (40); the MTP block is layer n_layer
+    d: int
+    hc: int
+    hc_rank: int
+    n_vocab: int
+    # linear attention
+    lin_k_heads: int
+    lin_v_heads: int
+    lin_dim: int
+    conv_kernel: int
+    # sparse attention
+    n_head: int
+    n_kv_head: int
+    head_dim: int
+    rope_dims: int
+    rope_base: float
+    idx_heads: int
+    idx_dim: int
+    idx_top_k: int
+    kpool: int
+    # MoE
+    n_expert: int
+    n_expert_used: int
+    # n-gram block
+    ple_layer: int
+    ple_ngram: int
+    ple_heads_per_ngram: int
+    ple_conv_kernel: int
+    ple_dim: int
+    ple_eos: int
+    ple_image: int  # the token an image row hashes as (and whose embedding the MTP block reads for it)
+    ple_mult: list[int]
+    ple_offsets: list[int]
+    ple_vocab: list[int]
+    recurrent: list[bool] = field(default_factory=list)
+
+    @classmethod
+    def from_gguf(cls, g: GGUF) -> "Config":
+        m = g.metadata
+        a = "qwen4exp."
+        ratios = [r for r in m[a + "attention.compress_ratios"] if r]
+        return cls(
+            n_layer=m[a + "block_count"] - m.get(a + "nextn_predict_layers", 0),
+            d=m[a + "embedding_length"],
+            hc=m[a + "hyper_connection.count"],
+            hc_rank=m[a + "hyper_connection.low_rank"],
+            n_vocab=g.tensors["output.weight"].shape[0],
+            lin_k_heads=m[a + "ssm.group_count"],
+            lin_v_heads=m[a + "ssm.time_step_rank"],
+            lin_dim=m[a + "ssm.state_size"],
+            conv_kernel=m[a + "ssm.conv_kernel"],
+            n_head=m[a + "attention.head_count"],
+            n_kv_head=m[a + "attention.head_count_kv"],
+            head_dim=m[a + "attention.key_length"],
+            rope_dims=m[a + "rope.dimension_count"],
+            rope_base=float(m[a + "rope.freq_base"]),
+            idx_heads=m[a + "attention.indexer.head_count"],
+            idx_dim=m[a + "attention.indexer.key_length"],
+            idx_top_k=m[a + "attention.indexer.top_k"],
+            kpool=ratios[0],
+            n_expert=m[a + "expert_count"],
+            n_expert_used=m[a + "expert_used_count"],
+            ple_layer=m[a + "ple.layers"][0],
+            ple_ngram=m[a + "ple.ngram_size"],
+            ple_heads_per_ngram=m[a + "ple.heads_per_ngram"],
+            ple_conv_kernel=m[a + "ple.conv_kernel"],
+            ple_dim=m[a + "embedding_length_per_layer_input"],
+            ple_eos=m[a + "ple.eos_token_id"],
+            ple_image=m.get(a + "ple.image_token_id") or m[a + "ple.eos_token_id"],
+            ple_mult=list(m[a + "ple.layer_multipliers"]),
+            ple_offsets=list(m[a + "ple.head_offsets"]),
+            ple_vocab=list(m[a + "ple.head_vocab_sizes"]),
+            recurrent=list(m[a + "attention.recurrent_layers"]),
+        )
+
+
+# --------------------------------------------------------------------------- weights
+
+
+@dataclass
+class Q8:
+    """A Q8_0 matrix as MLX 8-bit affine arrays: w uint32 [..., out, in/4], scales/biases f16 [..., out, in/32]."""
+
+    w: mx.array
+    scales: mx.array
+    biases: mx.array
+
+    def __matmul__(self, x: mx.array) -> mx.array:  # W @ x for x [..., in]
+        return mx.quantized_matmul(x, self.w, self.scales, self.biases, transpose=True, group_size=32, bits=8)
+
+    def rows(self, idx: mx.array) -> mx.array:
+        """Rows idx, dequantized to float32."""
+        return mx.dequantize(self.w[idx], self.scales[idx].astype(mx.float32), self.biases[idx].astype(mx.float32), group_size=32, bits=8)
+
+
+class Dense:
+    """A float matrix [out, in] (BF16, F16 or F32)."""
+
+    def __init__(self, w: mx.array):
+        self.w = w
+
+    def __matmul__(self, x: mx.array) -> mx.array:
+        return x @ self.w.T
+
+
+def _q8(raw: np.ndarray) -> Q8:
+    """Raw Q8_0 blocks (..., nb, 34) to MLX 8-bit affine arrays. q + 128 as uint8, scale d, bias -128 d."""
+    a = mx.array(raw)
+    scales = a[..., :2].flatten().view(mx.float16).reshape(raw.shape[:-1])
+    q = mx.bitwise_xor(a[..., 2:], mx.array(0x80, dtype=mx.uint8))
+    w = mx.contiguous(q).reshape(*raw.shape[:-2], raw.shape[-2] * 32).view(mx.uint32)
+    return Q8(w, scales, scales * -128)
+
+
+def _load(g: GGUF, name: str):
+    t = g.tensors[name]
+    raw = g.raw(name)
+    if t.ggml_type == Q8_0:
+        return _q8(raw)
+    if t.ggml_type == BF16:
+        return mx.array(raw).view(mx.bfloat16)
+    return mx.array(raw)
+
+
+def quantize_q8(w: mx.array) -> Q8:
+    """A float matrix [..., C] to Q8_0, the way llama.cpp's quantize does it: per 32 values d = amax / 127,
+    q = round(w / d) with the float32 d, then d stored as f16."""
+    shape = w.shape
+    x = w.astype(mx.float32).reshape(*shape[:-1], shape[-1] // 32, 32)
+    d = mx.abs(x).max(axis=-1, keepdims=True) / 127.0
+    inv = mx.where(d > 0, 1.0 / mx.where(d > 0, d, 1.0), 0.0)
+    q = mx.clip(mx.round(x * inv), -127, 127).astype(mx.int16) + 128
+    wq = q.astype(mx.uint8).reshape(*shape[:-1], shape[-1]).view(mx.uint32)
+    scales = d[..., 0].astype(mx.float16)
+    return Q8(wq, scales, scales * -128)
+
+
+def _mat(g: GGUF, name: str, dense_q8: bool = False):
+    w = _load(g, name)
+    if isinstance(w, Q8):
+        return w
+    if dense_q8 and w.dtype == mx.bfloat16:
+        return quantize_q8(w)
+    return Dense(w)
+
+
+class Weights:
+    def __init__(self, g: GGUF, cfg: Config, verbose: bool = False, dense_q8: bool = False):
+        """dense_q8: hold the BF16 projection matrices as Q8_0 (half the bytes a token reads; close to the
+        checkpoint, not equal)."""
+        t0 = time.time()
+        self.cfg = cfg
+        self.dense_q8 = dense_q8
+
+        def mat(name):
+            return _mat(g, name, dense_q8)
+
+        self.tok_embd = _load(g, "token_embd.weight")
+        self.output = mat("output.weight")
+        self.out_hc = {
+            "norm": _load(g, "output_hc_norm.weight").reshape(cfg.hc, cfg.d),
+            "down": mat("output_hc_down.weight"),
+            "up": mat("output_hc_up.weight"),
+        }
+        self.layers = []
+        for i in range(cfg.n_layer):
+            p = f"blk.{i}."
+            L = {}
+            for part in ("attn", "ffn"):
+                L[f"hc_{part}"] = {
+                    "norm": _load(g, p + f"hc_{part}_norm.weight").reshape(cfg.hc, cfg.d),
+                    "down": mat(p + f"hc_{part}_down_inject.weight"),
+                    "up": mat(p + f"hc_{part}_up.weight"),
+                }
+            if cfg.recurrent[i]:
+                for n in ("attn_qkv_gate", "ssm_beta_alpha", "ssm_out"):
+                    L[n] = mat(p + n + ".weight")
+                L["ssm_conv1d"] = _load(g, p + "ssm_conv1d.weight")
+                L["ssm_dt"] = _load(g, p + "ssm_dt.bias")
+                L["ssm_a"] = _load(g, p + "ssm_a")
+                L["ssm_norm"] = _load(g, p + "ssm_norm.weight")
+            else:
+                for n in ("attn_q", "attn_k", "attn_v", "attn_output", "indexer.q_proj", "indexer.k_proj"):
+                    L[n] = mat(p + n + ".weight")
+                for n in ("attn_q_norm", "attn_k_norm", "indexer.q_norm", "indexer.k_norm"):
+                    L[n] = _load(g, p + n + ".weight")
+            if i == cfg.ple_layer:
+                for n in ("ple_key", "ple_value"):
+                    L[n] = mat(p + n + ".weight")
+                for n in ("ple_norm_key", "ple_norm_query", "ple_norm_conv"):
+                    L[n] = _load(g, p + n + ".weight").reshape(cfg.hc, cfg.d)
+                L["ple_conv1d"] = _load(g, p + "ple_conv1d.weight").astype(mx.float32).reshape(cfg.hc * cfg.d, cfg.ple_conv_kernel)
+            L["router"] = _load(g, p + "ffn_gate_inp.weight")
+            for n in ("gate", "up", "down"):
+                L[f"exp_{n}"] = _load(g, p + f"ffn_{n}_exps.weight")
+                L[f"sh_{n}"] = mat(p + f"ffn_{n}_shexp.weight")
+            L["sh_gate_inp"] = _load(g, p + "ffn_gate_inp_shexp.weight").reshape(-1)
+            mx.eval(_arrays(L))
+            self.layers.append(L)
+            if verbose:
+                print(f"\r  layer {i + 1}/{cfg.n_layer}  {time.time() - t0:5.1f} s", end="", flush=True)
+        mx.eval(self.tok_embd.w, self.output.w, _arrays(self.out_hc))
+        # the n-gram table stays on disk: (rows, 4 blocks, 34 bytes)
+        self.ple_table = g.raw("per_layer_token_embd.weight")
+        if verbose:
+            print(f"\r  loaded in {time.time() - t0:.1f} s, {mx.get_active_memory() / 2**30:.1f} GB")
+
+
+def load_mtp(path: str, cfg: Config, dense_q8: bool = False) -> dict:
+    """The MTP block (layer n_layer) from a GGUF: a layer dict with the trunk's keys plus the "nextn" pieces.
+
+    The drafter file `mtp-...-Q8_0.gguf` holds it at Q8_0 (its own copies of the embedding and output head are
+    not loaded: the trunk's are used)."""
+    g = GGUF(path)
+    p = f"blk.{cfg.n_layer}."
+
+    def mat(name):
+        return _mat(g, name, dense_q8)
+
+    L = {}
+    for part in ("attn", "ffn"):
+        L[f"hc_{part}"] = {"norm": _load(g, p + f"hc_{part}_norm.weight").reshape(cfg.hc, cfg.d),
+                           "down": mat(p + f"hc_{part}_down_inject.weight"), "up": mat(p + f"hc_{part}_up.weight")}
+    for n in ("attn_q", "attn_k", "attn_v", "attn_output", "indexer.q_proj", "indexer.k_proj"):
+        L[n] = mat(p + n + ".weight")
+    for n in ("attn_q_norm", "attn_k_norm", "indexer.q_norm", "indexer.k_norm"):
+        L[n] = _load(g, p + n + ".weight")
+    L["router"] = _load(g, p + "ffn_gate_inp.weight")
+    for n in ("gate", "up", "down"):
+        L[f"exp_{n}"] = _load(g, p + f"ffn_{n}_exps.weight")
+        L[f"sh_{n}"] = mat(p + f"ffn_{n}_shexp.weight")
+    L["sh_gate_inp"] = _load(g, p + "ffn_gate_inp_shexp.weight").reshape(-1)
+    L["eh_proj"] = mat(p + "nextn.eh_proj.weight")
+    L["enorm"] = _load(g, p + "nextn.enorm.weight")
+    L["hnorm"] = _load(g, p + "nextn.hnorm.weight").reshape(cfg.hc, cfg.d)
+    L["hc_head"] = {"norm": _load(g, p + "nextn.hc_head_norm.weight").reshape(cfg.hc, cfg.d),
+                    "down": mat(p + "nextn.hc_head_down.weight"), "up": mat(p + "nextn.hc_head_up.weight")}
+    mx.eval(_arrays(L))
+    return L
+
+
+def _arrays(obj):
+    if isinstance(obj, mx.array):
+        return [obj]
+    if isinstance(obj, Q8):
+        return [obj.w, obj.scales, obj.biases]
+    if isinstance(obj, Dense):
+        return [obj.w]
+    if isinstance(obj, dict):
+        return [a for v in obj.values() for a in _arrays(v)]
+    return []
+
+
+# --------------------------------------------------------------------------- cache
+
+
+@dataclass
+class LinState:
+    conv: mx.array  # [conv_kernel - 1, channels] float32, oldest first
+    S: mx.array  # [HV, 128 (value), 128 (key)] float32
+
+
+@dataclass
+class AttnState:
+    """Buffers with room for `Cache.cap` tokens; rows past `Cache.pos` are not part of the context."""
+
+    kv: mx.array | None = None  # [cap, 2, Hkv, D] keys (normed, rotated) and values, in Cache.kv_dtype
+    kidx: mx.array | None = None  # [cap, idx_dim] raw indexer keys, float32
+    pooled: mx.array | None = None  # [cap // kpool, idx_dim] the pooled, normed, rotated key of each complete block
+
+
+class Shared:
+    """What the caches that share one set of attention buffers (the same `AttnState` objects) have in common: the
+    buffers' room, which cache may write them, and every cache on them.
+
+    A conversation only appends: the writer writes rows from its own position on, and every other cache on the
+    buffers stands at or before that position and reads only its own rows. So a kept copy of a conversation costs
+    its small states, not the buffers (~32 KB a token), and the conversation goes on without copying them.
+    `Qwen4.own` gives a cache that is about to write either the buffers (it is the writer, or there is none and
+    no cache stands past it) or a copy of its own rows.
+    """
+
+    def __init__(self, cap: int = 0):
+        self.cap = cap  # tokens the buffers have room for
+        self.writer = None  # weakref to the Cache that may write, if any
+        self.members = weakref.WeakSet()
+
+
+@dataclass(eq=False)
+class Cache:
+    """One conversation's context, in the form both the prompt pass (here) and the decode step (step.py) use.
+
+    The attention buffers are updated in place: each array has a single owner (the `AttnState` that the caches
+    of `shared` have in common), and MLX reuses an array's memory for an update when it has one.
+    """
+
+    pos: int = 0
+    tokens: list[int] = field(default_factory=list)  # every token so far, for the n-gram hash
+    layers: list = field(default_factory=list)
+    ple_hist: mx.array | None = None  # [(K-1)*ngram, hc*d] the n-gram conv's history
+    shared: Shared = field(default_factory=Shared)
+    kv_dtype: mx.Dtype = mx.float16
+    # the MTP block (when the model has one): its own attention buffers, where row r holds the pair
+    # (residual of position r, token of position r + 1) at position r + 1; mtp_n rows are filled, and
+    # mtp_hs holds the trunk's residuals of positions mtp_n .. pos - 1 (arrays [k, hc, d], in order),
+    # waiting for their next token
+    mtp: AttnState | None = None
+    mtp_n: int = 0
+    mtp_hs: list = field(default_factory=list)
+    # the images in the context, in order: (first row, rows across, rows down). Their rows hold the vision
+    # encoder's output in place of token embeddings, and `tokens` holds ids from IMAGE_BASE up there (`image_ids`)
+    images: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.shared.members.add(self)
+
+    def rope_at(self, rows: np.ndarray) -> np.ndarray:
+        """The rotary positions of cache rows: `rows` itself while the context has no image, else [n, 3] (time,
+        height, width). Text counts on in all three; an image of nx x ny rows starting where the count is t stands
+        at (t, t + its row, t + its column), and the count goes on from t + max(nx, ny) after it."""
+        rows = np.asarray(rows, dtype=np.int64)
+        if not self.images:
+            return rows
+        out = np.repeat(rows[:, None], 3, axis=1)
+        off = 0
+        for r0, nx, ny in self.images:
+            n = nx * ny
+            t = r0 + off
+            i = rows - r0
+            inside = (i >= 0) & (i < n)
+            out[inside] = np.stack([np.full(i.shape, t), t + i // nx, t + i % nx], axis=1)[inside]
+            off += max(nx, ny) - n
+            out[i >= n] = (rows + off)[i >= n, None]
+        return out
+
+    @property
+    def shift(self) -> int:
+        """Rows minus rotary position, for text after the last image."""
+        return sum(nx * ny - max(nx, ny) for _, nx, ny in self.images)
+
+    def text_from(self) -> int:
+        """The first row from which every row is text."""
+        return max((r0 + nx * ny for r0, nx, ny in self.images), default=0)
+
+    @property
+    def cap(self) -> int:
+        return self.shared.cap
+
+    @cap.setter
+    def cap(self, n: int) -> None:
+        self.shared.cap = n
+
+    def mtp_pending(self) -> mx.array | None:
+        """The pending residuals as one array [pos - mtp_n, hc, d] (None if there are none)."""
+        if not self.mtp_hs:
+            return None
+        if len(self.mtp_hs) > 1:
+            self.mtp_hs = [mx.concatenate(self.mtp_hs)]
+        return self.mtp_hs[0]
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def rms_norm(x: mx.array, w: mx.array | None, eps: float = EPS) -> mx.array:
+    return mx.fast.rms_norm(x, w, eps)
+
+
+def rope_sections(half: int, sections: tuple) -> list[int]:
+    """Which of a position's three parts (time, height, width) turns each of the `half` rotated pairs: interleaved
+    t, h, w, t, h, w, ... while a part has pairs left (`sections`), time otherwise. (ggml's IMROPE.)"""
+    return [k if i < 3 * sections[k] else 0 for i in range(half) for k in [i % 3]]
+
+
+def image_ids(digest: bytes, n: int) -> list[int]:
+    """The ids that stand for an image's n rows in a token list: consecutive from a place its digest picks, so that
+    two prompts agree on a row exactly when they agree on the image (and the row), as they do on a token."""
+    h = int.from_bytes(digest[:8], "little")
+    return [IMAGE_BASE + (h + i) % IMAGE_BASE for i in range(n)]
+
+
+def rope(x: mx.array, pos: mx.array, dims: int, base: float, sections: tuple = ROPE_SECTIONS) -> mx.array:
+    """NEOX-style rotation of the first `dims` of the last axis. x [..., T, H, D]; pos [T], or [T, 3] where
+    images are in the context (`Cache.rope_at`)."""
+    half = dims // 2
+    inv = base ** (-mx.arange(0, half, dtype=mx.float32) * 2 / dims)
+    pos = pos.astype(mx.float32)
+    if pos.ndim == 2:
+        pos = pos[:, mx.array(rope_sections(half, sections))]  # [T, half]
+    else:
+        pos = pos[:, None]
+    ang = pos * inv[None, :]  # [T, half]
+    cos, sin = mx.cos(ang)[:, None, :], mx.sin(ang)[:, None, :]
+    x1, x2, rest = x[..., :half], x[..., half:dims], x[..., dims:]
+    return mx.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin, rest], axis=-1)
+
+
+def _tail(x: mx.array, n: int) -> mx.array:
+    """The last n rows of x as an array of its own. (A slice shares its parent's memory: a cache's conv histories,
+    cut from a prompt chunk's activations, kept 67 MB a layer alive, ~2 GB a kept session, until its next pass.)"""
+    return x[mx.arange(x.shape[0] - n, x.shape[0])]
+
+
+def causal_conv(x: mx.array, hist: mx.array, w: mx.array, dilation: int = 1) -> tuple[mx.array, mx.array]:
+    """Depthwise causal conv. x [T, C], hist [(K-1)*dilation, C], w [C, K] with tap K-1 on the newest token.
+
+    Returns y [T, C] and the new history.
+    """
+    K = w.shape[1]
+    T = x.shape[0]
+    xx = mx.concatenate([hist, x], axis=0)
+    H = hist.shape[0]
+    y = 0
+    for k in range(K):
+        lag = (K - 1 - k) * dilation
+        y = y + xx[H - lag : H - lag + T] * w[:, k]
+    return y, _tail(xx, H)
+
+
+# --------------------------------------------------------------------------- fused pieces of the prompt pass
+# Elementwise stretches of the batched pass, compiled so that MLX fuses each into one or two kernels: on a
+# 2,048-token chunk the unfused versions made several passes over 64 MB float32 tensors each (~40% of
+# the time). Same arithmetic; compiled per input shape (a chunk's length), so they are traced a few times.
+
+
+@mx.compile
+def _hc_norm(R: mx.array, norm: mx.array) -> mx.array:
+    """rms_norm per stream, times the norm weights, flattened: R [T, hc, d] -> [T, hc*d]."""
+    ms = (R * R).mean(axis=-1, keepdims=True)
+    return (R * mx.rsqrt(ms + EPS) * norm).reshape(R.shape[0], -1)
+
+
+@mx.compile
+def _hc_mix(xn: mx.array, gate: mx.array, hc_lo: mx.array) -> mx.array:
+    """The mixer's output: mean over the streams of xn * sigmoid(gate). xn, gate [T, hc*d]; hc_lo [hc] picks the shape."""
+    hc = hc_lo.shape[0]
+    a = (xn * mx.sigmoid(gate)).reshape(xn.shape[0], hc, -1)
+    y = a[:, 0]
+    for i in range(1, hc):
+        y = y + a[:, i]
+    return y / hc
+
+
+@mx.compile
+def _silu_scaled(lo: mx.array, inv: mx.array) -> mx.array:
+    x = lo * inv
+    return x * mx.sigmoid(x)
+
+
+@mx.compile
+def _combine(R: mx.array, y: mx.array, inject: mx.array) -> mx.array:
+    return R + (2 * mx.sigmoid(inject))[:, :, None] * y[:, None, :]
+
+
+@mx.compile
+def _conv_silu(xx: mx.array, w: mx.array) -> mx.array:
+    """Depthwise causal conv (kernel K, dilation 1) and silu over xx = [K-1 history rows; T new rows]."""
+    K = w.shape[1]
+    T = xx.shape[0] - (K - 1)
+    y = xx[0:T] * w[:, 0]
+    for k in range(1, K):
+        y = y + xx[k : k + T] * w[:, k]
+    return y * mx.sigmoid(y)
+
+
+@mx.compile
+def _l2(x: mx.array) -> mx.array:
+    return x * mx.rsqrt((x * x).sum(-1, keepdims=True) + EPS)
+
+
+@mx.compile
+def _beta_g(ba: mx.array, dt: mx.array, a: mx.array) -> tuple[mx.array, mx.array]:
+    nv = dt.shape[0]
+    return mx.sigmoid(ba[:, :nv]), mx.logaddexp(ba[:, nv:] + dt, 0.0) * a
+
+
+@mx.compile
+def _norm_gate(o: mx.array, w: mx.array, z: mx.array) -> mx.array:
+    ms = (o * o).mean(axis=-1, keepdims=True)
+    return o * mx.rsqrt(ms + EPS) * w * mx.sigmoid(z)
+
+
+@mx.compile
+def _silu_mul(g: mx.array, u: mx.array) -> mx.array:
+    return g * mx.sigmoid(g) * u
+
+
+def _visible(sel: mx.array, pos0: int, n: int, kpool: int) -> mx.array:
+    """attn_many's visibility as a mask [T, n]: token pos0 + i sees the complete blocks among sel[i] that end at or
+    before it, and the keys of its own unfinished block up to itself."""
+    T = sel.shape[0]
+    r = mx.arange(pos0, pos0 + T)[:, None]
+    nb = n // kpool
+    blk = mx.put_along_axis(mx.zeros((T, nb + 1), dtype=mx.bool_), mx.minimum(sel, nb).astype(mx.int32), mx.array(True), axis=1)[:, :nb]
+    blk = blk & (mx.arange(nb)[None, :] < (r + 1) // kpool)
+    keys = mx.repeat(blk, kpool, axis=1)
+    if nb * kpool < n:
+        keys = mx.concatenate([keys, mx.zeros((T, n - nb * kpool), dtype=mx.bool_)], axis=1)
+    j = mx.arange(n)[None, :]
+    return keys | ((j >= r + 1 - (r + 1) % kpool) & (j <= r))
+
+
+@mx.compile
+def _moe_out(y: mx.array, w: mx.array, sh: mx.array, sh_logit: mx.array) -> mx.array:
+    """sum over the picked experts of w_e * y_e, plus the shared expert times sigmoid of its gate. y [T, k, d]."""
+    out = y[:, 0] * w[:, 0:1]
+    for j in range(1, y.shape[1]):
+        out = out + y[:, j] * w[:, j : j + 1]
+    return out + sh * mx.sigmoid(sh_logit)[:, None]
+
+
+# --------------------------------------------------------------------------- model
+
+
+class Qwen4:
+    def __init__(self, weights: Weights, mtp: dict | None = None):
+        self.w = weights
+        self.cfg = weights.cfg
+        self.mtp = mtp
+        self._inv_hc = mx.array(1.0 / self.cfg.hc)
+        self._hc_shape = mx.zeros((self.cfg.hc,))
+
+    @classmethod
+    def from_gguf(cls, path: str, verbose: bool = False, dense_q8: bool = False, mtp_path: str | None = None) -> "Qwen4":
+        """mtp_path: a GGUF holding the MTP block (the drafter file), to draft tokens with; None = no drafting."""
+        g = GGUF(path)
+        cfg = Config.from_gguf(g)
+        w = Weights(g, cfg, verbose=verbose, dense_q8=dense_q8)
+        return cls(w, load_mtp(mtp_path, cfg) if mtp_path else None)
+
+    MARGIN = 16  # rows kept free at the end of the attention buffers (the decode step writes a few past the context)
+
+    def new_cache(self, kv_dtype=mx.float16) -> Cache:
+        """kv_dtype: float16 (default; llama.cpp keeps its cache in f16 too) or float32 (exact)."""
+        c = self.cfg
+        layers = []
+        for i in range(c.n_layer):
+            if c.recurrent[i]:
+                ch = 2 * c.lin_k_heads * c.lin_dim + c.lin_v_heads * c.lin_dim
+                layers.append(LinState(mx.zeros((c.conv_kernel - 1, ch)), mx.zeros((c.lin_v_heads, c.lin_dim, c.lin_dim))))
+            else:
+                layers.append(AttnState())
+        hist = mx.zeros(((c.ple_conv_kernel - 1) * c.ple_ngram, c.hc * c.d))
+        return Cache(layers=layers, ple_hist=hist, kv_dtype=kv_dtype, mtp=AttnState() if self.mtp is not None else None)
+
+    def own(self, cache: Cache) -> None:
+        """Before `cache` writes its attention buffers: it stays on the shared ones if it is their writer, or if
+        their writer is gone and no other cache on them stands past it (it is then the writer); otherwise it
+        gets buffers of its own (`detach`)."""
+        sh = cache.shared
+        w = sh.writer() if sh.writer is not None else None
+        if w is cache:
+            return
+        if w is None and all(m.pos <= cache.pos and m.mtp_n <= cache.mtp_n for m in sh.members if m is not cache):
+            sh.writer = weakref.ref(cache)
+            return
+        self.detach(cache)
+
+    def detach(self, cache: Cache) -> None:
+        """Give `cache` attention buffers of its own: a copy of its rows, with room for those and no more."""
+        c, n = self.cfg, cache.pos
+        cap = min(cache.cap, -(-(n + self.MARGIN) // 1024) * 1024)
+
+        def own_rows(st: AttnState) -> AttnState:
+            if st.kv is None:
+                assert cache.cap == 0, "the buffers are out of the cache (a pass is running on them)"
+                return AttnState()
+            nb = n // c.kpool
+            new = AttnState(mx.concatenate([st.kv[:n], mx.zeros((cap - n, *st.kv.shape[1:]), dtype=st.kv.dtype)]),
+                            mx.concatenate([st.kidx[:n], mx.zeros((cap - n, c.idx_dim))]),
+                            mx.concatenate([st.pooled[:nb], mx.zeros((cap // c.kpool - nb, c.idx_dim))]))
+            mx.eval(new.kv, new.kidx, new.pooled)
+            return new
+
+        cache.layers = [own_rows(st) if isinstance(st, AttnState) else st for st in cache.layers]
+        if cache.mtp is not None:
+            cache.mtp = own_rows(cache.mtp)
+        cache.shared.members.discard(cache)
+        cache.shared = Shared(cap)
+        cache.shared.members.add(cache)
+        cache.shared.writer = weakref.ref(cache)
+
+    def ensure_room(self, cache: Cache, n: int) -> None:
+        """Make the attention buffers the cache's to write (`own`), and grow them to hold n tokens (by a quarter at
+        least, in steps of 1,024 rows). Everything that writes the buffers calls this first."""
+        self.own(cache)
+        if n + self.MARGIN <= cache.cap:
+            return
+        c = self.cfg
+        cap = -(-max(n + self.MARGIN, cache.cap + cache.cap // 4, 1024) // 1024) * 1024
+        for st in cache.layers + ([cache.mtp] if cache.mtp is not None else []):
+            if not isinstance(st, AttnState):
+                continue
+            add = cap - cache.cap
+            fresh = (mx.zeros((add, 2, c.n_kv_head, c.head_dim), dtype=cache.kv_dtype), mx.zeros((add, c.idx_dim)),
+                     mx.zeros((add // c.kpool, c.idx_dim)))
+            if st.kv is None:
+                st.kv, st.kidx, st.pooled = fresh
+            else:
+                st.kv = mx.concatenate([st.kv, fresh[0]])
+                st.kidx = mx.concatenate([st.kidx, fresh[1]])
+                st.pooled = mx.concatenate([st.pooled, fresh[2]])
+            del fresh
+            mx.eval(st.kv, st.kidx, st.pooled)
+        cache.cap = cap
+
+    # --- hyper-connections ------------------------------------------------
+
+    def hc_mix(self, R: mx.array, P: dict) -> tuple[mx.array, mx.array | None]:
+        """R [T, hc, d] -> mixed [T, d], inject logits [T, hc] (None for the output mixer)."""
+        c = self.cfg
+        xn = _hc_norm(R, P["norm"])
+        lo = P["down"] @ xn
+        inject = None
+        if lo.shape[-1] > c.hc_rank:
+            lo, inject = lo[:, : c.hc_rank], lo[:, c.hc_rank :] / c.hc
+        gate = P["up"] @ _silu_scaled(lo, self._inv_hc)
+        return _hc_mix(xn, gate, self._hc_shape), inject
+
+    @staticmethod
+    def hc_combine(R: mx.array, y: mx.array, inject: mx.array) -> mx.array:
+        return _combine(R, y, inject)
+
+    # --- n-gram block -----------------------------------------------------
+
+    def real_ids(self, tokens: list[int]) -> list[int]:
+        """Token ids with the image rows' ids (`image_ids`) as the image token."""
+        if not tokens or max(tokens) < IMAGE_BASE:
+            return tokens
+        return [t if t < IMAGE_BASE else self.cfg.ple_image for t in tokens]
+
+    def ple_rows(self, cache: Cache, n_new: int) -> np.ndarray:
+        """Table rows [T, n_heads] for the last n_new tokens of cache.tokens (see MODEL.md)."""
+        return self.ple_rows_of(cache.tokens, len(cache.tokens) - n_new, n_new)
+
+    def ple_rows_after(self, context: list[int], new: list[int]) -> np.ndarray:
+        """Table rows for tokens `new` following `context` (only its last ple_ngram - 1 tokens matter)."""
+        tail = context[len(context) - (self.cfg.ple_ngram - 1) :] if context else []
+        return self.ple_rows_of(tail + list(new), len(tail), len(new))
+
+    def ple_rows_of(self, toks: list[int], start: int, n_new: int) -> np.ndarray:
+        """Table rows [n_new, n_heads] for toks[start : start + n_new], with the tokens before start as their context."""
+        c = self.cfg
+        eos = c.ple_eos
+        n_heads = (c.ple_ngram - 1) * c.ple_heads_per_ngram
+        mult = np.array(c.ple_mult, dtype=np.uint64)
+        vocab = np.array(c.ple_vocab, dtype=np.uint64)
+        offs = np.array(c.ple_offsets, dtype=np.uint64)
+        rows = np.zeros((n_new, n_heads), dtype=np.int64)
+        toks = self.real_ids(toks)  # an image row hashes as the image token
+        for i in range(n_new):
+            p = start + i
+            ctx = [toks[p]]
+            cut = False
+            for s in range(1, c.ple_ngram):
+                t = toks[p - s] if p - s >= 0 and not cut else -1
+                cut = cut or t < 0 or t == eos
+                ctx.append(eos if cut else t)
+            ctx = np.array(ctx, dtype=np.uint64)
+            with np.errstate(over="ignore"):
+                prods = ctx * mult[: len(ctx)]
+            for n in range(2, c.ple_ngram + 1):
+                mixed = np.bitwise_xor.reduce(prods[:n])
+                base = (n - 2) * c.ple_heads_per_ngram
+                hs = slice(base, base + c.ple_heads_per_ngram)
+                rows[i, hs] = (mixed % vocab[hs] + offs[hs]).astype(np.int64)
+        return rows
+
+    PLE_THREADS = 32  # the table is read from disk where it is not in the page cache: one row a page fault, so read in parallel
+    _ple_pool: ThreadPoolExecutor | None = None
+
+    def _ple_part(self, rows: np.ndarray) -> np.ndarray:
+        blk = self.w.ple_table[rows]  # [n, 4, 34]
+        d = blk[..., :2].copy().view(np.float16).astype(np.float32)  # [n, 4, 1]
+        q = blk[..., 2:].view(np.int8).astype(np.float32)
+        return q * d  # [n, 4, 32]
+
+    def ple_fetch(self, rows: np.ndarray) -> Future:
+        """Start gathering and dequantizing table rows [T, n_heads]; the future's result is [T, n_heads * ple_dim] float32
+        (numpy). The rows are read by PLE_THREADS threads: a row not in the page cache costs a disk read, and these
+        overlap (a 2,048-token prompt chunk reads ~32k rows: ~1.9 s from disk one at a time, ~0.4 s 32 at a time)."""
+        T = rows.shape[0]
+        flat = rows.reshape(-1)
+        if Qwen4._ple_pool is None:
+            Qwen4._ple_pool = ThreadPoolExecutor(self.PLE_THREADS, thread_name_prefix="qwen4-ple")
+        pool = Qwen4._ple_pool
+        n = 1 if flat.size < 256 else min(self.PLE_THREADS, flat.size // 128)
+        if n == 1:
+            fut: Future = Future()
+            fut.set_result(self._ple_part(flat).reshape(T, -1))
+            return fut
+        parts = [pool.submit(self._ple_part, p) for p in np.array_split(flat, n)]
+        return pool.submit(lambda: np.concatenate([f.result() for f in parts]).reshape(T, -1))
+
+    def ple_embed(self, rows: np.ndarray) -> mx.array:
+        """Gather and dequantize table rows -> [T, n_heads * ple_dim] float32."""
+        return mx.array(self.ple_fetch(rows).result())
+
+    def ple(self, L: dict, R: mx.array, e: mx.array, cache: Cache) -> mx.array:
+        c = self.cfg
+        T = R.shape[0]
+        key = rms_norm((L["ple_key"] @ e).reshape(T, c.hc, c.d), None) * L["ple_norm_key"]
+        query = rms_norm(R, None) * L["ple_norm_query"]
+        s = (key * query).sum(-1) / math.sqrt(c.d)  # [T, hc]
+        gate = mx.sigmoid(mx.sign(s) * mx.sqrt(mx.maximum(mx.abs(s), 1e-6)))
+        value = L["ple_value"] @ e  # [T, d]
+        gated = gate[:, :, None] * value[:, None, :]  # [T, hc, d]
+        cn = (rms_norm(gated, None) * L["ple_norm_conv"]).reshape(T, c.hc * c.d)
+        conv, cache.ple_hist = causal_conv(cn, cache.ple_hist, L["ple_conv1d"], dilation=c.ple_ngram)
+        conv = nn_silu(conv).reshape(T, c.hc, c.d)
+        return R + gated + conv
+
+    # --- token mixers -----------------------------------------------------
+
+    def linear_attn(self, L: dict, x: mx.array, st: LinState) -> mx.array:
+        c = self.cfg
+        T = x.shape[0]
+        nk, nv, D = c.lin_k_heads, c.lin_v_heads, c.lin_dim
+        qkvz = L["attn_qkv_gate"] @ x
+        kd = nk * D
+        qkv, z = qkvz[:, : 2 * kd + nv * D], qkvz[:, 2 * kd + nv * D :]
+        beta, g = _beta_g(L["ssm_beta_alpha"] @ x, L["ssm_dt"], L["ssm_a"])
+        xx = mx.concatenate([st.conv, qkv], axis=0)
+        st.conv = _tail(xx, st.conv.shape[0])
+        conv = _conv_silu(xx, L["ssm_conv1d"])
+        q = _l2(conv[:, :kd].reshape(T, nk, D))
+        k = _l2(conv[:, kd : 2 * kd].reshape(T, nk, D))
+        v = conv[:, 2 * kd :].reshape(T, nv, D)
+        o, st.S = gated_delta(q, k, v, g, beta, st.S)
+        o = _norm_gate(o, L["ssm_norm"], z.reshape(T, nv, D))
+        return L["ssm_out"] @ o.reshape(T, nv * D)
+
+    def sparse_attn(self, L: dict, x: mx.array, st: AttnState, pos0: int, rope_off: int = 0, f16: bool = False, cache: Cache | None = None) -> mx.array:
+        """Sparse attention of T tokens written at cache rows pos0..pos0+T-1 and rotated to the position of row
+        + rope_off (`cache.rope_at`; the row itself without a cache).
+        f16: a chunk's attention in float16 where that is faster (as PROMPT_ATTN_F16)."""
+        c = self.cfg
+        T = x.shape[0]
+        H, Hkv, D = c.n_head, c.n_kv_head, c.head_dim
+        n = pos0 + T
+        at = (lambda rows: mx.array(cache.rope_at(rows))) if cache is not None and cache.images else mx.array
+        pos = at(np.arange(pos0, n) + rope_off)
+
+        qg = (L["attn_q"] @ x).reshape(T, H, 2 * D)
+        q, gate = qg[..., :D], qg[..., D:]
+        q = rope(rms_norm(q, L["attn_q_norm"]), pos, c.rope_dims, c.rope_base)
+        k = rope(rms_norm((L["attn_k"] @ x).reshape(T, Hkv, D), L["attn_k_norm"]), pos, c.rope_dims, c.rope_base)
+        v = (L["attn_v"] @ x).reshape(T, Hkv, D)
+        st.kv[pos0:n] = mx.stack([k, v], axis=1).astype(st.kv.dtype)
+
+        # indexer keys: raw keys cached; each complete block pooled, normed and rotated to its first member
+        st.kidx[pos0:n] = L["indexer.k_proj"] @ x
+        b0, b1 = pos0 // c.kpool, n // c.kpool
+        if b1 > b0:
+            blocks = st.kidx[b0 * c.kpool : b1 * c.kpool].reshape(b1 - b0, c.kpool, c.idx_dim).mean(axis=1)
+            blocks = rope(rms_norm(blocks, L["indexer.k_norm"])[:, None, :], at(np.arange(b0, b1) * c.kpool + rope_off), c.rope_dims, c.rope_base)[:, 0]
+            st.pooled[b0:b1] = blocks
+
+        budget = c.idx_top_k // c.kpool
+        f16 = (f16 or PROMPT_ATTN_F16) and T >= 64 and st.kv.dtype == mx.float16  # a prompt chunk, not a few tokens
+        if n // c.kpool <= budget or (f16 and n <= MASKED_ATTN_MAX):
+            # plain causal while no token sees more than `budget` complete blocks (every block is kept), then (float16
+            # only) with a mask of each token's selected blocks: more work than reading only those keys, but faster up
+            # to ~32k of context (at 12k, 13 ms a layer against attn_many's 28)
+            mask = "causal" if n // c.kpool <= budget else _visible(self._select(L, x, st, pos0, T, pos), pos0, n, c.kpool)[None, None]
+            dt = mx.float16 if f16 else mx.float32
+            kk = st.kv[:n, 0].astype(dt).transpose(1, 0, 2)[None]
+            vv = st.kv[:n, 1].astype(dt).transpose(1, 0, 2)[None]
+            o = mx.fast.scaled_dot_product_attention(q.astype(dt).transpose(1, 0, 2)[None], kk, vv, scale=D**-0.5, mask=mask)
+            o = o[0].transpose(1, 0, 2).astype(mx.float32) * mx.sigmoid(gate)
+        else:
+            sel = self._select(L, x, st, pos0, T, pos)
+            o = K.attn_many(q, st.kv, mx.array([pos0], dtype=mx.uint32), qg.reshape(T, H * 2 * D), sel, H, Hkv, D, c.kpool, budget)
+        return L["attn_output"] @ o.reshape(T, H * D)
+
+    def _select(self, L: dict, x: mx.array, st: AttnState, pos0: int, T: int, pos: mx.array) -> mx.array:
+        """The top blocks by indexer score for each of T tokens [T, budget] (uint32; blocks a token cannot see yet
+        rank last and are skipped by the attention). pos: the tokens' rotary positions."""
+        c = self.cfg
+        budget = c.idx_top_k // c.kpool
+        nb = (pos0 + T) // c.kpool
+        qi = (L["indexer.q_proj"] @ x).reshape(T, c.idx_heads, c.idx_dim)
+        qi = rope(rms_norm(qi, L["indexer.q_norm"]), pos, c.rope_dims, c.rope_base)
+        keys = st.pooled[:nb].T
+        rows = max(1, min(T, (1 << 28) // (c.idx_heads * nb)))  # tokens per pass: dot products of at most ~1 GB
+        out = []
+        for s in range(0, T, rows):
+            e = min(s + rows, T)
+            score = K.head_scores(qi[s:e].reshape(-1, c.idx_dim) @ keys, c.idx_heads, math.sqrt(c.idx_dim))
+            # in ascending order, so the attention walks each token's blocks through memory in order
+            out.append(K.top_blocks(score, pos0 + s, c.kpool, budget))
+            if rows < T:
+                mx.eval(out[-1])
+        return out[0] if len(out) == 1 else mx.concatenate(out)
+
+    # --- MoE ----------------------------------------------------------------
+
+    def moe(self, L: dict, x: mx.array) -> mx.array:
+        c = self.cfg
+        T = x.shape[0]
+        probs = mx.softmax(x @ L["router"].T, axis=-1)
+        k = c.n_expert_used
+        idx = mx.argpartition(-probs, k - 1, axis=-1)[:, :k]
+        w = mx.take_along_axis(probs, idx, axis=-1)
+        w = w / w.sum(-1, keepdims=True)
+
+        sort = T * k >= 64
+        if sort:
+            # (token, expert) pairs in expert order, each pair's input row copied into place: with the rows in
+            # the order of their experts MLX runs its tiled kernel; reading them through lhs_indices instead takes
+            # a row-by-row path ~3x slower (11.1 ms against 3.5 ms for a 2,048-token chunk's gate)
+            flat = idx.reshape(-1)
+            order = mx.argsort(flat)
+            inv = mx.argsort(order)
+            ids = flat[order]
+            src = (order // k).astype(mx.uint32)
+            if MOE_LHS:
+                xe = x[:, None, :]  # [T, 1, d]
+            else:
+                xe, src = x[src][:, None, :], None  # [T * k, 1, d]
+        else:
+            ids, src = idx, None
+            xe = x[:, None, None, :]  # [T, 1, 1, d]
+
+        def gq(Wq: Q8, a, lhs):
+            return mx.gather_qmm(a, Wq.w, Wq.scales, Wq.biases, lhs_indices=lhs, rhs_indices=ids, transpose=True, group_size=32, bits=8,
+                                 sorted_indices=sort)
+
+        h = _silu_mul(gq(L["exp_gate"], xe, src), gq(L["exp_up"], xe, src))
+        y = gq(L["exp_down"], h, None)
+        y = (y[inv] if sort else y).reshape(T, k, c.d)
+        sh = L["sh_down"] @ _silu_mul(L["sh_gate"] @ x, L["sh_up"] @ x)
+        return _moe_out(y, w, sh, x @ L["sh_gate_inp"])
+
+    # --- whole model --------------------------------------------------------
+
+    def __call__(self, tokens: list[int], cache: Cache, last_only: bool = True, e: mx.array | None = None, f16_attn: bool = False,
+                 rows: list | None = None) -> mx.array:
+        """Run tokens after what cache holds. Returns logits [T, vocab] (or [1, vocab]). e: their n-gram rows, if
+        already fetched (`ple_fetch`). f16_attn: the trunk's attention in float16 where that is faster.
+        rows: [(i, array [n, d])], the vision encoder's rows for tokens i .. i + n - 1, which are image rows (their
+        images already in `cache.images`)."""
+        c = self.cfg
+        T = len(tokens)
+        self.ensure_room(cache, cache.pos + T)
+        cache.tokens.extend(tokens)
+        x = self.w.tok_embd.rows(mx.array(self.real_ids(tokens)))  # [T, d]
+        if rows:
+            parts, at = [], 0
+            for i, r in sorted(rows, key=lambda ir: ir[0]):
+                parts += [x[at:i], r.astype(x.dtype)]
+                at = i + r.shape[0]
+            x = mx.concatenate(parts + [x[at:]])
+            assert x.shape[0] == T
+        R = mx.broadcast_to(x[:, None, :], (T, c.hc, c.d))
+        for i, L in enumerate(self.w.layers):
+            if i == c.ple_layer:
+                if e is None:
+                    e = self.ple_embed(self.ple_rows(cache, T))
+                R = self.ple(L, R, e, cache)
+            y, inj = self.hc_mix(R, L["hc_attn"])
+            st = cache.layers[i]
+            y = self.linear_attn(L, y, st) if c.recurrent[i] else self.sparse_attn(L, y, st, cache.pos, f16=f16_attn, cache=cache)
+            R = self.hc_combine(R, y, inj)
+            y, inj = self.hc_mix(R, L["hc_ffn"])
+            R = self.hc_combine(R, self.moe(L, y), inj)
+        cache.pos += T
+        if cache.mtp is not None:
+            cache.mtp_hs.append(R)
+            self.mtp_catch_up(cache)
+        if last_only:
+            R = R[-1:]
+        h, _ = self.hc_mix(R, self.w.out_hc)
+        return self.w.output @ h
+
+    # --- the MTP block --------------------------------------------------------
+
+    def mtp_input(self, tokens: mx.array, h: mx.array) -> mx.array:
+        """The MTP block's residual streams for pairs (h [T, hc, d], next token): eh_proj @ [enorm(embed) ; hnorm(h)] per stream."""
+        c, M = self.cfg, self.mtp
+        T = h.shape[0]
+        en = rms_norm(self.w.tok_embd.rows(tokens), M["enorm"])
+        hn = rms_norm(h, None) * M["hnorm"]
+        inp = mx.concatenate([mx.broadcast_to(en[:, None, :], (T, c.hc, c.d)), hn], axis=-1)
+        return (M["eh_proj"] @ inp.reshape(T * c.hc, 2 * c.d)).reshape(T, c.hc, c.d)
+
+    def mtp_layer(self, R: mx.array, st: AttnState, row0: int, cache: Cache | None = None) -> mx.array:
+        """The MTP block's attention and MoE over pairs at rows row0.. (the positions of rows row0 + 1 ..)."""
+        L = self.mtp
+        y, inj = self.hc_mix(R, L["hc_attn"])
+        R = self.hc_combine(R, self.sparse_attn(L, y, st, row0, rope_off=1, cache=cache), inj)
+        y, inj = self.hc_mix(R, L["hc_ffn"])
+        return self.hc_combine(R, self.moe(L, y), inj)
+
+    def mtp_catch_up(self, cache: Cache) -> None:
+        """Run the MTP block over every pair whose next token the cache holds (all pending residuals but the last)."""
+        H = cache.mtp_pending()
+        n = 0 if H is None else H.shape[0] - 1
+        if n <= 0:
+            return
+        row0 = cache.mtp_n
+        toks = mx.array(self.real_ids(cache.tokens[row0 + 1 : row0 + 1 + n]))  # an image row as the image token
+        self.ensure_room(cache, row0 + n)
+        st = cache.mtp
+        for s in range(0, n, 2048):  # at most a chunk at a time (a prompt pass hands over one chunk; plain steps pile up)
+            e = min(s + 2048, n)
+            R = self.mtp_input(toks[s:e], H[s:e])
+            mx.eval(self.mtp_layer(R, st, row0 + s, cache), st.kv, st.kidx, st.pooled)
+        cache.mtp_n += n
+        cache.mtp_hs = [_tail(H, H.shape[0] - n)]
+        mx.eval(cache.mtp_hs)
+
+
+def nn_silu(x: mx.array) -> mx.array:
+    return x * mx.sigmoid(x)
+
+
+def nn_softplus(x: mx.array) -> mx.array:
+    return mx.logaddexp(x, 0.0)

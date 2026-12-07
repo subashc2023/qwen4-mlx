@@ -1,0 +1,19 @@
+[project]
+name = "qwen4-mlx"
+version = "0.1.0"
+description = "From-scratch MLX inference for Qwen4-35B-A3B on Apple silicon: custom Metal kernels, MTP drafting, batched decoding, an OpenAI-compatible server"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "assets/qwen4/LICENSE"]
+requires-python = ">=3.11"
+dependencies = ["mlx>=0.32", "numpy", "tiktoken", "pillow"]
+
+[project.scripts]
+qwen4 = "qwen4.cli:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["qwen4"]
