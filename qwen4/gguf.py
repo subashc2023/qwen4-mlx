@@ -60,7 +60,7 @@ def _ue4m3_lut() -> np.ndarray:
     exp = (codes >> 3) & 0xF
     man = (codes & 0x7).astype(np.float64)
     raw = np.where(exp == 0, np.ldexp(man, -9), np.ldexp(1.0 + man / 8.0, exp - 7))
-    raw[(codes == 0) | (codes == 0x7F)] = 0.0
+    raw[(codes == 0) | ((codes & 0x7F) == 0x7F)] = 0.0
     return (raw * 0.5).astype(np.float32)
 
 
@@ -107,12 +107,17 @@ class _File:
         self._parse(set(skip))
 
     def close(self) -> None:
+        for t in self.tensors:
+            t.file = None
         if getattr(self, "mm", None) is not None:
             self.mm.close()
             self.mm = None
         if getattr(self, "_f", None) is not None:
             self._f.close()
             self._f = None
+
+    def __del__(self) -> None:
+        self.close()
 
     def _unpack(self, fmt: str):
         value = struct.unpack_from("<" + fmt, self.mm, self._pos)[0]
@@ -264,6 +269,12 @@ class GGUF:
     def close(self) -> None:
         for f in self.files:
             f.close()
+
+    def __enter__(self) -> "GGUF":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     def __contains__(self, name: str) -> bool:
         return name in self.tensors
