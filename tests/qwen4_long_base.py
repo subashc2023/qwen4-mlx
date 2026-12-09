@@ -11,7 +11,7 @@ tokens: 3.8, 7.6, 11.5 and 15 GB) and conversation.json with the text.
 
 The conversation is source files (llama.cpp's, by default, ~13k tokens each) in user messages of two files, each
 answered "Noted.": what a Pi session reading files turns into. It is read in one pass, as the server reads prompts
-(Q8_0 matrices, float16 cache, `--fast-read`), and saved wherever a turn ends nearest
+(Q8_0 matrices, float16 cache, fast reading as the launchd agent has it), and saved wherever a turn ends nearest
 under each length. From a test:
 
     import qwen4_long_base as long_base

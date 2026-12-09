@@ -1,6 +1,6 @@
 """Turns after long reads at long context, timed pass by pass, in one process run as the server is.
 
-On 2026-12-04 a Pi conversation through the server (qwen4/README.md, "A long conversation through Pi") decoded slower as it
+On 2026-12-04 a Pi conversation through the server (README, "A long conversation through Pi") decoded slower as it
 grew, and past 380k the answer after each ~25k-token read stalled (132 tokens at 3.4 tok/s at 386k). The cause found
 with this: every decode pass copied the trunk's attention buffers (fixed 2026-12-05; tests/qwen4_in_place.py). From a
 337k base, turns at 361k, 387k, 411k generated at 22, 14, 15 tok/s before the fix (passes 61-90 ms, the first ones
@@ -10,8 +10,8 @@ That first pass copied the buffers once (the prompt snapshot shared them); with 
 
     python tests/qwen4_long_turn.py [--at 384000] [--turns 2] [--variant ...] [--no-fast-read]
 
-An Engine runs as the server's does (on the main thread, its shelf and memory guard as `qwen4 serve
---fast-read --cache-gb 16 --memory-gb 88`). The conversation so far comes from tests/qwen4_long_base.py (a conversation of source files saved
+An Engine runs as the server's does (on the main thread, its shelf and memory guard as the launchd agent runs
+`qwen4 serve`). The conversation so far comes from tests/qwen4_long_base.py (a conversation of source files saved
 at 128k, 256k, 384k and 500k tokens: built once, loaded in seconds) and goes on the shelf as its kept turn. Then
 `--turns` turns of two more files each (~26k tokens) follow, each answered in a few sentences, every one starting
 from the one before; the read and each decode round are timed, with MLX's memory beside them. `--variant` tries the

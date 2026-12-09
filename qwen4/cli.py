@@ -45,7 +45,19 @@ def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--kv", choices=["f16", "f32"], default="f16", help="key/value cache precision while decoding (default f16, as llama.cpp)")
     p.add_argument("--mtp", type=Path, default=None, help=f"the MTP drafter GGUF (default: the one in {DEFAULT_MTP_DIR}, if any)")
     p.add_argument("--no-mtp", action="store_true", help="decode without drafting")
+    p.add_argument("--lora", type=Path, default=None,
+                   help="a LoRA adapter on the attention projections (PEFT's adapter_model.safetensors, or its directory), merged in as the model loads (qwen4/lora.py)")
+    p.add_argument("--lora-scale", type=float, default=1.0, help="times the adapter's own scale (default 1; 0: the base model)")
     p.add_argument("--draft", type=int, default=2, help="tokens the MTP block drafts per pass while one conversation is decoding (default 2; several together draft one each)")
+
+
+def load_lora(args):
+    """The `--lora` adapter, read anew at each load (None without one)."""
+    if getattr(args, "lora", None) is None:
+        return None
+    from .lora import Lora
+
+    return Lora(args.lora, args.lora_scale)
 
 
 def _resolve(args) -> None:
@@ -67,7 +79,7 @@ def chat(args) -> None:
     enc = ChatEncoder(tok)
     effort = normalize_effort(args.effort)
     t0 = time.perf_counter()
-    model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None)
+    model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None, lora=load_lora(args))
     stepper = Stepper(model, kv_dtype=mx.float32 if args.kv == "f32" else mx.float16, fast_read=args.fast_read)
     print(f"loaded in {time.perf_counter() - t0:.1f}s; effort {effort}. Empty line to quit.", file=sys.stderr)
     messages = [{"role": "system", "content": args.system}] if args.system else []
@@ -143,7 +155,9 @@ def main(argv=None) -> None:
     s.add_argument("--image-rows", type=int, default=4096,
                    help="most rows (tokens) an image may take; a larger one is scaled down (default 4096: 2,048 x 2,048 pixels, llama.cpp's limit)")
     s.add_argument("--cache-dir-on-unload", action="store_true", help="write the kept sessions only as the model is dropped, not after every prompt")
-    s.add_argument("--guest-port", type=int, default=None, help="a second listener for guests (another client): host requests go first, guests keep sessions of their own")
+    s.add_argument("--voices", type=Path, default=Path.home() / ".config" / "qwen4" / "voices",
+                   help="where a request's `surgery.voice` names a .npz (scripts/qwen4_calibrate.py); default ~/.config/qwen4/voices")
+    s.add_argument("--guest-port", type=int, default=None, help="a second listener for guests (Director): host requests go first, guests keep sessions of their own")
     s.add_argument("--guest-parallel", type=int, default=2, help="most guest requests in flight (default 2)")
     s.add_argument("--guest-cache-gb", type=float, default=8.0, help="memory for the guests' kept sessions (default 8)")
     s.add_argument("--pool-port", type=int, default=None, help="a listener for a second class of guests (a pool of workers): its own limit and kept sessions, after host requests")

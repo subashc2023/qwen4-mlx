@@ -1,6 +1,7 @@
 """`qwen4 serve`: an OpenAI-compatible HTTP server on 127.0.0.1 for Qwen4-35B-A3B.
 
-    POST /v1/chat/completions    messages, tools, stream, max_tokens, temperature, top_p, top_k, min_p, seed, reasoning_effort
+    POST /v1/chat/completions    messages, tools, stream, max_tokens, temperature, top_p, top_k, min_p, seed, reasoning_effort,
+                                 logprobs, top_logprobs, resumable, pause_entropy, pause_after, continue_final_message, surgery
     GET  /v1/models, GET /health
 
 One thread owns MLX (the engine, on the main thread). HTTP threads validate and encode a request, hand it
@@ -23,9 +24,9 @@ prompt of `--cache-dir-min-tokens` or more past what is stored; a new prompt the
 
 Guests (`--guest-port`). A second listener whose requests are guests': at most `--guest-parallel` in flight,
 admitted after any waiting host request, with a shelf of kept sessions of their own (never the host's, never
-on disk) that is emptied first when memory runs short. A second guest class
-(`--pool-port`, `--pool-parallel`) has its own limit and shelf, so a pool of workers (a coding agent's subagents)
-and the guests cannot take each other's slots; host requests still go before both.
+on disk) that is emptied first when memory runs short. Director calls in as a guest. A second guest class
+(`--pool-port`, `--pool-parallel`) has its own limit and shelf, so a pool of workers (Pi's subagents) and
+Director cannot take each other's slots; host requests still go before both.
 
 Prefix reuse. The linear-attention state cannot be rolled back, so a kept session is reused only when its
 tokens are a whole prefix of the new prompt: it is forked (arrays shared, copied on first write) and only
@@ -36,12 +37,39 @@ the rest is ingested. Kept, least recently used out first, within a count and a 
   * the session at the end of a turn, if rendering the turn as a client sends it back (reasoning_content,
     content, tool_calls) gives exactly the tokens the session holds; then nothing is ingested twice.
 
-The wire format is the one the Pi coding agent speaks: reasoning streams as
+Shared prefixes. Two prompts that begin alike are read once up to where they part. A prompt that shares
+`HEAD_MIN` tokens or more past what it found kept with another kept or in-flight prompt, without either being a
+whole prefix of the other, has the session kept at that point as it is read (the linear-attention state cannot
+be rolled back, so the first two such prompts are each read; every later one starts from the kept point). And
+a request that shares such a stretch with a prompt still being read waits for the reader to pass it instead of
+reading it too: four questions about one document sent together read the document once.
+
+Branching (for a client that forks, rewinds or redirects a turn; tests/qwen4_branch.py):
+
+  * `logprobs: true` (`top_logprobs: 0..8`): each token with its log-probability under the model's own
+    distribution (before temperature and top-k), the alternatives, and `entropy` (nats) of that distribution.
+  * `continue_final_message: true`: the last message is the assistant's and unfinished; the reply goes on
+    from it (inside its reasoning when it has no `content`, else in its content) and holds only what is new.
+  * `resumable: true`: a turn cut at `max_tokens` leaves its session kept, so going on from it reads nothing
+    (or its last token). Content and reasoning then come back with their outer whitespace.
+  * `pause_entropy: X` (`pause_after: N` tokens, at least 1): the turn stops, `finish_reason: "pause"`, before
+    the first token past N whose distribution has entropy X or more (not inside a tool call), and says what
+    the alternatives were (`pause`). The session is kept at that point with those logits: every continuation
+    of the same text starts there at once and draws its own next token. Such a request decodes without drafts.
+
+Surgery (surgery.py; host only): `surgery: {"voice": NAME, "layer": 27, "strength": 1.0, "streams": [0, 1, 2, 3],
+"ple_gain": 1.0}` changes this request's decode steps. `voice` names `NAME.npz` in `--voices` (written by
+scripts/qwen4_calibrate.py): `strength` times its direction is added to the given residual streams after the
+given layer (or list of layers). `ple_gain` scales the n-gram block's rows. The prompt is read by the model as
+it is, so kept prompts serve every surgery; a turn written under a surgery is kept for requests with that same
+surgery only (to any other request it is text to read), and is not written to the cache dir.
+
+The wire format is Inkling's (inkling/server.py), which Pi already speaks: reasoning streams as
 `reasoning_content`, tool calls arrive whole, and the final chunk carries llama.cpp-style `timings`.
 Images: `image_url` parts with a data: URL (PNG, JPEG, ...; nothing is fetched), when there is a vision encoder
 (--mmproj). An image takes one token per 32 x 32 pixels, at most --image-rows.
 
-Not implemented: n > 1, stop sequences, logprobs, response_format, penalties, video.
+Not implemented: n > 1 (send the request n times: the prompt is read once), stop sequences, response_format, penalties, video.
 """
 
 from __future__ import annotations
@@ -54,6 +82,7 @@ import hmac
 import json
 import os
 import queue
+import re
 import select
 import shutil
 import signal
@@ -71,7 +100,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from .tokenizer import ChatEncoder, Qwen4Tokenizer, ResponseParser, normalize_effort
+from .tokenizer import ChatEncoder, Qwen4Tokenizer, ResponseParser, _reasoning_text, normalize_effort
 
 MAX_CONTEXT = 1 << 20
 MAX_BODY = 64 << 20
@@ -138,14 +167,33 @@ class Job:
         self.tokens, self.sampling, self.max_tokens, self.seed = tokens, sampling, max_tokens, seed
         self.head = head  # tokens of every message but the last (a prefix of `tokens`), 0 if none
         self.thinking, self.use_cache, self.guest = thinking, use_cache, guest
+        self.np = np.asarray(tokens, dtype=np.int32)
+        self.logprobs: int | None = None  # the alternatives to report with each token; None: no log-probabilities
+        self.resumable = False  # keep the session of a turn that stops at max_tokens or pauses
+        self.pause_entropy: float | None = None  # stop before a token drawn from a distribution of this entropy (nats) or more
+        self.pause_after = 1  # ... once this many tokens were generated
+        self.state: str | None = None  # where the parser starts, when the prompt ends inside an assistant turn (continue_final_message)
+        self.base = len(tokens)  # the tokens up to and including the generation prompt
+        self.before = ("", "")  # the reasoning and content the prompt holds after it
+        self.surgery = None  # a `surgery.Surgery` for this request's decode steps
+        self.mark: str | None = None  # what names that surgery: sessions that decoded under it are kept under this mark
         self.out: queue.Queue = queue.Queue()
         self.cancel = threading.Event()
 
 
 class Kept:
-    def __init__(self, kind, tokens, session, logits, nbytes):
+    def __init__(self, kind, tokens, session, logits, nbytes, mark=None):
         self.kind, self.tokens, self.session, self.logits, self.nbytes = kind, tokens, session, logits, nbytes
+        self.mark = mark  # the surgery its turns were written under (None: the model as it is); only such a request starts from it
+        self.np = np.asarray(tokens, dtype=np.int32)
         self.own = max(0, nbytes - session.attn_nbytes())  # without the attention buffers, which kept sessions may share
+
+
+def common(a: np.ndarray, b: np.ndarray) -> int:
+    """How many tokens two prompts begin with alike."""
+    n = min(len(a), len(b))
+    d = np.flatnonzero(a[:n] != b[:n])
+    return int(d[0]) if d.size else n
 
 
 class Shelf:
@@ -164,21 +212,31 @@ class Shelf:
             shared[k] = max(shared.get(k, 0), e.nbytes - e.own, e.session.attn_nbytes())
         return sum(e.own for e in list(self.items.values())) + sum(shared.values())
 
-    def best(self, tokens) -> Kept | None:
-        """The longest kept session whose tokens are a prefix of `tokens`."""
+    def best(self, tokens, mark=None) -> Kept | None:
+        """The longest kept session whose tokens are a prefix of `tokens`: of those written by the model as it is, or
+        under the surgery `mark` names."""
         best = None
         for e in self.items.values():
             n = len(e.tokens)
-            if n <= len(tokens) and (best is None or n > len(best.tokens)) and tokens[:n] == e.tokens:
+            if e.mark in (None, mark) and n <= len(tokens) and (best is None or n > len(best.tokens)) and tokens[:n] == e.tokens:
                 best = e
         if best is not None:
-            self.items.move_to_end(tuple(best.tokens))
+            self.items.move_to_end((best.mark, tuple(best.tokens)))
         return best
 
-    def put(self, kind, tokens, session, logits) -> None:
-        key = tuple(tokens)
+    def longest(self, tokens: np.ndarray, mark=None) -> int:
+        """The length of the longest kept whole prefix of `tokens` (as `best`, without counting as a use)."""
+        return max((len(e.np) for e in self.items.values()
+                    if e.mark in (None, mark) and len(e.np) <= len(tokens) and np.array_equal(e.np, tokens[: len(e.np)])), default=0)
+
+    def shared(self, tokens: np.ndarray) -> int:
+        """The most tokens `tokens` begins with alike with any kept session."""
+        return max((common(e.np, tokens) for e in self.items.values()), default=0)
+
+    def put(self, kind, tokens, session, logits, mark=None) -> None:
+        key = (mark, tuple(tokens))
         self.items.pop(key, None)
-        self.items[key] = Kept(kind, list(tokens), session, logits, session.nbytes())
+        self.items[key] = Kept(kind, list(tokens), session, logits, session.nbytes(), mark)
         # the one just put stays even if it alone is over the limit (a conversation past ~500k tokens is, at 16 GB:
         # dropped, every turn of it would be read again from its start, minutes each); the memory limit still holds
         while len(self.items) > 1 and (len(self.items) > self.max_entries or self.nbytes() > self.max_bytes):
@@ -307,9 +365,12 @@ class Chooser:
     finished request's session in memory until a full collection, which a long-lived server seldom runs
     (tests/qwen4_server_memory.py)."""
 
-    def __init__(self, sampling: Sampling, seed: int | None):
+    def __init__(self, sampling: Sampling, seed: int | None, top: int | None = None, keep: bool = False):
         self.sampling = sampling
         self.key = mx.random.key(seed if seed is not None else int.from_bytes(uuid.uuid4().bytes[:4], "little"))
+        self.top = top  # report each pick's log-probability and entropy with this many alternatives (None: nothing)
+        self.keep = keep  # hold on to the logits last chosen from (`lg`), for a session kept mid-turn
+        self.lg = self.stats = None
 
     def __call__(self, lg: mx.array) -> mx.array:
         """A token from each row of lg [n, vocab], each with its own key."""
@@ -317,7 +378,28 @@ class Chooser:
         for row in range(lg.shape[0]):
             self.key, sub = mx.random.split(self.key)
             picks.append(sample(lg[row], self.sampling, sub))
-        return mx.stack(picks)
+        picks = mx.stack(picks)
+        if self.keep:
+            self.lg = lg
+        if self.top is not None:  # under the model's own distribution: no temperature, nothing cut off
+            lp = lg.astype(mx.float32)
+            lp = lp - mx.logsumexp(lp, axis=-1, keepdims=True)
+            ids = mx.argpartition(-lp, self.top - 1, axis=-1)[:, : self.top] if self.top else None
+            self.stats = (mx.take_along_axis(lp, picks[:, None].astype(mx.int32), axis=-1)[:, 0], -(mx.exp(lp) * lp).sum(axis=-1), ids,
+                          mx.take_along_axis(lp, ids, axis=-1) if self.top else None)
+        return picks
+
+    def rows(self, n: int) -> list[tuple] | None:
+        """For the first n rows last chosen from: (the pick's log-probability, the entropy, [(token, log-probability)] of the
+        likeliest tokens, likeliest first)."""
+        if self.stats is None:
+            return None
+        mine, ent, ids, vals = self.stats
+        self.stats = None
+        mx.eval(mine, ent, ids, vals)
+        mine, ent = mine.tolist(), ent.tolist()
+        alts = [sorted(zip(i, v), key=lambda x: -x[1]) for i, v in zip(ids.tolist(), vals.tolist())] if ids is not None else [[]] * len(mine)
+        return list(zip(mine, ent, alts))[:n]
 
 
 class Stream:
@@ -326,6 +408,7 @@ class Stream:
     def __init__(self, job: Job, sess, cached: int, how: str, cuts: list[int], logits):
         self.job, self.sess, self.cached, self.how, self.cuts, self.logits = job, sess, cached, how, cuts, logits
         self.at = cached
+        self.mark: str | None = None  # the mark of the kept session it started from
         self.lane = None
         self.parser = None
         self.generated: list[int] = []
@@ -334,7 +417,9 @@ class Stream:
         self.t_start = time.perf_counter()
         self.queue_s = self.t_start - job.created
         self.t_prompt = None
-        self.choose = Chooser(job.sampling, job.seed)
+        pausing = job.pause_entropy is not None
+        self.choose = Chooser(job.sampling, job.seed, max(job.logprobs or 0, 5) if pausing else job.logprobs, job.resumable)
+        self.row = 0  # the row of the logits last chosen from that follows everything the session holds
 
 
 class Engine:
@@ -386,7 +471,7 @@ class Engine:
         else:
             self.rows.move_to_end(pic.digest)
         return rows
-    # Lanes draft while at most this many decode together. Measured 2026-12-06 (M5 Max, 128 GB, 500-token replies,
+    # Lanes draft while at most this many decode together. Measured 2026-12-06 (M-series, 128 GB, 500-token replies,
     # total tok/s at 1/2/4/6 lanes): drafting up to 6 lanes 104/137/159/157, never 91/126/164/181, up to 3 lanes
     # 103/134/166/182 (and 192 at 8). A wide batch already fills the GPU, so checking drafts there costs more than
     # it saves. QWEN4_DRAFT_LANES overrides it.
@@ -471,7 +556,7 @@ class Engine:
             return 0, 0
         items = list(self.shelf.items.values())
         prompts = [o for o in items if o.kind == "prompt"]
-        ends = [e for e in items if e.session.n_tokens == len(e.tokens)
+        ends = [e for e in items if e.mark is None and e.session.n_tokens == len(e.tokens)
                 and not any(len(o.tokens) > len(e.tokens) and o.tokens[: len(e.tokens)] == e.tokens for o in prompts)]
         written = nbytes = 0
         for e in ends:
@@ -518,13 +603,31 @@ class Engine:
         """The request to start next: the first host request waiting, else the first guest's whose class (guest or
         pool) has fewer than its limit in flight; a full class does not hold up the other."""
         for i, job in enumerate(self.waiting):
-            if not job.guest:
+            if not job.guest and not self._behind(job):
                 return self.waiting.pop(i)
         for i, job in enumerate(self.waiting):
             limit = self.pool_parallel if job.guest == "pool" else self.guest_parallel
-            if limit is None or self._guests_in_flight(job.guest) < limit:
+            if (limit is None or self._guests_in_flight(job.guest) < limit) and not self._behind(job):
                 return self.waiting.pop(i)
         return None
+
+    def _behind(self, job: Job) -> bool:
+        """Whether a waiting request should go on waiting: a prompt being read has yet to reach the end of what the
+        two begin with alike, and that is `HEAD_MIN` tokens or more past what the request would find kept. The reader
+        keeps its session there (a cut), so the request starts from it instead of reading the same tokens."""
+        if not job.use_cache:
+            return False
+        best, at = None, 0
+        for st in self.streams:
+            if st.lane is None and st.job.guest == job.guest and st.job.use_cache:
+                p = common(job.np, st.job.np)
+                if p > st.at and p > at:
+                    best, at = st, p
+        if best is None or at - self._shelf(job).longest(job.np, job.mark) < self.HEAD_MIN:
+            return False
+        if at < len(best.job.tokens) and at not in best.cuts:
+            best.cuts.append(at)
+        return True
 
     def _shelf(self, job: Job) -> Shelf:
         """Where a request's sessions are kept and looked for: a guest never sees the host's, nor the host a guest's,
@@ -537,7 +640,7 @@ class Engine:
                 return  # memory is short: wait for a request in flight to finish
             job = self._next_waiting()
             if job is None:
-                return
+                return  # guests over their share, or requests waiting for a prompt being read (`_behind`)
             try:
                 self._begin(job)
             except Exception as e:  # noqa: BLE001
@@ -562,14 +665,14 @@ class Engine:
 
     def _begin(self, job: Job) -> None:
         shelf = self._shelf(job)
-        kept = shelf.best(job.tokens) if job.use_cache else None
+        kept = shelf.best(job.tokens, job.mark) if job.use_cache else None
         from_disk = False
         if job.use_cache and self.disk is not None and not job.guest:
             key = self.disk.best(np.asarray(job.tokens, dtype=np.int32), len(kept.tokens) if kept is not None else 0)
             got = self.disk.load(key) if key is not None else None
             if got is not None:
                 shelf.put("prompt", got.tokens, got.session, got.logits)
-                kept = shelf.best(job.tokens)
+                kept = shelf.best(job.tokens, job.mark)
                 if kept is None or len(kept.tokens) < len(got.tokens):  # too large to keep on the shelf: this request takes it
                     kept = Kept("prompt", got.tokens, got.session, got.logits, 0)
                 from_disk = True
@@ -583,9 +686,15 @@ class Engine:
             # a new conversation shares its system prompt and tool list with the previous ones (Pi starts every
             # session and subagent with the same ~8k tokens): keep the session after every message but the last
             cuts = [job.head] if job.use_cache and job.head - cached >= self.HEAD_MIN and job.head < len(job.tokens) else []
+            if job.use_cache:  # and where it parts from another prompt that begins alike: the next such prompt starts there
+                p = max([shelf.shared(job.np)] + [common(job.np, o.job.np) for o in self.streams if o.job.guest == job.guest])
+                if p - cached >= self.HEAD_MIN and p < len(job.tokens) and p not in cuts:
+                    cuts.append(p)
             st = Stream(job, sess, cached, how, cuts, None)
         if from_disk:
             st.how = "disk"
+        st.mark = kept.mark if kept is not None and st.cached else None
+        st.sess.surgery = job.surgery  # a fork has its source's
         self.streams.append(st)
         if st.at == len(job.tokens):
             self._guard(st, self._start, st)
@@ -602,7 +711,7 @@ class Engine:
         st.logits = st.sess.prefill(job.tokens[st.at : end], ahead=job.tokens[end:nxt] or None, images=images)  # the next chunk's n-gram rows read meanwhile
         st.at = end
         if end in st.cuts:
-            self._shelf(job).put("head", job.tokens[:end], st.sess.snapshot(apart=True), st.logits)  # its own rows: many conversations start from it
+            self._shelf(job).put("head", job.tokens[:end], st.sess.snapshot(apart=True), st.logits, st.mark)  # its own rows: many conversations start from it
         if end == len(job.tokens):
             self._start(st)
 
@@ -614,14 +723,18 @@ class Engine:
     def _start(self, st: Stream) -> None:
         job = st.job
         if job.use_cache:
-            self._shelf(job).put("prompt", job.tokens, st.sess.snapshot(), st.logits)
-            if self.disk is not None and not self.disk_on_unload and not job.guest and self.disk.wants(job.tokens, st.sess.nbytes()):
+            self._shelf(job).put("prompt", job.tokens, st.sess.snapshot(), st.logits, st.mark)
+            if st.mark is None and self.disk is not None and not self.disk_on_unload and not job.guest and self.disk.wants(job.tokens, st.sess.nbytes()):
                 self.disk.put(st.sess, st.logits)
         st.t_prompt = time.perf_counter()
         job.out.put(("start",))
         st.parser = ResponseParser(self.tok, job.thinking)
-        st.lane = self.step.Lane(st.sess, st.choose, self.n_draft)
-        self._emit(st, st.lane.start(st.logits))
+        if job.state is not None:
+            st.parser.state = job.state
+        # a request that may pause decodes without drafts: a kept draft cannot be taken back, and the pause must fall before its token
+        st.lane = self.step.Lane(st.sess, st.choose, 0 if job.pause_entropy is not None else self.n_draft)
+        t = st.lane.start(st.logits)
+        self._emit(st, t, (st.choose.rows(1) or [None])[0])
 
     # --- decoding ----------------------------------------------------------------------------
 
@@ -645,14 +758,33 @@ class Engine:
         for st, toks in zip(live, got):
             st.rounds += 1
             st.lanes_seen += len(live)
-            for t in toks:
-                if self._emit(st, t):
+            st.row = len(toks) - 1
+            rows = st.choose.rows(len(toks)) or [None] * len(toks)
+            for t, row in zip(toks, rows):
+                if self._emit(st, t, row):
                     break
 
-    def _emit(self, st: Stream, t: int) -> bool:
-        """Pass one token to the request; True when that ended it."""
+    def _entry(self, t: int | None, row: tuple, top: int) -> dict:
+        """A token as OpenAI's `logprobs.content` holds it, with the entropy of the distribution it was drawn from; without
+        a token, that distribution alone (a pause)."""
+        def one(i: int, lp: float) -> dict:
+            b = self.tok.token_bytes(i)
+            return {"token": b.decode("utf-8", "replace"), "logprob": round(lp, 4), "bytes": list(b)}
+
+        lp, ent, alts = row
+        return {**(one(t, lp) if t is not None else {}), "entropy": round(ent, 4), "top_logprobs": [one(i, v) for i, v in alts[:top]]}
+
+    def _emit(self, st: Stream, t: int, row: tuple | None = None) -> bool:
+        """Pass one token to the request; True when that ended it. `row`: the token's `Chooser.rows` entry, if any."""
         job = st.job
+        if (row is not None and job.pause_entropy is not None and row[1] >= job.pause_entropy and len(st.generated) >= job.pause_after
+                and st.parser.state != "tool"):
+            job.out.put(("pause", self._entry(None, row, st.choose.top)))  # `t` is not part of the turn: whoever goes on draws their own
+            self._finish(st, "pause")
+            return True
         st.generated.append(t)
+        if row is not None and job.logprobs is not None:
+            job.out.put(("logprob", self._entry(t, row, job.logprobs)))
         if st.parser.state == "reasoning":
             st.reasoning_n += 1
         for ev in st.parser.feed(t):
@@ -677,19 +809,28 @@ class Engine:
         self._drop(st)
         if stop == "stop" and job.use_cache and st.generated[-1] == self.tok.im_end:
             self._guard(st, self._keep_turn, job, st.sess, st.parser)
+        elif stop in ("pause", "max tokens") and job.resumable and job.use_cache and st.choose.lg is not None:
+            self._guard(st, self._keep_partial, st)
+
+    def _keep_partial(self, st: Stream) -> None:
+        """Keep the session of a turn that stopped part-way, with the logits that follow what it holds: at a pause that
+        is the turn so far; at max_tokens the turn less its last token, which was chosen and never fed (or the turn)."""
+        logits = st.choose.lg[st.row]
+        mx.eval(logits)
+        self._shelf(st.job).put("partial", list(st.sess.cache.tokens), st.sess, logits, st.job.mark)
 
     def _keep_turn(self, job: Job, sess, parser: ResponseParser) -> None:
         """Keep the finished turn if a client sending it back would render exactly what the session holds."""
         tok = self.tok
-        head = len(job.tokens) - (1 if job.thinking else 2)  # the prompt ends "<think>" (or "<think></think>" with effort off)
+        head = job.base - (1 if job.thinking else 2)  # the generation prompt ends "<think>" (or "<think></think>" with effort off)
         calls = [{"function": {"name": c["name"], "arguments": c["arguments"]}} for c in parser.tool_calls]
-        turn = self.enc.assistant_turn("".join(parser.reasoning), "".join(parser.content), calls)
+        turn = self.enc.assistant_turn(job.before[0] + "".join(parser.reasoning), job.before[1] + "".join(parser.content), calls)
         expect = job.tokens[:head] + turn
         held = sess.cache.tokens + [tok.im_end] + self.nl
         if expect != held:
             return
         logits = sess.step([tok.im_end] + self.nl)[-1]
-        self._shelf(job).put("turn", held, sess, logits)
+        self._shelf(job).put("turn", held, sess, logits, job.mark)
 
 
 # --------------------------------------------------------------------------- HTTP
@@ -698,7 +839,8 @@ class Engine:
 class Reply:
     """Folds the parser's events into OpenAI's shapes: content, reasoning_content, tool_calls."""
 
-    def __init__(self):
+    def __init__(self, raw: bool = False):
+        self.raw = raw  # text as generated, outer whitespace included: a client that goes on from it needs every character
         self.content: list[str] = []
         self.reasoning: list[str] = []
         self.calls: list[dict] = []
@@ -717,16 +859,17 @@ class Reply:
         return {"tool_calls": [call]}
 
     def message(self) -> dict:
-        msg: dict = {"role": "assistant", "content": "".join(self.content).strip()}
+        trim = (lambda s: s) if self.raw else str.strip
+        msg: dict = {"role": "assistant", "content": trim("".join(self.content))}
         if self.reasoning:
-            msg["reasoning_content"] = "".join(self.reasoning).strip()
+            msg["reasoning_content"] = trim("".join(self.reasoning))
         if self.calls:
             msg["tool_calls"] = [{k: v for k, v in c.items() if k != "index"} for c in self.calls]
             msg["content"] = msg["content"] or None
         return msg
 
     def finish_reason(self, stop: str) -> str:
-        return "length" if stop in ("max tokens", "context") else "tool_calls" if self.calls else "stop"
+        return "length" if stop in ("max tokens", "context") else "pause" if stop == "pause" else "tool_calls" if self.calls else "stop"
 
 
 def usage_of(info: dict) -> tuple[dict, dict]:
@@ -743,7 +886,9 @@ def usage_of(info: dict) -> tuple[dict, dict]:
 
 class App:
     def __init__(self, tok: Qwen4Tokenizer, model_id: str, max_tokens: int, effort: str | None, api_key: str | None, log,
-                 vision: bool = False, image_rows: int = 4096):
+                 vision: bool = False, image_rows: int = 4096, voices=None):
+        self.voices = Path(voices) if voices else None  # where `surgery.voice` names a file
+        self._surgeries: OrderedDict[str, object] = OrderedDict()
         self.vision, self.image_rows = vision, image_rows  # whether messages may hold images, and the most rows one takes
         self.tok, self.enc = tok, ChatEncoder(tok)
         self.model_id, self.max_tokens, self.effort, self.api_key, self.log = model_id, max_tokens, effort, api_key, log
@@ -797,6 +942,54 @@ class App:
                 raise BadRequest("every tool call needs `function.name`")
         return out
 
+    def surgery(self, spec) -> tuple[object, str]:
+        """The `surgery` of a request as a `Surgery` and the mark that names it (the voice file's time in it: a voice
+        calibrated again is another surgery)."""
+        from .surgery import Surgery
+
+        if not isinstance(spec, dict) or set(spec) - {"voice", "layer", "strength", "streams", "ple_gain"}:
+            raise BadRequest("`surgery` must be an object of `voice`, `layer`, `strength`, `streams`, `ple_gain`")
+
+        def number(name, default, lo, hi):
+            v = spec.get(name, default)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+                raise BadRequest(f"`surgery.{name}` must be a number in [{lo}, {hi}]")
+            return float(v)
+
+        cfg_layers, hc = 40, 4
+        strength, gain = number("strength", 1.0, -8, 8), number("ple_gain", 1.0, 0, 4)
+        layers = spec.get("layer", 27)
+        layers = layers if isinstance(layers, list) else [layers]
+        streams = spec.get("streams", list(range(hc)))
+        if not layers or any(isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < cfg_layers for i in layers):
+            raise BadRequest(f"`surgery.layer` must be a layer, 0 to {cfg_layers - 1}, or a list of them")
+        if not isinstance(streams, list) or not streams or any(isinstance(h, bool) or not isinstance(h, int) or not 0 <= h < hc for h in streams):
+            raise BadRequest(f"`surgery.streams` must be a list of streams, 0 to {hc - 1}")
+        voice, path = spec.get("voice"), None
+        if voice is not None:
+            if not isinstance(voice, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", voice):
+                raise BadRequest("`surgery.voice` must be a name of letters, digits, - and _")
+            path = self.voices / f"{voice}.npz" if self.voices else None
+            if path is None or not path.is_file():
+                have = sorted(p.stem for p in self.voices.glob("*.npz")) if self.voices and self.voices.is_dir() else []
+                raise BadRequest(f"no voice {voice!r}" + (f"; there are: {', '.join(have)}" if have else " (the server has no --voices directory, or it is empty)"))
+        mark = json.dumps([voice, path.stat().st_mtime_ns if path else 0, sorted(set(layers)), strength, sorted(set(streams)), gain])
+        got = self._surgeries.get(mark)
+        if got is None:
+            steer = None
+            if path is not None and strength:
+                with np.load(path) as z:
+                    v = z["steer"]
+                if v.shape != (cfg_layers, hc, v.shape[-1]):
+                    raise BadRequest(f"voice {voice!r} is not of this model")
+                steer = np.zeros_like(v, dtype=np.float32)
+                for i in set(layers):
+                    steer[i, sorted(set(streams))] = strength * v[i, sorted(set(streams))]
+            got = self._surgeries[mark] = Surgery(steer=steer, ple_gain=gain)
+            while len(self._surgeries) > 8:
+                self._surgeries.popitem(last=False)
+        return got, mark
+
     def job(self, body, guest: bool = False) -> Job:
         if not isinstance(body, dict):
             raise BadRequest("the request body must be a JSON object")
@@ -839,25 +1032,62 @@ class App:
                 pic = pictures[at] = self._picture(part, at)
             return image_ids(pic.digest, pic.nx * pic.ny)
 
+        def flag(name):
+            v = body.get(name)
+            if v is not None and not isinstance(v, bool):
+                raise BadRequest(f"`{name}` must be true or false")
+            return bool(v)
+
+        logprobs = num("top_logprobs", 0, 0, 8, int) if flag("logprobs") else None
+        pause_entropy = num("pause_entropy", None, 0, 100)
+        pause_after = num("pause_after", 1, 1, MAX_CONTEXT, int)
+        resumable = flag("resumable") or pause_entropy is not None
+        unfinished = None  # the assistant's unfinished turn that the reply goes on from
+        if flag("continue_final_message"):
+            unfinished = messages.pop()
+            if unfinished["role"] != "assistant" or unfinished.get("tool_calls") or not messages:
+                raise BadRequest("`continue_final_message` needs a last message from the assistant, without tool calls, after at least one other")
         enc = ChatEncoder(self.tok)  # its own: requests are parsed on several threads, and an encoder holds the callback
         try:
             tokens = enc.encode(messages, body.get("tools") or None, reasoning_effort=effort,
                                 preserve_thinking=kwargs.get("preserve_thinking", True) is not False, image=image)
         except (ValueError, TypeError, KeyError) as e:
             raise BadRequest(f"could not encode the conversation: {e}") from None
+        base, state, before = len(tokens), None, ("", "")
+        if unfinished is not None:
+            # as generated, character for character (a turn in history has its outer whitespace trimmed; this one is still open)
+            reasoning = _reasoning_text(unfinished.get("reasoning_content", unfinished.get("reasoning")))
+            content = unfinished.get("content")
+            if isinstance(content, list):
+                content = "".join(p if isinstance(p, str) else p.get("text", "") for p in content)
+            if reasoning and not thinking:
+                raise BadRequest("the unfinished message has reasoning, and reasoning is off for this request")
+            tokens = tokens + self.tok.encode(reasoning)
+            state = "reasoning" if thinking else "content"
+            if content is not None:  # the reasoning is closed (an empty string says so too)
+                tokens = tokens + ([self.tok.think_c] if thinking else []) + self.tok.encode(content)
+                state = "content"
+            before = (reasoning, content or "")
         if len(tokens) >= MAX_CONTEXT:
             raise BadRequest(f"the prompt is {len(tokens)} tokens; the context is {MAX_CONTEXT}")
         pics = sorted(pictures.values(), key=lambda p: p.at)  # what the whole prompt registered: the head encoding below must not add to it
-        head = 0
-        if len(messages) > 1:
+        head = base if unfinished is not None and base < len(tokens) else 0
+        if unfinished is None and len(messages) > 1:
             try:
                 h = enc.encode(messages[:-1], body.get("tools") or None, add_generation_prompt=False, reasoning_effort=effort,
                                preserve_thinking=kwargs.get("preserve_thinking", True) is not False, image=image)
                 head = len(h) if 0 < len(h) < len(tokens) and tokens[: len(h)] == h else 0
             except (ValueError, TypeError, KeyError):
                 head = 0
-        return Job(tokens, sampling, min(max_tokens, MAX_CONTEXT - len(tokens)), None if seed is None else seed % (1 << 32), thinking,
-                   body.get("cache_prompt") is not False, head, guest, pics)
+        job = Job(tokens, sampling, min(max_tokens, MAX_CONTEXT - len(tokens)), None if seed is None else seed % (1 << 32), thinking,
+                  body.get("cache_prompt") is not False, head, guest, pics)
+        job.logprobs, job.resumable, job.pause_entropy, job.pause_after = logprobs, resumable, pause_entropy, pause_after
+        job.state, job.base, job.before = state, base, before
+        if body.get("surgery") is not None:
+            if guest:
+                raise BadRequest("`surgery` is the host's")
+            job.surgery, job.mark = self.surgery(body["surgery"])
+        return job
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -956,11 +1186,17 @@ class Handler(BaseHTTPRequestHandler):
                     return None
 
     def _respond(self, job: Job, stream: bool, with_usage: bool) -> None:
-        app, reply = self.app, Reply()
+        app, reply = self.app, Reply(raw=job.resumable or job.state is not None)
         base = {"id": job.id, "created": int(job.created), "model": app.model_id}
+        probs: list[dict] = []  # tokens' log-probabilities: streamed with the next piece of text, or all in the one reply
+        pause = None
 
         def chunk(delta: dict, finish=None, **extra) -> bytes:
-            return b"data: " + json.dumps({**base, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **extra}).encode() + b"\n\n"
+            choice = {"index": 0, "delta": delta, "finish_reason": finish}
+            if probs:
+                choice["logprobs"] = {"content": probs[:]}
+                probs.clear()
+            return b"data: " + json.dumps({**base, "object": "chat.completion.chunk", "choices": [choice], **extra}).encode() + b"\n\n"
 
         started = False
         while True:
@@ -984,6 +1220,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(chunk({"role": "assistant", "content": ""}))
                     self.wfile.flush()
                 started = stream
+            elif ev[0] == "logprob":
+                probs.append(ev[1])
+            elif ev[0] == "pause":
+                pause = ev[1]
             elif ev[0] == "event":
                 delta = reply.feed(ev[1])
                 if stream and delta:
@@ -993,15 +1233,16 @@ class Handler(BaseHTTPRequestHandler):
                 info = ev[1]
                 usage, timings = usage_of(info)
                 finish = reply.finish_reason(info["stop"])
+                extra = {"timings": timings, **({"pause": pause} if pause is not None else {})}
                 if stream:
-                    self.wfile.write(chunk({}, finish, timings=timings))
+                    self.wfile.write(chunk({}, finish, **extra))
                     if with_usage:
                         self.wfile.write(b"data: " + json.dumps({**base, "object": "chat.completion.chunk", "choices": [], "usage": usage}).encode() + b"\n\n")
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                 else:
-                    self._send(200, {**base, "object": "chat.completion", "choices": [{"index": 0, "message": reply.message(), "finish_reason": finish}],
-                                     "usage": usage, "timings": timings})
+                    choice = {"index": 0, "message": reply.message(), "finish_reason": finish, **({"logprobs": {"content": probs}} if job.logprobs is not None else {})}
+                    self._send(200, {**base, "object": "chat.completion", "choices": [choice], "usage": usage, **extra})
                 drafts = f", {info['accepted']}/{info['drafted']} drafts kept" if info["drafted"] else ""
                 drafts += f", {info['batch']:.1f} lanes on average" if info["batch"] > 1.05 else ""
                 return app.log(f"{job.id[-6:]} prompt {usage['prompt_tokens']} tok ({info['cached_tokens']} cached, {info['cache']}) "
@@ -1054,7 +1295,8 @@ def serve(args) -> None:
         raise SystemExit("qwen4 serve: --cache-dir-on-unload needs --cache-dir and --idle-unload")
     stopping = threading.Event()
     tok = Qwen4Tokenizer()
-    app = App(tok, args.model_id, args.max_tokens, args.effort, args.api_key, log, vision=bool(getattr(args, "mmproj", None)), image_rows=getattr(args, "image_rows", 4096))
+    app = App(tok, args.model_id, args.max_tokens, args.effort, args.api_key, log, vision=bool(getattr(args, "mmproj", None)), image_rows=getattr(args, "image_rows", 4096),
+              voices=getattr(args, "voices", None))
     app.state = "unloaded" if lazy else "loading"
     app.lazy = lazy
 
@@ -1092,7 +1334,9 @@ def serve(args) -> None:
             t0 = time.perf_counter()
             model = stepper = engine = None
             try:
-                model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None)
+                from .cli import load_lora
+
+                model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None, lora=load_lora(args))
                 stepper = Stepper(model, kv_dtype=mx.float32 if args.kv == "f32" else mx.float16, fast_read=args.fast_read)
                 engine = Engine(stepper, tok, app.inbox, args.cache_entries, args.cache_gb, log, n_draft=args.draft if args.mtp else 0,
                                 parallel=args.parallel, memory_gb=args.memory_gb, guest_parallel=args.guest_parallel if args.guest_port is not None else None,

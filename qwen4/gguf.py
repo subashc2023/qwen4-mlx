@@ -1,7 +1,12 @@
-"""Memory-mapped GGUF reader for Qwen4: metadata, and raw tensor bytes across split files.
+"""Unified memory-mapped GGUF v2/v3 reader across single or split shard files.
 
-Types: F32, F16, BF16 and Q8_0 (blocks of 32 int8 values after one f16 scale). Shapes are in
-numpy order (GGUF stores dimensions fastest-varying first).
+Supports zero-copy raw views and float32 reference dequantization for:
+  - F32 (0), F16 (1), BF16 (30)
+  - Q4_0 (2), Q4_1 (3), Q8_0 (8)
+  - Q4_K (12), Q5_K (13), Q6_K (14)
+  - FP8_E4M3 (26 / custom) and NVFP4 (40: 64 values = 4 UE4M3 scale bytes + 32 nibble bytes)
+
+Shapes are exposed in NumPy / MLX order `[out, in]` (GGUF stores fastest-varying dimension first).
 """
 
 from __future__ import annotations
@@ -14,9 +19,52 @@ from pathlib import Path
 
 import numpy as np
 
-F32, F16, Q8_0, BF16 = 0, 1, 8, 30
-Q8_0_BLOCK = 32
-Q8_0_BYTES = 34
+# ggml tensor type codes
+F32 = GGML_F32 = 0
+F16 = GGML_F16 = 1
+Q4_0 = GGML_Q4_0 = 2
+Q4_1 = GGML_Q4_1 = 3
+Q8_0 = GGML_Q8_0 = 8
+Q4_K = GGML_Q4_K = 12
+Q5_K = GGML_Q5_K = 13
+Q6_K = GGML_Q6_K = 14
+BF16 = GGML_BF16 = 30
+NVFP4 = GGML_NVFP4 = 40
+
+Q4_0_BLOCK, Q4_0_BYTES = 32, 18
+Q4_1_BLOCK, Q4_1_BYTES = 32, 20
+Q8_0_BLOCK, Q8_0_BYTES = 32, 34
+QK_K = 256
+Q4_K_BYTES = 144
+Q5_K_BYTES = 176
+Q6_K_BYTES = 210
+NVFP4_BLOCK = NVFP4_BLOCK_VALUES = 64
+NVFP4_BYTES = NVFP4_BLOCK_BYTES = 36
+
+_BLOCK_SPECS: dict[int, tuple[int, int, str]] = {
+    Q4_0: (Q4_0_BLOCK, Q4_0_BYTES, "Q4_0"),
+    Q4_1: (Q4_1_BLOCK, Q4_1_BYTES, "Q4_1"),
+    Q8_0: (Q8_0_BLOCK, Q8_0_BYTES, "Q8_0"),
+    Q4_K: (QK_K, Q4_K_BYTES, "Q4_K"),
+    Q5_K: (QK_K, Q5_K_BYTES, "Q5_K"),
+    Q6_K: (QK_K, Q6_K_BYTES, "Q6_K"),
+    NVFP4: (NVFP4_BLOCK, NVFP4_BYTES, "NVFP4"),
+}
+
+# E2M1 values doubled (0.5 folded into UE4M3 lookup), matching ggml's kvalues_fp4.
+KVALUES_FP4 = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], dtype=np.float32)
+
+
+def _ue4m3_lut() -> np.ndarray:
+    codes = np.arange(256)
+    exp = (codes >> 3) & 0xF
+    man = (codes & 0x7).astype(np.float64)
+    raw = np.where(exp == 0, np.ldexp(man, -9), np.ldexp(1.0 + man / 8.0, exp - 7))
+    raw[(codes == 0) | (codes == 0x7F)] = 0.0
+    return (raw * 0.5).astype(np.float32)
+
+
+UE4M3_HALF_LUT = _ue4m3_lut()
 
 _SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 _STRING, _ARRAY = 8, 9
@@ -30,20 +78,22 @@ class TensorInfo:
     ggml_type: int
     offset: int  # absolute offset in its file
     nbytes: int
-    file: "_File"
+    file: "_File | None" = None
 
 
-def _nbytes(name: str, shape: tuple[int, ...], ggml_type: int) -> int:
+def tensor_nbytes(name: str, shape: tuple[int, ...], ggml_type: int) -> int:
     n = int(np.prod(shape)) if shape else 1
     if ggml_type == F32:
         return 4 * n
     if ggml_type in (F16, BF16):
         return 2 * n
-    if ggml_type == Q8_0:
-        if shape[-1] % Q8_0_BLOCK:
-            raise ValueError(f"{name}: Q8_0 row length {shape[-1]} is not a multiple of 32")
-        return n // Q8_0_BLOCK * Q8_0_BYTES
-    raise ValueError(f"{name}: unsupported tensor type {ggml_type}")
+    spec = _BLOCK_SPECS.get(ggml_type)
+    if spec is not None:
+        blk_vals, blk_bytes, label = spec
+        if shape[-1] % blk_vals:
+            raise ValueError(f"{name}: {label} row length {shape[-1]} is not a multiple of {blk_vals}")
+        return (n // blk_vals) * blk_bytes
+    raise ValueError(f"{name}: unsupported GGUF tensor type {ggml_type}")
 
 
 class _File:
@@ -55,6 +105,14 @@ class _File:
         self.metadata: dict[str, object] = {}
         self.tensors: list[TensorInfo] = []
         self._parse(set(skip))
+
+    def close(self) -> None:
+        if getattr(self, "mm", None) is not None:
+            self.mm.close()
+            self.mm = None
+        if getattr(self, "_f", None) is not None:
+            self._f.close()
+            self._f = None
 
     def _unpack(self, fmt: str):
         value = struct.unpack_from("<" + fmt, self.mm, self._pos)[0]
@@ -91,8 +149,9 @@ class _File:
         if self.mm[:4] != b"GGUF":
             raise ValueError(f"{self.path} is not a GGUF file")
         self._pos = 4
-        if self._unpack("I") not in (2, 3):
-            raise ValueError(f"{self.path}: unsupported GGUF version")
+        version = self._unpack("I")
+        if version not in (2, 3):
+            raise ValueError(f"{self.path}: unsupported GGUF version {version}")
         n_tensors = self._unpack("Q")
         n_kv = self._unpack("Q")
         for _ in range(n_kv):
@@ -108,29 +167,103 @@ class _File:
         align = int(self.metadata.get("general.alignment", 32))
         start = (self._pos + align - 1) // align * align
         for name, shape, t, off in raw:
-            self.tensors.append(TensorInfo(name, shape, t, start + off, _nbytes(name, shape, t), self))
+            self.tensors.append(TensorInfo(name, shape, t, start + off, tensor_nbytes(name, shape, t), self))
+
+
+def _dequant_q4_k(r: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+    """Dequantize Q4_K super-blocks (..., nblk, 144) to float32."""
+    flat = r.reshape(-1, Q4_K_BYTES)
+    d = flat[:, 0:2].copy().view(np.float16).astype(np.float32)  # (N, 1)
+    dmin = flat[:, 2:4].copy().view(np.float16).astype(np.float32)  # (N, 1)
+    sc_raw = flat[:, 4:16]  # (N, 12)
+    qs = flat[:, 16:144].reshape(-1, 4, 32)  # (N, 4, 32) -> 8 sub-blocks of 32
+
+    scales = np.empty((flat.shape[0], 8), dtype=np.float32)
+    mins = np.empty((flat.shape[0], 8), dtype=np.float32)
+    for j in range(4):
+        scales[:, j] = sc_raw[:, j] & 63
+        mins[:, j] = sc_raw[:, j + 4] & 63
+        scales[:, j + 4] = (sc_raw[:, j + 8] & 0xF) | ((sc_raw[:, j] >> 6) << 4)
+        mins[:, j + 4] = (sc_raw[:, j + 8] >> 4) | ((sc_raw[:, j + 4] >> 6) << 4)
+
+    q_lo = qs & 0xF  # (N, 4, 32)
+    q_hi = qs >> 4   # (N, 4, 32)
+    q_sub = np.stack([q_lo, q_hi], axis=2).reshape(-1, 8, 32).astype(np.float32)
+    out = (d[:, :, None] * scales[:, :, None]) * q_sub - (dmin[:, :, None] * mins[:, :, None])
+    return out.reshape(shape)
+
+
+def _dequant_q6_k(r: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+    """Dequantize Q6_K super-blocks (..., nblk, 210) to float32."""
+    flat = r.reshape(-1, Q6_K_BYTES)
+    ql = flat[:, 0:128].reshape(-1, 2, 64)
+    qh = flat[:, 128:192].reshape(-1, 2, 32)
+    sc = flat[:, 192:208].view(np.int8).astype(np.float32)  # (N, 16)
+    d = flat[:, 208:210].copy().view(np.float16).astype(np.float32)  # (N, 1)
+
+    q1 = ((ql[:, :, 0:32] & 0xF) | (((qh >> 0) & 3) << 4)).astype(np.int8) - 32
+    q2 = ((ql[:, :, 32:64] & 0xF) | (((qh >> 2) & 3) << 4)).astype(np.int8) - 32
+    q3 = ((ql[:, :, 0:32] >> 4) | (((qh >> 4) & 3) << 4)).astype(np.int8) - 32
+    q4 = ((ql[:, :, 32:64] >> 4) | (((qh >> 6) & 3) << 4)).astype(np.int8) - 32
+    q = np.concatenate([q1, q2, q3, q4], axis=2).reshape(-1, 16, 16).astype(np.float32)
+    out = d[:, :, None] * sc[:, :, None] * q
+    return out.reshape(shape)
+
+
+def _dequant_q5_k(r: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+    """Dequantize Q5_K super-blocks (..., nblk, 176) to float32."""
+    flat = r.reshape(-1, Q5_K_BYTES)
+    d = flat[:, 0:2].copy().view(np.float16).astype(np.float32)
+    dmin = flat[:, 2:4].copy().view(np.float16).astype(np.float32)
+    sc_raw = flat[:, 4:16]
+    qh = flat[:, 16:48]  # (N, 32)
+    qs = flat[:, 48:176].reshape(-1, 4, 32)
+
+    scales = np.empty((flat.shape[0], 8), dtype=np.float32)
+    mins = np.empty((flat.shape[0], 8), dtype=np.float32)
+    for j in range(4):
+        scales[:, j] = sc_raw[:, j] & 63
+        mins[:, j] = sc_raw[:, j + 4] & 63
+        scales[:, j + 4] = (sc_raw[:, j + 8] & 0xF) | ((sc_raw[:, j] >> 6) << 4)
+        mins[:, j + 4] = (sc_raw[:, j + 8] >> 4) | ((sc_raw[:, j + 4] >> 6) << 4)
+
+    q_sub = np.empty((flat.shape[0], 8, 32), dtype=np.float32)
+    for n in range(4):
+        hb_lo = ((qh >> (2 * n)) & 1) << 4
+        hb_hi = ((qh >> (2 * n + 1)) & 1) << 4
+        q_sub[:, 2 * n] = (qs[:, n] & 0xF) | hb_lo
+        q_sub[:, 2 * n + 1] = (qs[:, n] >> 4) | hb_hi
+    out = (d[:, :, None] * scales[:, :, None]) * q_sub - (dmin[:, :, None] * mins[:, :, None])
+    return out.reshape(shape)
 
 
 class GGUF:
-    """A model in one or more GGUF files. Given the first file of a split set, opens the rest."""
+    """A model stored in one or more GGUF files. Given `-00001-of-NNNNN.gguf`, opens all shards."""
 
     def __init__(self, path: str | Path, extra: list[str | Path] = (), skip_keys: tuple[str, ...] = _SKIP):
         path = Path(path)
+        self.path = str(path)
         paths = [path]
         m = re.match(r"(.*)-00001-of-(\d{5})\.gguf$", path.name)
         if m:
             n = int(m.group(2))
             paths += [path.with_name(f"{m.group(1)}-{i:05d}-of-{n:05d}.gguf") for i in range(2, n + 1)]
         paths += [Path(p) for p in extra]
-        self.files = [_File(p, skip_keys) for p in paths if p.exists()]
         missing = [str(p) for p in paths if not p.exists()]
         if missing:
             raise FileNotFoundError(f"missing GGUF parts: {missing}")
-        self.metadata = dict(self.files[0].metadata)
+        self.files = [_File(p, skip_keys) for p in paths]
+        self.metadata: dict[str, object] = {}
+        for f in reversed(self.files):
+            self.metadata.update(f.metadata)
         self.tensors: dict[str, TensorInfo] = {}
         for f in self.files:
             for t in f.tensors:
                 self.tensors.setdefault(t.name, t)
+
+    def close(self) -> None:
+        for f in self.files:
+            f.close()
 
     def __contains__(self, name: str) -> bool:
         return name in self.tensors
@@ -138,8 +271,10 @@ class GGUF:
     def raw(self, name: str) -> np.ndarray:
         """Zero-copy view of a tensor's stored bytes.
 
-        F32 -> float32, F16 -> float16, BF16 -> uint16 bit patterns,
-        Q8_0 -> uint8 of shape (*shape[:-1], shape[-1] // 32, 34).
+        - F32 -> float32 `shape`
+        - F16 -> float16 `shape`
+        - BF16 -> uint16 bit patterns `shape`
+        - Block types (Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, NVFP4) -> uint8 `(*shape[:-1], n_blocks, block_bytes)`
         """
         t = self.tensors[name]
         buf = np.frombuffer(t.file.mm, dtype=np.uint8, count=t.nbytes, offset=t.offset)
@@ -149,16 +284,47 @@ class GGUF:
             return buf.view(np.float16).reshape(t.shape)
         if t.ggml_type == BF16:
             return buf.view(np.uint16).reshape(t.shape)
-        return buf.reshape(*t.shape[:-1], t.shape[-1] // Q8_0_BLOCK, Q8_0_BYTES)
+        blk_vals, blk_bytes, _ = _BLOCK_SPECS[t.ggml_type]
+        return buf.reshape(*t.shape[:-1], t.shape[-1] // blk_vals, blk_bytes)
 
     def dequant(self, name: str) -> np.ndarray:
-        """The tensor as float32 (a copy). For small tensors and tests."""
+        """Dequantize a tensor to float32 (a copy). Useful for small tensors and parity tests."""
         t = self.tensors[name]
         r = self.raw(name)
+        if t.ggml_type == F32:
+            return r.copy()
+        if t.ggml_type == F16:
+            return r.astype(np.float32)
         if t.ggml_type == BF16:
             return (r.astype(np.uint32) << 16).view(np.float32)
         if t.ggml_type == Q8_0:
             d = r[..., :2].copy().view(np.float16).astype(np.float32)
             q = r[..., 2:].view(np.int8).astype(np.float32)
             return (q * d).reshape(t.shape)
-        return r.astype(np.float32)
+        if t.ggml_type == Q4_0:
+            d = r[..., :2].copy().view(np.float16).astype(np.float32)
+            qs = r[..., 2:]
+            nib = np.concatenate([qs & 0xF, qs >> 4], axis=-1).astype(np.float32) - 8.0
+            return (nib * d).reshape(t.shape)
+        if t.ggml_type == Q4_1:
+            d = r[..., :2].copy().view(np.float16).astype(np.float32)
+            m = r[..., 2:4].copy().view(np.float16).astype(np.float32)
+            qs = r[..., 4:]
+            nib = np.concatenate([qs & 0xF, qs >> 4], axis=-1).astype(np.float32)
+            return (nib * d + m).reshape(t.shape)
+        if t.ggml_type == NVFP4:
+            d = UE4M3_HALF_LUT[r[..., :4]]  # (..., nblk, 4)
+            qs = r[..., 4:].reshape(*r.shape[:-1], 4, 8)
+            nib = np.concatenate([qs & 0xF, qs >> 4], axis=-1)
+            return (KVALUES_FP4[nib] * d[..., None]).reshape(t.shape)
+        if t.ggml_type == Q4_K:
+            return _dequant_q4_k(r, t.shape)
+        if t.ggml_type == Q5_K:
+            return _dequant_q5_k(r, t.shape)
+        if t.ggml_type == Q6_K:
+            return _dequant_q6_k(r, t.shape)
+        raise ValueError(f"{name}: dequant not implemented for type {t.ggml_type}")
+
+
+# Backward-compatible alias for `inkling.gguf.GGUFFile`
+GGUFFile = GGUF

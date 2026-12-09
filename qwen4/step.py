@@ -25,6 +25,7 @@ import weakref
 import mlx.core as mx
 
 from . import kernels_step as K
+from . import surgery as surgery_
 from .model import AttnState, Cache, Qwen4
 
 
@@ -98,12 +99,13 @@ class Stepper:
         self._fns = {}
         self.compile = True
 
-    def fn(self, nts: tuple, sparse: tuple):
-        """The step for len(nts) sessions feeding nts[b] tokens each (sparse[b]: past the dense length)."""
-        key = (nts, sparse)
+    def fn(self, nts: tuple, sparse: tuple, surgery: bool = False):
+        """The step for len(nts) sessions feeding nts[b] tokens each (sparse[b]: past the dense length). With
+        `surgery` it takes three more inputs (`surgery.rows_of`); without, it is the graph it always was."""
+        key = (nts, sparse, surgery) if surgery else (nts, sparse)
         if key not in self._fns:
-            def step(ids, e, pos, shift, states, nts=nts, sparse=sparse):
-                return self.forward(ids, e, pos, shift, states, nts, sparse)
+            def step(ids, e, pos, shift, states, rb=None, sv=None, bb=None, nts=nts, sparse=sparse):
+                return self.forward(ids, e, pos, shift, states, nts, sparse, rb, sv, bb)
 
             self._fns[key] = mx.compile(step) if self.compile else step
         return self._fns[key]
@@ -141,7 +143,7 @@ class Stepper:
         lo, fac = K.hc_pre(R, norm, down)
         return K.hc_post(R, normf, fac, lo, up, self.cfg.hc_rank), lo
 
-    def _attn(self, L, R, sts: list, pos: list, shift: list, nts: tuple, sparse: tuple, rope_off: int = 0):
+    def _attn(self, L, R, sts: list, pos: list, shift: list, nts: tuple, sparse: tuple, rope_off: int = 0, bias: list | None = None):
         """Hyper-connection mixer, the projections of every row, each session's sparse attention over its own
         buffers sts[b] = [kv, kidx, pooled], then the output projection and residual of every row."""
         c = self.cfg
@@ -150,12 +152,12 @@ class Stepper:
         B = len(nts)
         outs, new = [], []
         for b, span in enumerate(self._spans(nts)):
-            o, st = self._attn_core(L, self._part(proj, span, B), sts[b], pos[b], shift[b], sparse[b], rope_off)
+            o, st = self._attn_core(L, self._part(proj, span, B), sts[b], pos[b], shift[b], sparse[b], rope_off, None if bias is None else bias[b])
             outs.append(o)
             new.append(st)
         return K.out_combine(L["out"], self._join(outs), R, lo, c.hc_rank), new
 
-    def _attn_core(self, L, proj, st, pos, shift, sparse: bool, rope_off: int):
+    def _attn_core(self, L, proj, st, pos, shift, sparse: bool, rope_off: int, bias=None):
         """One session's attention: its rows of the projections in, the attention output of those rows out."""
         c = self.cfg
         kv, kidx, pooled = st
@@ -167,14 +169,17 @@ class Stepper:
         sel = None
         if sparse:
             sc = K.index_scores(iq, pooled, pos, c.kpool)
+            if bias is not None:  # surgery: a passage pulled into the selection, or kept out of it
+                sc = sc + bias
             sel = mx.argpartition(-sc, self.n_sel - 1, axis=-1)[:, : self.n_sel].astype(mx.uint32)
         o = K.attn(q, kv, pos, proj, sel, c.n_head, c.n_kv_head, c.head_dim, c.kpool, self.n_sel)
         return o, [kv, kidx, pooled]
 
-    def _ffn(self, L, R):
+    def _ffn(self, L, R, rb=None):
         c = self.cfg
         y, lo = self._mix(R, L["hc_ffn"])
-        eid, wts, shg = K.route(K.matvec(L["router"], y), c.n_expert_used)
+        lg = K.matvec(L["router"], y)
+        eid, wts, shg = K.route(lg if rb is None else lg + rb, c.n_expert_used)
         h = K.experts_gate_up(y, eid, L["gate"], L["up"], L["sh_gate"], L["sh_up"])
         return K.experts_down_combine(h, eid, wts, shg, L["down"], L["sh_down"], R, lo, c.hc_rank)
 
@@ -184,7 +189,7 @@ class Stepper:
 
     # --- the passes -----------------------------------------------------------------
 
-    def forward(self, ids: mx.array, e: mx.array, pos: list, shift: list, states: list, nts: tuple, sparse: tuple):
+    def forward(self, ids: mx.array, e: mx.array, pos: list, shift: list, states: list, nts: tuple, sparse: tuple, rb=None, sv=None, bb=None):
         """B sessions' tokens as the rows of one pass: session b feeds nts[b] tokens, its rows following the
         previous session's. ids [N] uint32; e [N, 2048] the n-gram rows; pos[b] [1] uint32 the cache row of
         session b's first token, shift[b] [1] uint32 how far its rotary position is below the row (`Cache.shift`:
@@ -224,11 +229,13 @@ class Stepper:
                 li += 1
                 R = K.out_combine(L["out"], self._join(outs), R, lo, c.hc_rank)
             else:
-                R, new = self._attn(L, R, [a[ai] for a in att], pos, shift, nts, sparse)
+                R, new = self._attn(L, R, [a[ai] for a in att], pos, shift, nts, sparse, bias=bb)
                 for b in range(B):
                     att[b][ai] = new[b]
                 ai += 1
-            R = self._ffn(L, R)
+            R = self._ffn(L, R, None if rb is None else rb[i])
+            if sv is not None:
+                R = R + sv[i]
         return self._head(R, self.sw.out_hc), R, [[ple[b], lin[b], att[b]] for b in range(B)]
 
     def mtp_forward(self, ids: mx.array, h: mx.array, pos: list, shift: list, sts: list, nts: tuple, sparse: tuple):
@@ -267,6 +274,7 @@ class Session:
         self.prefill_chunk = prefill_chunk
         self.cache = self.model.new_cache(kv_dtype=stepper.kv_dtype)
         self.last_residual = None
+        self.surgery = None  # a `surgery.Surgery`: what this session's decode steps do differently (forks take it along)
         self._pending = None
         self._ahead = None  # (position, tokens, future of their n-gram rows): fetched while the chunk before ran
 
@@ -300,6 +308,7 @@ class Session:
                         ple_hist=c.ple_hist, shared=sh, kv_dtype=c.kv_dtype, mtp=c.mtp, mtp_n=c.mtp_n, mtp_hs=list(c.mtp_hs), images=list(c.images))
         if not keep and sh.writer is not None and sh.writer() is c:
             sh.writer = weakref.ref(s.cache)
+        s.surgery = self.surgery
         return s
 
     def snapshot(self, apart: bool = False) -> "Session":
@@ -381,6 +390,8 @@ class Session:
         self.model.ensure_room(cache, cache.pos + NT)
         cache.tokens.extend(tokens)
         e = self.model.ple_embed(self.model.ple_rows(cache, NT))
+        if self.surgery is not None:
+            e = self.surgery.ple(e, self.model.real_ids(cache.tokens[-NT - 2 :]), NT, self.cfg.ple_heads_per_ngram, self.cfg.ple_dim)
         pos = mx.array([cache.pos], dtype=mx.uint32)
         sparse = (cache.pos + NT) // self.cfg.kpool > self.stepper.n_sel
         return e, pos, sparse, self._take()
@@ -479,7 +490,11 @@ def verify_many(sessions: list[Session], tokens: list[list[int]]) -> list[mx.arr
     nts = tuple(len(t) for t in tokens)
     ids = mx.array([t for toks in tokens for t in toks], dtype=mx.uint32)
     shift = [s._shift(s.cache.pos) for s in sessions]
-    logits, R, new = stepper.fn(nts, tuple(sparse))(ids, Stepper._join(es), pos, shift, states)
+    if any(s.surgery is not None for s in sessions):
+        extra = surgery_.rows_of([s.surgery for s in sessions], nts, stepper.cfg, [st[2][0][2].shape[0] for st in states])
+        logits, R, new = stepper.fn(nts, tuple(sparse), True)(ids, Stepper._join(es), pos, shift, states, *extra)
+    else:
+        logits, R, new = stepper.fn(nts, tuple(sparse))(ids, Stepper._join(es), pos, shift, states)
     del states, st  # the old buffers must have no other owner (the loop's `st` too), or their updates copy instead of writing in place
     mx.eval(logits, R, new)
     out, B = [], len(sessions)

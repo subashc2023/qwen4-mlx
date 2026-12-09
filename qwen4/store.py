@@ -50,7 +50,8 @@ class Loaded(NamedTuple):
 def _dense(model) -> str:
     """The form of the dense matrices (the fingerprint's weights are the same in both): the states a session holds
     were computed with them, so a session continues only under the same form."""
-    return "q8" if model.w.dense_q8 else "bf16"
+    tag = getattr(model.w, "lora_tag", None)  # a merged adapter is another model
+    return ("q8" if model.w.dense_q8 else "bf16") + (f"+lora-{tag}" if tag else "")
 
 
 def fingerprint(model) -> dict:

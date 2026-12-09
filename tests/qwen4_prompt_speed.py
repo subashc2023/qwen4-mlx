@@ -22,7 +22,7 @@ ROOT = Path(__file__).parent.parent
 
 def text_tokens(tok, n: int) -> list[int]:
     ids = []
-    for path in sorted((ROOT / "qwen4").glob("*.py")) + sorted((ROOT / "tests").glob("*.py")):
+    for path in sorted((ROOT / "qwen4").glob("*.py")) + sorted((ROOT / "inkling").glob("*.py")) + sorted((ROOT / "tests").glob("*.py")):
         ids += tok.encode(f"### {path.relative_to(ROOT)}\n```python\n{path.read_text()}\n```\n")
         if len(ids) >= n:
             return ids[:n]

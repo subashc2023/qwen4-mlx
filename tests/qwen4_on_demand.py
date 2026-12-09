@@ -1,6 +1,6 @@
 """`qwen4 serve` on demand and with guests, end to end over HTTP. One line per check.
 
-It runs the server as a child process (about 40 GB while the model is
+Like `tests/server_smoke.py`, it runs the server as a child process (about 40 GB while the model is
 loaded), which exits with this script even if the script is killed.
 
 Checks, against `--idle-unload 0.1 --cache-dir-on-unload --cache-dir-min-tokens 512 --guest-port --guest-parallel 1 --guest-cache-gb 1`:

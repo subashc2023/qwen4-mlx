@@ -176,8 +176,13 @@ def quantize_q8(w: mx.array) -> Q8:
     return Q8(wq, scales, scales * -128)
 
 
-def _mat(g: GGUF, name: str, dense_q8: bool = False):
+def _mat(g: GGUF, name: str, dense_q8: bool = False, lora=None):
     w = _load(g, name)
+    d = lora.delta(name, g.tensors[name].shape) if lora is not None else None
+    if d is not None:  # a LoRA adapter merged in (lora.py): W + scale * B @ A in float32, back to BF16
+        if isinstance(w, Q8) or w.dtype != mx.bfloat16:
+            raise ValueError(f"{name}: an adapter can be merged into BF16 matrices only")
+        w = (w.astype(mx.float32) + mx.array(d)).astype(mx.bfloat16)
     if isinstance(w, Q8):
         return w
     if dense_q8 and w.dtype == mx.bfloat16:
@@ -186,15 +191,16 @@ def _mat(g: GGUF, name: str, dense_q8: bool = False):
 
 
 class Weights:
-    def __init__(self, g: GGUF, cfg: Config, verbose: bool = False, dense_q8: bool = False):
+    def __init__(self, g: GGUF, cfg: Config, verbose: bool = False, dense_q8: bool = False, lora=None):
         """dense_q8: hold the BF16 projection matrices as Q8_0 (half the bytes a token reads; close to the
-        checkpoint, not equal)."""
+        checkpoint, not equal). lora: a `lora.Lora` merged into the attention matrices."""
         t0 = time.time()
         self.cfg = cfg
         self.dense_q8 = dense_q8
+        self.lora_tag = lora.tag if lora is not None and lora.scale else None
 
         def mat(name):
-            return _mat(g, name, dense_q8)
+            return _mat(g, name, dense_q8, lora)
 
         self.tok_embd = _load(g, "token_embd.weight")
         self.output = mat("output.weight")
@@ -243,6 +249,8 @@ class Weights:
         mx.eval(self.tok_embd.w, self.output.w, _arrays(self.out_hc))
         # the n-gram table stays on disk: (rows, 4 blocks, 34 bytes)
         self.ple_table = g.raw("per_layer_token_embd.weight")
+        if lora is not None:
+            lora.check()
         if verbose:
             print(f"\r  loaded in {time.time() - t0:.1f} s, {mx.get_active_memory() / 2**30:.1f} GB")
 
@@ -562,11 +570,16 @@ class Qwen4:
         self._hc_shape = mx.zeros((self.cfg.hc,))
 
     @classmethod
-    def from_gguf(cls, path: str, verbose: bool = False, dense_q8: bool = False, mtp_path: str | None = None) -> "Qwen4":
-        """mtp_path: a GGUF holding the MTP block (the drafter file), to draft tokens with; None = no drafting."""
+    def from_gguf(cls, path: str, verbose: bool = False, dense_q8: bool = False, mtp_path: str | None = None, lora=None) -> "Qwen4":
+        """mtp_path: a GGUF holding the MTP block (the drafter file), to draft tokens with; None = no drafting.
+        lora: a `lora.Lora` (or the path of one) merged into the attention matrices."""
+        if lora is not None and not hasattr(lora, "delta"):
+            from .lora import Lora
+
+            lora = Lora(lora)
         g = GGUF(path)
         cfg = Config.from_gguf(g)
-        w = Weights(g, cfg, verbose=verbose, dense_q8=dense_q8)
+        w = Weights(g, cfg, verbose=verbose, dense_q8=dense_q8, lora=lora)
         return cls(w, load_mtp(mtp_path, cfg) if mtp_path else None)
 
     MARGIN = 16  # rows kept free at the end of the attention buffers (the decode step writes a few past the context)
@@ -836,12 +849,16 @@ class Qwen4:
 
     # --- MoE ----------------------------------------------------------------
 
-    def moe(self, L: dict, x: mx.array) -> mx.array:
+    def moe(self, L: dict, x: mx.array, tap=None, pick: mx.array | None = None) -> mx.array:
+        """pick: the experts to use [T, k] in place of the k the router ranks first (train.py's gradient check)."""
         c = self.cfg
         T = x.shape[0]
         probs = mx.softmax(x @ L["router"].T, axis=-1)
         k = c.n_expert_used
-        idx = mx.argpartition(-probs, k - 1, axis=-1)[:, :k]
+        # the choice is a constant to a gradient (train.py)
+        idx = mx.stop_gradient(mx.argpartition(-probs, k - 1, axis=-1)[:, :k]) if pick is None else pick
+        if tap is not None:
+            tap(probs, idx)
         w = mx.take_along_axis(probs, idx, axis=-1)
         w = w / w.sum(-1, keepdims=True)
 
@@ -883,6 +900,7 @@ class Qwen4:
         images already in `cache.images`)."""
         c = self.cfg
         T = len(tokens)
+        tap = getattr(self, "tap", None)  # a `surgery.Tap` recording this pass, if set
         self.ensure_room(cache, cache.pos + T)
         cache.tokens.extend(tokens)
         x = self.w.tok_embd.rows(mx.array(self.real_ids(tokens)))  # [T, d]
@@ -904,7 +922,11 @@ class Qwen4:
             y = self.linear_attn(L, y, st) if c.recurrent[i] else self.sparse_attn(L, y, st, cache.pos, f16=f16_attn, cache=cache)
             R = self.hc_combine(R, y, inj)
             y, inj = self.hc_mix(R, L["hc_ffn"])
-            R = self.hc_combine(R, self.moe(L, y), inj)
+            R = self.hc_combine(R, self.moe(L, y, None if tap is None else (lambda p, k, i=i: tap.router(i, p, k))), inj)
+            if tap is not None:
+                tap.residual(i, R)
+        if tap is not None:
+            tap.end(T)
         cache.pos += T
         if cache.mtp is not None:
             cache.mtp_hs.append(R)
