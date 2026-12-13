@@ -3,7 +3,7 @@
 Both ingest the same prompt; then the reference continuation from the llama.cpp fixture is fed to
 each, one token (or --nt tokens) at a time, and their log-probs are compared at every position.
 
-    python tests/qwen4_step.py <...-00001-of-00002.gguf> [--only name] [--nt 1] [--no-compile] [--kv f16|f32] [--q8]
+    python tests/qwen4_step.py <...-00001-of-00002.gguf> [--only name] [--nt 1] [--no-compile] [--kv f16|f32|q8] [--q8]
 """
 
 import argparse
@@ -14,6 +14,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from qwen4.cli import kv_dtype
 from qwen4.model import Qwen4
 from qwen4.step import Session, Stepper
 
@@ -38,7 +39,7 @@ def main():
 
     fx = json.loads(FIXTURE.read_text())
     model = Qwen4.from_gguf(args.gguf, verbose=True, dense_q8=args.q8)
-    stepper = Stepper(model, kv_dtype=mx.float16 if args.kv == "f16" else mx.float32)
+    stepper = Stepper(model, kv_dtype=kv_dtype(args.kv))
     stepper.compile = not args.no_compile
     worst = 0.0
     for name, case in fx.items():

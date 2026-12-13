@@ -98,6 +98,7 @@ class Stepper:
         self.iko = c.n_head * 2 * c.head_dim + 2 * c.n_kv_head * c.head_dim + c.idx_heads * c.idx_dim  # indexer keys in proj
         self._fns = {}
         self.compile = True
+        self.taps: tuple = ()  # layers k for which the step also returns what layer k + 1 reads of the residual streams (`dflash.tap_of`)
 
     def fn(self, nts: tuple, sparse: tuple, surgery: bool = False):
         """The step for len(nts) sessions feeding nts[b] tokens each (sparse[b]: past the dense length). With
@@ -161,7 +162,8 @@ class Stepper:
         """One session's attention: its rows of the projections in, the attention output of those rows out."""
         c = self.cfg
         kv, kidx, pooled = st
-        kidx = mx.slice_update(kidx, proj[:, self.iko :], pos, axes=(0,))
+        mine = proj[:, self.iko :]
+        kidx = mx.slice_update(kidx, mine if kidx.dtype == mine.dtype else mine.astype(kidx.dtype), pos, axes=(0,))
         q, kvn, iq, pooled_new = K.attn_prep(proj, kidx, pos, shift, self.inv_freq, *L["norms"], c.n_head, c.n_kv_head, c.head_dim,
                                              c.idx_heads, c.idx_dim, c.kpool, self.kv_dtype, rope_off)
         kv = mx.slice_update(kv, kvn, pos, axes=(0,))
@@ -196,9 +198,9 @@ class Stepper:
         0 without images); states[b] = [ple_hist, [[conv_hist, S] per recurrent layer], [[kv, kidx, pooled]
         per attention layer]].
 
-        Returns logits [N, vocab], the residual streams after the last layer [N, HC, D], and the B new states,
+        Returns logits [N, vocab], the residual streams after the last layer [N, HC, D], the B new states,
         whose recurrent parts are given as they are after each of the session's tokens ([nts[b], ...];
-        `Session.accept` picks one).
+        `Session.accept` picks one), and the taps: [] or, with `self.taps`, [[N, len(taps) * D]].
         """
         c = self.cfg
         B, spans = len(nts), self._spans(nts)
@@ -209,6 +211,7 @@ class Stepper:
         x = self.model.w.tok_embd.rows(ids)
         R = mx.contiguous(mx.broadcast_to(x[:, None, :], (N, c.hc, c.d)))
         li = ai = 0
+        tapped = []
         for i, L in enumerate(self.sw.layers):
             if i == c.ple_layer:
                 kvp = K.matvec(L["ple"], e)
@@ -219,6 +222,8 @@ class Stepper:
                 R = self._join(parts)
             if c.recurrent[i]:
                 y, lo = self._mix(R, L["hc_attn"])
+                if i - 1 in self.taps:
+                    tapped.append(y)
                 proj = K.matvec(L["proj"], y)
                 outs = []
                 for b, span in enumerate(spans):
@@ -236,7 +241,7 @@ class Stepper:
             R = self._ffn(L, R, None if rb is None else rb[i])
             if sv is not None:
                 R = R + sv[i]
-        return self._head(R, self.sw.out_hc), R, [[ple[b], lin[b], att[b]] for b in range(B)]
+        return self._head(R, self.sw.out_hc), R, [[ple[b], lin[b], att[b]] for b in range(B)], [mx.concatenate(tapped, axis=-1)] if tapped else []
 
     def mtp_forward(self, ids: mx.array, h: mx.array, pos: list, shift: list, sts: list, nts: tuple, sparse: tuple):
         """The MTP block over B sessions' pairs (h [N, HC, D], ids [N]; session b's nts[b] pairs at its rows pos[b]..,
@@ -274,6 +279,7 @@ class Session:
         self.prefill_chunk = prefill_chunk
         self.cache = self.model.new_cache(kv_dtype=stepper.kv_dtype)
         self.last_residual = None
+        self.last_taps = None  # with `Stepper.taps`: the last verify's taps [NT, len(taps) * D]
         self.surgery = None  # a `surgery.Surgery`: what this session's decode steps do differently (forks take it along)
         self._pending = None
         self._ahead = None  # (position, tokens, future of their n-gram rows): fetched while the chunk before ran
@@ -492,11 +498,11 @@ def verify_many(sessions: list[Session], tokens: list[list[int]]) -> list[mx.arr
     shift = [s._shift(s.cache.pos) for s in sessions]
     if any(s.surgery is not None for s in sessions):
         extra = surgery_.rows_of([s.surgery for s in sessions], nts, stepper.cfg, [st[2][0][2].shape[0] for st in states])
-        logits, R, new = stepper.fn(nts, tuple(sparse), True)(ids, Stepper._join(es), pos, shift, states, *extra)
+        logits, R, new, F = stepper.fn(nts, tuple(sparse), True)(ids, Stepper._join(es), pos, shift, states, *extra)
     else:
-        logits, R, new = stepper.fn(nts, tuple(sparse))(ids, Stepper._join(es), pos, shift, states)
+        logits, R, new, F = stepper.fn(nts, tuple(sparse))(ids, Stepper._join(es), pos, shift, states)
     del states, st  # the old buffers must have no other owner (the loop's `st` too), or their updates copy instead of writing in place
-    mx.eval(logits, R, new)
+    mx.eval(logits, R, new, F)
     out, B = [], len(sessions)
     for s, span, nw in zip(sessions, Stepper._spans(nts), new):
         att = iter(nw[2])  # the attention buffers go back at once: other sessions may stand on them
@@ -505,6 +511,7 @@ def verify_many(sessions: list[Session], tokens: list[list[int]]) -> list[mx.arr
                 st.kv, st.kidx, st.pooled = next(att)
         s._pending = (span[1], nw[:2])
         s.last_residual = Stepper._part(R, span, B)
+        s.last_taps = Stepper._part(F[0], span, B) if F else None
         out.append(Stepper._part(logits, span, B))
     return out
 
@@ -585,6 +592,8 @@ def advance(lanes: list[Lane], stop_ids=(), draft: bool = True) -> list[list[int
         while a < len(d) and ys[a] == d[a] and d[a] not in stop:
             a += 1
         ln.sess.accept(a + 1)
+        if a < len(d) and hasattr(ln.choose, "used"):  # draws made for rows that are not kept (`Chooser.used`)
+            ln.choose.used(a + 1)
         ln.drafted += len(d)
         ln.accepted += a
         ln.passes += 1

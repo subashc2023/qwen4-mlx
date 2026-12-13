@@ -1,7 +1,8 @@
-"""A running `qwen4 serve`, end to end: streaming, a tool call and its result, prefix reuse across turns, and
-several requests at once (a seeded answer the same alone and in company; a long prompt read while others decode).
+"""A running `qwen4 serve`, end to end: streaming, a tool call and its result, prefix reuse across turns,
+string arguments that read as JSON, and several requests at once (a seeded answer the same alone and in
+company; a long prompt read while others decode).
 
-    python tests/qwen4_server.py [--port 8082] [--only turns|parallel]
+    python tests/qwen4_server.py [--port 8082] [--only turns|typed|parallel]
 """
 
 import argparse
@@ -13,6 +14,10 @@ import urllib.request
 TOOLS = [{"type": "function", "function": {
     "name": "read_file", "description": "Read a text file from the workspace.",
     "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "path relative to the workspace"}}, "required": ["path"]}}}]
+WRITE = {"type": "function", "function": {
+    "name": "write_file", "description": "Create or overwrite a text file in the workspace.",
+    "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "path relative to the workspace"},
+                                                    "content": {"type": "string", "description": "the whole text of the file"}}, "required": ["path", "content"]}}}
 
 
 def post(port, body, stream=False):
@@ -41,12 +46,11 @@ def post(port, body, stream=False):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8082)
-    ap.add_argument("--only", choices=["turns", "parallel"], default=None)
+    ap.add_argument("--only", choices=["turns", "typed", "parallel"], default=None)
     args = ap.parse_args()
-    if args.only != "parallel":
-        turns(args)
-    if args.only != "turns":
-        parallel(args)
+    for part in (turns, typed, parallel):
+        if args.only in (None, part.__name__):
+            part(args)
     print("all ok")
 
 
@@ -80,6 +84,38 @@ def turns(args):
     t = r["timings"]
     print(f"turn 3: {t['prompt_n']} new prompt tok ({t['cache_n']} cached, {t['cache']}), {t['predicted_n']} tok at {t['predicted_per_second']} tok/s")
     print(f"  content: {r['choices'][0]['message']['content'][:300]!r}")
+
+
+def typed(args):
+    """File contents that are JSON, or a bare number, reach the client as the strings the tool asks for, and the turn
+    that wrote them is kept: the request that brings the results goes on from it."""
+    tools = TOOLS + [WRITE]
+    msgs = [{"role": "system", "content": "You are a coding agent working in a small repository. Use the tools; do not ask questions."},
+            {"role": "user", "content": 'Create two files with write_file: package.json for a private project named "demo" at version 1.0.0 with a '
+                                        '"test" script that runs "node test.js", and VERSION holding only the number 3.'}]
+    files, held = {}, 0
+    for turn in range(1, 5):
+        r = post(args.port, {"messages": msgs, "tools": tools, "max_tokens": 4000, "seed": 1}, stream=True)
+        m, t = r["message"], r["timings"]
+        print(f"typed turn {turn}: finish {r['finish']}, {t['prompt_n']} new prompt tok ({t['cache_n']} cached, {t['cache']}), {t['predicted_n']} tok")
+        # a turn that is not kept leaves only its prompt to go on from (a rerun finds this very prompt kept, which is as good)
+        assert t["cache_n"] >= held, f"the turn with the calls was not kept: {t['cache_n']} tokens reused ({t['cache']}), it held {held}"
+        held = t["cache_n"] + t["prompt_n"] + t["predicted_n"] - 1
+        if not m["tool_calls"]:
+            break
+        msgs.append({"role": "assistant", "content": m["content"] or None, "reasoning_content": m["reasoning_content"], "tool_calls": m["tool_calls"]})
+        for call in m["tool_calls"]:
+            a = json.loads(call["function"]["arguments"])
+            print(f"  {call['function']['name']} {a!r}")
+            assert call["function"]["name"] == "write_file", call
+            assert isinstance(a.get("path"), str) and isinstance(a.get("content"), str), f"path and content must be strings: {a!r}"
+            files[a["path"].lstrip("./")] = a["content"]
+            msgs.append({"role": "tool", "tool_call_id": call["id"], "content": f"wrote {len(a['content'])} characters to {a['path']}"})
+    assert set(files) >= {"package.json", "VERSION"}, f"expected both files, got {sorted(files)}"
+    pkg = json.loads(files["package.json"])
+    assert pkg.get("name") == "demo" and pkg.get("version") == "1.0.0", pkg
+    assert files["VERSION"].strip() == "3", files["VERSION"]
+    print(f"  package.json is {len(files['package.json'])} characters of JSON, VERSION is {files['VERSION']!r}")
 
 
 QUESTIONS = [
@@ -127,6 +163,11 @@ def parallel(args):
     print(f"parallel: 4 requests at once, {total} tokens in {wall:.1f}s = {total / wall:.1f} tok/s in all; "
           f"seeded answer the same as alone: {same}")
     assert same, (alone["choices"][0]["message"]["content"][:200], rs[0]["choices"][0]["message"]["content"][:200])
+    for seed in (101, 102, 103, 104):  # more seeds: with one, an equal answer can be luck (it was, until `Chooser.used`)
+        a = post(args.port, body(QUESTIONS[0], seed, max_tokens=60))["choices"][0]["message"]["content"]
+        b = together(args.port, [body(q, seed + i, max_tokens=60) for i, q in enumerate(QUESTIONS)])[0]["choices"][0]["message"]["content"]
+        assert a == b, (seed, a[:200], b[:200])
+    print("parallel: four more seeds, each answer the same alone and among three others")
     # decoded together: each shared its passes (a short answer, such as the haiku's ~20 tokens, can finish
     # before the last request joins), and some ran with nearly all four
     batches = [r["timings"]["batch"] for r in rs]

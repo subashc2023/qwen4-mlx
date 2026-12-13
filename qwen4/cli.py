@@ -12,8 +12,16 @@ import time
 from pathlib import Path
 
 DEFAULT_GGUF_DIR = Path.home() / "models" / "qwen4" / "gguf" / "UD-Q8_K_XL"
+KV = ("f16", "f32", "q8")  # --kv
 DEFAULT_MTP_DIR = Path.home() / "models" / "qwen4" / "gguf" / "MTP"
 DEFAULT_MMPROJ_DIR = Path.home() / "models" / "qwen4" / "gguf" / "mmproj"
+
+
+def kv_dtype(name: str):
+    """The key/value cache's dtype for a --kv name (`Stepper(kv_dtype=)`)."""
+    import mlx.core as mx
+
+    return {"f16": mx.float16, "f32": mx.float32, "q8": mx.int8}[name]
 
 
 def find_gguf() -> Path:
@@ -42,7 +50,8 @@ def _common(p: argparse.ArgumentParser) -> None:
                    help="read prompts with reduced-precision matrix products (TF32, and float16 attention up to 24k of context): "
                         "1.5-1.9x faster reading, the same generation speed, answers slightly further from the exact pass "
                         "(KL mean 3-5e-3 against 2e-3; Q8_0 itself costs ~1e-2)")
-    p.add_argument("--kv", choices=["f16", "f32"], default="f16", help="key/value cache precision while decoding (default f16, as llama.cpp)")
+    p.add_argument("--kv", choices=KV, default="f16", help="the attention key/value cache: f16 (default, as llama.cpp), f32 (exact) or "
+                   "q8 (8 bits an element: about half of f16's memory, for long conversations and more kept sessions)")
     p.add_argument("--mtp", type=Path, default=None, help=f"the MTP drafter GGUF (default: the one in {DEFAULT_MTP_DIR}, if any)")
     p.add_argument("--no-mtp", action="store_true", help="decode without drafting")
     p.add_argument("--lora", type=Path, default=None,
@@ -80,7 +89,7 @@ def chat(args) -> None:
     effort = normalize_effort(args.effort)
     t0 = time.perf_counter()
     model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None, lora=load_lora(args))
-    stepper = Stepper(model, kv_dtype=mx.float32 if args.kv == "f32" else mx.float16, fast_read=args.fast_read)
+    stepper = Stepper(model, kv_dtype=kv_dtype(args.kv), fast_read=args.fast_read)
     print(f"loaded in {time.perf_counter() - t0:.1f}s; effort {effort}. Empty line to quit.", file=sys.stderr)
     messages = [{"role": "system", "content": args.system}] if args.system else []
     sampling = SAMPLING_THINKING if effort != "off" else SAMPLING_DIRECT

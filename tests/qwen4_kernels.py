@@ -203,8 +203,13 @@ def main():
             kidx[p0 : p0 + NT] = projA[:, IQO + IH * ID :]
             pos = mx.array([p0], dtype=mx.uint32)
             qn, kn, iqn, ikn = (mx.random.normal((n,)) * 0.1 + 1 for n in (DH, DH, ID, ID))
-            for kvdt in (mx.float32, mx.float16):
-                q_, kvn, iq, pooled = K.attn_prep(projA, kidx, pos, mx.array([0], dtype=mx.uint32), inv, qn, kn, iqn, ikn, H, HKV, DH, IH, ID, KP, kvdt)
+            for kvdt in (mx.float32, mx.float16, mx.int8):
+                kx = kidx.astype(K.kidx_dtype(kvdt))  # float16 beside the 8-bit cache
+                q_, kvn, iq, pooled = K.attn_prep(projA, kx, pos, mx.array([0], dtype=mx.uint32), inv, qn, kn, iqn, ikn, H, HKV, DH, IH, ID, KP, kvdt)
+                if kvdt == mx.int8:  # the 8-bit form: codes and scales, read back as the attention kernels read them
+                    assert kvn.shape == (NT, 2, HKV, K.kv_width(DH, kvdt)) and kvn.dtype == mx.int8, (kvn.shape, kvn.dtype)
+                    raw = kvn
+                    kvn = K.kv8_floats(raw, DH)
                 tpos = mx.arange(p0, p0 + NT)
                 qg = projA[:, : H * 2 * DH].reshape(NT, H, 2 * DH)
                 q_ref = rope(rms(qg[..., :DH], qn), tpos, 64, 1e7)
@@ -212,12 +217,24 @@ def main():
                 k_ref = rope(rms(kr, kn), tpos, 64, 1e7)
                 v_ref = projA[:, H * 2 * DH + HKV * DH : H * 2 * DH + 2 * HKV * DH].reshape(NT, HKV, DH)
                 iq_ref = rope(rms(projA[:, IQO : IQO + IH * ID].reshape(NT, IH, ID), iqn), tpos, 64, 1e7)
-                tol = 2e-5 if kvdt == mx.float32 else 1e-3
+                tol = 2e-5 if kvdt == mx.float32 else 1e-3 if kvdt == mx.float16 else 4.5e-3  # half a step of 1/127
                 check(f"attn_prep q @{p0}", q_, q_ref)
                 check(f"attn_prep k @{p0} {kvdt}", kvn[:, 0], k_ref, tol)
                 check(f"attn_prep v @{p0} {kvdt}", kvn[:, 1], v_ref, tol)
                 check(f"attn_prep iq @{p0}", iq, iq_ref)
-                allk = kidx
+                if kvdt == mx.int8:
+                    # the prompt pass writes the same form with MLX ops: equal to the kernel's but for a code at a
+                    # rounding edge (the two compute the floats a few ulps apart)
+                    mine = K.kv8(mx.stack([k_ref, v_ref], axis=1))
+                    off = np.abs(np.array(mine[..., :DH]).astype(np.int32) - np.array(raw[..., :DH]).astype(np.int32))
+                    ok = off.max() <= 1 and (off != 0).mean() < 0.02
+                    print(f"  {'ok ' if ok else 'BAD'} {'kv8 = attn_prep codes':28s} {(off != 0).mean():.2%} differ, by at most {off.max()}")
+                    if not ok:
+                        FAILS.append("kv8 codes")
+                    check(f"kv8 scales @{p0}", mx.contiguous(mine[..., DH:]).view(mx.float16), mx.contiguous(raw[..., DH:]).view(mx.float16), 1e-3)
+                    zero = K.kv8(mx.zeros((2, DH)))
+                    check_same("kv8 of zeros", K.kv8_floats(zero, DH), np.zeros((2, DH), dtype=np.float32))
+                allk = kx.astype(mx.float32)
                 b0 = p0 // KP
                 for i in range(pooled.shape[0]):
                     b = b0 + i
@@ -226,55 +243,57 @@ def main():
                         ref = rope(rms(blk, ikn)[None, None], mx.array([b * KP]), 64, 1e7)[0, 0]
                         check(f"attn_prep pooled blk {b}", pooled[i], ref)
 
-            # attention over a cache, dense and sparse
-            kvdt = mx.float16
-            n = p0 + NT
-            kv = (mx.random.normal((cap, 2, HKV, DH))).astype(kvdt)
-            qa = mx.random.normal((NT, H, DH))
-            projA = mx.random.normal((NT, P))
-            gate = projA[:, : H * 2 * DH].reshape(NT, H, 2 * DH)[..., DH:]
-            n_sel = 512
-            sparse = n > n_sel * KP + KP - 1
-            sel = None
-            keep = np.zeros((NT, cap), dtype=bool)
-            for t in range(NT):
-                r = p0 + t
-                keep[t, : r + 1] = True
-            if sparse:
-                scores = mx.random.normal((NT, cap // KP))
-                vis = mx.arange(cap // KP)[None] < (mx.arange(p0, p0 + NT)[:, None] + 1) // KP
-                scores = mx.where(vis, scores, -mx.inf)
-                sel = mx.argpartition(-scores, n_sel - 1, axis=-1)[:, :n_sel].astype(mx.uint32)
-                keep[:] = False
+            # attention over a cache, dense and sparse; a float16 cache and an 8-bit one
+            for kvdt in (mx.float16, mx.int8):
+                n = p0 + NT
+                kv = mx.random.normal((cap, 2, HKV, DH))
+                kv = K.kv8(kv * (1 + mx.arange(DH) % 5)) if kvdt == mx.int8 else kv.astype(kvdt)  # blocks of unlike scale
+                qa = mx.random.normal((NT, H, DH))
+                projA = mx.random.normal((NT, P))
+                gate = projA[:, : H * 2 * DH].reshape(NT, H, 2 * DH)[..., DH:]
+                n_sel = 512
+                sparse = n > n_sel * KP + KP - 1
+                sel = None
+                keep = np.zeros((NT, cap), dtype=bool)
                 for t in range(NT):
                     r = p0 + t
-                    for b in np.array(sel[t]):
-                        if b < (r + 1) // KP:
-                            keep[t, b * KP : (b + 1) * KP] = True
-                    keep[t, r + 1 - (r + 1) % KP : r + 1] = True
-            o = K.attn(qa, kv, mx.array([p0], dtype=mx.uint32), projA, sel, H, HKV, DH, KP, n_sel)
-            kf = kv.astype(mx.float32)
-            outs = []
-            for t in range(NT):
-                idx = mx.array(np.nonzero(keep[t])[0])
-                kk_ = kf[idx, 0]
-                vv_ = kf[idx, 1]
-                rep = H // HKV
-                kh = mx.repeat(kk_, rep, axis=1).transpose(1, 0, 2)
-                vh = mx.repeat(vv_, rep, axis=1).transpose(1, 0, 2)
-                s = (qa[t][:, None, :] * kh).sum(-1) / math.sqrt(DH)
-                pr = mx.softmax(s, axis=-1)
-                outs.append((pr[:, :, None] * vh).sum(1) * mx.sigmoid(gate[t]))
-            check(f"attn {'sparse' if sparse else 'dense'} @{p0}", o, mx.stack(outs).reshape(NT, -1), 1e-4)
-            o2 = K.attn_many(qa, kv, mx.array([p0], dtype=mx.uint32), projA, sel, H, HKV, DH, KP, n_sel)
-            check(f"attn_many {'sparse' if sparse else 'dense'} @{p0}", o2, mx.stack(outs).reshape(NT, -1), 1e-4)
-            if sparse:
-                # the prompt pass's form: MLX attention through a mask of the selected keys (model._visible)
-                vm = _visible(sel, p0, n, KP)
-                check_same(f"_visible = attn_many's keys @{p0}", vm, keep[:, :n])
-                o3 = mx.fast.scaled_dot_product_attention(qa.transpose(1, 0, 2)[None], kf[:n, 0].transpose(1, 0, 2)[None],
-                                                          kf[:n, 1].transpose(1, 0, 2)[None], scale=DH**-0.5, mask=vm[None, None])
-                check(f"masked sdpa @{p0}", o3[0].transpose(1, 0, 2) * mx.sigmoid(gate), o2.reshape(NT, H, DH), 1e-4)
+                    keep[t, : r + 1] = True
+                if sparse:
+                    scores = mx.random.normal((NT, cap // KP))
+                    vis = mx.arange(cap // KP)[None] < (mx.arange(p0, p0 + NT)[:, None] + 1) // KP
+                    scores = mx.where(vis, scores, -mx.inf)
+                    sel = mx.argpartition(-scores, n_sel - 1, axis=-1)[:, :n_sel].astype(mx.uint32)
+                    keep[:] = False
+                    for t in range(NT):
+                        r = p0 + t
+                        for b in np.array(sel[t]):
+                            if b < (r + 1) // KP:
+                                keep[t, b * KP : (b + 1) * KP] = True
+                        keep[t, r + 1 - (r + 1) % KP : r + 1] = True
+                o = K.attn(qa, kv, mx.array([p0], dtype=mx.uint32), projA, sel, H, HKV, DH, KP, n_sel)
+                kf = K.kv8_floats(kv, DH) if kvdt == mx.int8 else kv.astype(mx.float32)
+                tag = "q8 " if kvdt == mx.int8 else ""
+                outs = []
+                for t in range(NT):
+                    idx = mx.array(np.nonzero(keep[t])[0])
+                    kk_ = kf[idx, 0]
+                    vv_ = kf[idx, 1]
+                    rep = H // HKV
+                    kh = mx.repeat(kk_, rep, axis=1).transpose(1, 0, 2)
+                    vh = mx.repeat(vv_, rep, axis=1).transpose(1, 0, 2)
+                    s = (qa[t][:, None, :] * kh).sum(-1) / math.sqrt(DH)
+                    pr = mx.softmax(s, axis=-1)
+                    outs.append((pr[:, :, None] * vh).sum(1) * mx.sigmoid(gate[t]))
+                check(f"attn {tag}{'sparse' if sparse else 'dense'} @{p0}", o, mx.stack(outs).reshape(NT, -1), 1e-4)
+                o2 = K.attn_many(qa, kv, mx.array([p0], dtype=mx.uint32), projA, sel, H, HKV, DH, KP, n_sel)
+                check(f"attn_many {tag}{'sparse' if sparse else 'dense'} @{p0}", o2, mx.stack(outs).reshape(NT, -1), 1e-4)
+                if sparse:
+                    # the prompt pass's form: MLX attention through a mask of the selected keys (model._visible)
+                    vm = _visible(sel, p0, n, KP)
+                    check_same(f"_visible = attn_many's keys @{p0}", vm, keep[:, :n])
+                    o3 = mx.fast.scaled_dot_product_attention(qa.transpose(1, 0, 2)[None], kf[:n, 0].transpose(1, 0, 2)[None],
+                                                              kf[:n, 1].transpose(1, 0, 2)[None], scale=DH**-0.5, mask=vm[None, None])
+                    check(f"masked sdpa @{p0}", o3[0].transpose(1, 0, 2) * mx.sigmoid(gate), o2.reshape(NT, H, DH), 1e-4)
 
             if sparse:
                 pooledb = mx.random.normal((cap // KP, ID))

@@ -162,6 +162,7 @@ class Job:
     def __init__(self, tokens, sampling: Sampling, max_tokens: int, seed, thinking: bool, use_cache: bool, head: int = 0, guest: bool = False,
                  pictures: list | None = None):
         self.pictures = pictures or []
+        self.tools = None  # the request's tools: they say how a tool call's arguments are typed
         self.id = "chatcmpl-" + uuid.uuid4().hex[:24]
         self.created = time.time()
         self.tokens, self.sampling, self.max_tokens, self.seed = tokens, sampling, max_tokens, seed
@@ -371,12 +372,14 @@ class Chooser:
         self.top = top  # report each pick's log-probability and entropy with this many alternatives (None: nothing)
         self.keep = keep  # hold on to the logits last chosen from (`lg`), for a session kept mid-turn
         self.lg = self.stats = None
+        self._keys = [self.key]
 
     def __call__(self, lg: mx.array) -> mx.array:
         """A token from each row of lg [n, vocab], each with its own key."""
-        picks = []
+        picks, self._keys = [], [self.key]
         for row in range(lg.shape[0]):
             self.key, sub = mx.random.split(self.key)
+            self._keys.append(self.key)
             picks.append(sample(lg[row], self.sampling, sub))
         picks = mx.stack(picks)
         if self.keep:
@@ -388,6 +391,12 @@ class Chooser:
             self.stats = (mx.take_along_axis(lp, picks[:, None].astype(mx.int32), axis=-1)[:, 0], -(mx.exp(lp) * lp).sum(axis=-1), ids,
                           mx.take_along_axis(lp, ids, axis=-1) if self.top else None)
         return picks
+
+    def used(self, n: int) -> None:
+        """Only the first n rows of the last call were kept (a draft was turned down after them): the key goes back
+        to where n draws leave it, so the next token is drawn with the key plain steps would have reached. A seeded
+        answer then does not depend on how many drafts a pass checked, which changes with how busy the server is."""
+        self.key = self._keys[n]
 
     def rows(self, n: int) -> list[tuple] | None:
         """For the first n rows last chosen from: (the pick's log-probability, the entropy, [(token, log-probability)] of the
@@ -728,7 +737,7 @@ class Engine:
                 self.disk.put(st.sess, st.logits)
         st.t_prompt = time.perf_counter()
         job.out.put(("start",))
-        st.parser = ResponseParser(self.tok, job.thinking)
+        st.parser = ResponseParser(self.tok, job.thinking, job.tools)
         if job.state is not None:
             st.parser.state = job.state
         # a request that may pause decodes without drafts: a kept draft cannot be taken back, and the pause must fall before its token
@@ -1083,6 +1092,7 @@ class App:
                   body.get("cache_prompt") is not False, head, guest, pics)
         job.logprobs, job.resumable, job.pause_entropy, job.pause_after = logprobs, resumable, pause_entropy, pause_after
         job.state, job.base, job.before = state, base, before
+        job.tools = body.get("tools") or None
         if body.get("surgery") is not None:
             if guest:
                 raise BadRequest("`surgery` is the host's")
@@ -1334,10 +1344,10 @@ def serve(args) -> None:
             t0 = time.perf_counter()
             model = stepper = engine = None
             try:
-                from .cli import load_lora
+                from .cli import kv_dtype, load_lora
 
                 model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None, lora=load_lora(args))
-                stepper = Stepper(model, kv_dtype=mx.float32 if args.kv == "f32" else mx.float16, fast_read=args.fast_read)
+                stepper = Stepper(model, kv_dtype=kv_dtype(args.kv), fast_read=args.fast_read)
                 engine = Engine(stepper, tok, app.inbox, args.cache_entries, args.cache_gb, log, n_draft=args.draft if args.mtp else 0,
                                 parallel=args.parallel, memory_gb=args.memory_gb, guest_parallel=args.guest_parallel if args.guest_port is not None else None,
                                 pool_parallel=args.pool_parallel if getattr(args, "pool_port", None) is not None else None,
@@ -1361,7 +1371,7 @@ def serve(args) -> None:
             if first is not None:
                 engine.waiting.append(first)
             app.engine, app.state = engine, "ready"
-            notes = [n for n in ("dense matrices at Q8_0" if args.q8 else "", "prompts read in TF32" if args.fast_read else "", f"MTP drafting, {args.draft} per pass" if args.mtp and args.draft else "",
+            notes = [n for n in ("dense matrices at Q8_0" if args.q8 else "", "prompts read in TF32" if args.fast_read else "", "8-bit attention cache" if args.kv == "q8" else "", f"MTP drafting, {args.draft} per pass" if args.mtp and args.draft else "",
                                  f"{engine.parallel} requests at once") if n]
             print(f"qwen4: loaded in {time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 2**30:.1f} GB"
                   f"{' (' + '; '.join(notes) + ')' if notes else ''}; {listening}", file=sys.stderr, flush=True)

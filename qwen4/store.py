@@ -31,13 +31,14 @@ from typing import NamedTuple
 import mlx.core as mx
 import numpy as np
 
+from . import kernels_step as K
 from .model import AttnState, LinState
 
 FORMAT = "qwen4-session"
 VERSION = 1
-_DT = {mx.float32: ("F32", np.float32), mx.float16: ("F16", np.float16), mx.uint32: ("U32", np.uint32), mx.int32: ("I32", np.int32)}
+_DT = {mx.float32: ("F32", np.float32), mx.float16: ("F16", np.float16), mx.uint32: ("U32", np.uint32), mx.int32: ("I32", np.int32), mx.int8: ("I8", np.int8)}
 _NP = {name: np_t for name, np_t in _DT.values()}
-_KV = {"float16": mx.float16, "float32": mx.float32}
+_KV = {"float16": mx.float16, "float32": mx.float32, "int8": mx.int8}
 
 
 class Loaded(NamedTuple):
@@ -111,7 +112,7 @@ def save(session, path, meta: dict | None = None, logits: mx.array | None = None
         offset += n
     header["__metadata__"] = {"format": FORMAT, "version": str(VERSION), "info": json.dumps({
         "model": fingerprint(session.model), "dense": _dense(session.model), "pos": cache.pos, "cap": cache.cap,
-        "kv_dtype": "float16" if cache.kv_dtype == mx.float16 else "float32",
+        "kv_dtype": next(name for name, dt in _KV.items() if dt == cache.kv_dtype),
         "mtp": cache.mtp is not None, "mtp_n": cache.mtp_n, "tokens": list(map(int, cache.tokens)), "images": [list(map(int, im)) for im in cache.images], "meta": meta or {}})}
     head = json.dumps(header, separators=(",", ":")).encode()
     head += b" " * (-len(head) % 8)
@@ -168,7 +169,7 @@ def check(stepper, info: dict) -> None:
         raise ValueError("saved from another model")
     if info.get("dense", "bf16") != _dense(model):  # files from before this key: every server held BF16 matrices then
         raise ValueError(f"saved with {info.get('dense', 'bf16')} dense matrices")
-    if _KV[info["kv_dtype"]] != stepper.kv_dtype:
+    if _KV[info["kv_dtype"]] != stepper.kv_dtype and stepper.kv_dtype != mx.int8:  # the 8-bit cache takes a float one in (`load`)
         raise ValueError(f"saved with a {info['kv_dtype']} key/value cache")
     if info["mtp"] != (model.mtp is not None):
         raise ValueError("saved with" + ("" if info["mtp"] else "out") + " the MTP block")
@@ -193,8 +194,17 @@ def load(stepper, path) -> Loaded:
                 raise ValueError(f"{name}: the file is cut short")
             return mx.array(buf)
 
-        def grown(name, rows):  # a buffer back at its capacity: the saved rows, then zeros
+        def kv_form(a):  # a float cache's rows into this stepper's 8-bit form, a part at a time
+            if stepper.kv_dtype != mx.int8 or a.dtype == mx.int8:
+                return a
+            parts = [K.kv8(a[s : s + 65536]) for s in range(0, a.shape[0], 65536)]
+            mx.eval(parts)
+            return parts[0] if len(parts) == 1 else mx.concatenate(parts)
+
+        def grown(name, rows, form=None):  # a buffer back at its capacity: the saved rows, then zeros
             a = read(name)
+            if form is not None:
+                a = form(a)
             if a.shape[0] < rows:
                 a = mx.concatenate([a, mx.zeros((rows - a.shape[0], *a.shape[1:]), dtype=a.dtype)])
             mx.eval(a)
@@ -212,7 +222,9 @@ def load(stepper, path) -> Loaded:
                 st.conv, st.S = read(f"{name}.conv"), read(f"{name}.S")
                 mx.eval(st.conv, st.S)
             elif cache.cap:
-                st.kv, st.kidx, st.pooled = grown(f"{name}.kv", cache.cap), grown(f"{name}.kidx", cache.cap), grown(f"{name}.pooled", cache.cap // c.kpool)
+                st.kv = grown(f"{name}.kv", cache.cap, kv_form)
+                st.kidx = grown(f"{name}.kidx", cache.cap, lambda a: a.astype(K.kidx_dtype(stepper.kv_dtype)))
+                st.pooled = grown(f"{name}.pooled", cache.cap // c.kpool)
         cache.mtp_hs = [read("mtp.hs")] if "mtp.hs" in entries else []
         logits = read("logits") if "logits" in entries else None
     if len(cache.tokens) != cache.pos:

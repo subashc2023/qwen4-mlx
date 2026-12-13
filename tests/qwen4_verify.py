@@ -1,7 +1,9 @@
 """`Session.verify` + `accept` against plain steps: verifying 3 tokens and keeping 1 or 2 must leave the session
 exactly where stepping those tokens one by one would (float rounding aside).
 
-    python tests/qwen4_verify.py <...-00001-of-00002.gguf>
+    python tests/qwen4_verify.py <...-00001-of-00002.gguf> [f32|f16|q8]
+
+The second argument is the key/value cache's form (float32 unless given).
 """
 
 import sys
@@ -9,6 +11,7 @@ import sys
 import mlx.core as mx
 import numpy as np
 
+from qwen4.cli import kv_dtype
 from qwen4.model import Qwen4
 from qwen4.step import Session, Stepper
 from qwen4.tokenizer import ChatEncoder, Qwen4Tokenizer
@@ -21,7 +24,7 @@ def lp(x):
 
 def main():
     model = Qwen4.from_gguf(sys.argv[1])
-    st = Stepper(model, kv_dtype=mx.float32)
+    st = Stepper(model, kv_dtype=kv_dtype(sys.argv[2] if len(sys.argv) > 2 else "f32"))
     tok = Qwen4Tokenizer()
     for ctx_len in (60, 2100):  # dense attention, and past the point where the indexer starts choosing
         text = " ".join(f"line {i}: the quick brown fox jumps over the lazy dog." for i in range(ctx_len // 12 + 1))

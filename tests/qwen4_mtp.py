@@ -1,6 +1,6 @@
 """MTP drafting: the same tokens as plain decoding (greedy), how many drafts are kept, and how fast.
 
-    python tests/qwen4_mtp.py <...-00001-of-00002.gguf> [--mtp <mtp...gguf>] [--gen 200] [--k 0,1,2,3] [--q8]
+    python tests/qwen4_mtp.py <...-00001-of-00002.gguf> [--mtp <mtp...gguf>] [--gen 200] [--k 0,1,2,3] [--q8] [--kv f16|f32|q8]
 """
 
 import argparse
@@ -9,6 +9,7 @@ from pathlib import Path
 
 import mlx.core as mx
 
+from qwen4.cli import kv_dtype
 from qwen4.model import Qwen4
 from qwen4.step import Decoder, Session, Stepper
 from qwen4.tokenizer import ChatEncoder, Qwen4Tokenizer
@@ -33,9 +34,10 @@ def main():
     ap.add_argument("--k", default="0,1,2,3")
     ap.add_argument("--q8", action="store_true", help="dense matrices at Q8_0 (the server's default)")
     ap.add_argument("--effort", default="off")
+    ap.add_argument("--kv", default="f16", choices=["f16", "f32", "q8"], help="the key/value cache's form")
     args = ap.parse_args()
     model = Qwen4.from_gguf(args.gguf, mtp_path=args.mtp, dense_q8=args.q8)
-    st = Stepper(model)
+    st = Stepper(model, kv_dtype=kv_dtype(args.kv))
     tok = Qwen4Tokenizer()
     enc = ChatEncoder(tok)
     for name, text in PROMPTS.items():

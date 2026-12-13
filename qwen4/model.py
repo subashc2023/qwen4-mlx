@@ -313,8 +313,8 @@ class LinState:
 class AttnState:
     """Buffers with room for `Cache.cap` tokens; rows past `Cache.pos` are not part of the context."""
 
-    kv: mx.array | None = None  # [cap, 2, Hkv, D] keys (normed, rotated) and values, in Cache.kv_dtype
-    kidx: mx.array | None = None  # [cap, idx_dim] raw indexer keys, float32
+    kv: mx.array | None = None  # [cap, 2, Hkv, D] keys (normed, rotated) and values, in Cache.kv_dtype (int8: [.., `K.kv_width`], `K.kv8`)
+    kidx: mx.array | None = None  # [cap, idx_dim] raw indexer keys, float32 (float16 beside an int8 kv: `K.kidx_dtype`)
     pooled: mx.array | None = None  # [cap // kpool, idx_dim] the pooled, normed, rotated key of each complete block
 
 
@@ -585,7 +585,8 @@ class Qwen4:
     MARGIN = 16  # rows kept free at the end of the attention buffers (the decode step writes a few past the context)
 
     def new_cache(self, kv_dtype=mx.float16) -> Cache:
-        """kv_dtype: float16 (default; llama.cpp keeps its cache in f16 too) or float32 (exact)."""
+        """kv_dtype: float16 (default; llama.cpp keeps its cache in f16 too), float32 (exact) or int8 (8 bits an
+        element with a float16 scale per 32, `K.kv8`: about half of float16's bytes)."""
         c = self.cfg
         layers = []
         for i in range(c.n_layer):
@@ -621,7 +622,7 @@ class Qwen4:
                 return AttnState()
             nb = n // c.kpool
             new = AttnState(mx.concatenate([st.kv[:n], mx.zeros((cap - n, *st.kv.shape[1:]), dtype=st.kv.dtype)]),
-                            mx.concatenate([st.kidx[:n], mx.zeros((cap - n, c.idx_dim))]),
+                            mx.concatenate([st.kidx[:n], mx.zeros((cap - n, c.idx_dim), dtype=st.kidx.dtype)]),
                             mx.concatenate([st.pooled[:nb], mx.zeros((cap // c.kpool - nb, c.idx_dim))]))
             mx.eval(new.kv, new.kidx, new.pooled)
             return new
@@ -646,7 +647,7 @@ class Qwen4:
             if not isinstance(st, AttnState):
                 continue
             add = cap - cache.cap
-            fresh = (mx.zeros((add, 2, c.n_kv_head, c.head_dim), dtype=cache.kv_dtype), mx.zeros((add, c.idx_dim)),
+            fresh = (mx.zeros((add, 2, c.n_kv_head, K.kv_width(c.head_dim, cache.kv_dtype)), dtype=cache.kv_dtype), mx.zeros((add, c.idx_dim), dtype=K.kidx_dtype(cache.kv_dtype)),
                      mx.zeros((add // c.kpool, c.idx_dim)))
             if st.kv is None:
                 st.kv, st.kidx, st.pooled = fresh
@@ -800,26 +801,29 @@ class Qwen4:
         q = rope(rms_norm(q, L["attn_q_norm"]), pos, c.rope_dims, c.rope_base)
         k = rope(rms_norm((L["attn_k"] @ x).reshape(T, Hkv, D), L["attn_k_norm"]), pos, c.rope_dims, c.rope_base)
         v = (L["attn_v"] @ x).reshape(T, Hkv, D)
-        st.kv[pos0:n] = mx.stack([k, v], axis=1).astype(st.kv.dtype)
+        q8 = st.kv.dtype == mx.int8
+        kvn = mx.stack([k, v], axis=1)
+        st.kv[pos0:n] = K.kv8(kvn) if q8 else kvn.astype(st.kv.dtype)
 
         # indexer keys: raw keys cached; each complete block pooled, normed and rotated to its first member
-        st.kidx[pos0:n] = L["indexer.k_proj"] @ x
+        st.kidx[pos0:n] = (L["indexer.k_proj"] @ x).astype(st.kidx.dtype)
         b0, b1 = pos0 // c.kpool, n // c.kpool
         if b1 > b0:
-            blocks = st.kidx[b0 * c.kpool : b1 * c.kpool].reshape(b1 - b0, c.kpool, c.idx_dim).mean(axis=1)
+            blocks = st.kidx[b0 * c.kpool : b1 * c.kpool].astype(mx.float32).reshape(b1 - b0, c.kpool, c.idx_dim).mean(axis=1)
             blocks = rope(rms_norm(blocks, L["indexer.k_norm"])[:, None, :], at(np.arange(b0, b1) * c.kpool + rope_off), c.rope_dims, c.rope_base)[:, 0]
             st.pooled[b0:b1] = blocks
 
         budget = c.idx_top_k // c.kpool
-        f16 = (f16 or PROMPT_ATTN_F16) and T >= 64 and st.kv.dtype == mx.float16  # a prompt chunk, not a few tokens
+        f16 = (f16 or PROMPT_ATTN_F16) and T >= 64 and st.kv.dtype != mx.float32  # a prompt chunk, not a few tokens
         if n // c.kpool <= budget or (f16 and n <= MASKED_ATTN_MAX):
             # plain causal while no token sees more than `budget` complete blocks (every block is kept), then (float16
             # only) with a mask of each token's selected blocks: more work than reading only those keys, but faster up
             # to ~32k of context (at 12k, 13 ms a layer against attn_many's 28)
             mask = "causal" if n // c.kpool <= budget else _visible(self._select(L, x, st, pos0, T, pos), pos0, n, c.kpool)[None, None]
             dt = mx.float16 if f16 else mx.float32
-            kk = st.kv[:n, 0].astype(dt).transpose(1, 0, 2)[None]
-            vv = st.kv[:n, 1].astype(dt).transpose(1, 0, 2)[None]
+            seen = K.kv8_floats(st.kv[:n], D, dt) if q8 else st.kv[:n].astype(dt)  # the cache as the decode step reads it
+            kk = seen[:, 0].transpose(1, 0, 2)[None]
+            vv = seen[:, 1].transpose(1, 0, 2)[None]
             o = mx.fast.scaled_dot_product_attention(q.astype(dt).transpose(1, 0, 2)[None], kk, vv, scale=D**-0.5, mask=mask)
             o = o[0].transpose(1, 0, 2).astype(mx.float32) * mx.sigmoid(gate)
         else:

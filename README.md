@@ -1,6 +1,6 @@
 # qwen4-mlx
 
-A from-scratch inference engine for **Qwen4-35B-A3B** on Apple silicon, written in Python and custom Metal kernels on [MLX](https://github.com/ml-explore/mlx). It reads the 8-bit GGUF directly, drafts with the model's own MTP block, decodes several conversations in one pass, and serves an OpenAI-compatible API for coding agents and their subagents. About 5,100 lines.
+A from-scratch inference engine for **Qwen4-35B-A3B** on Apple silicon, written in Python and custom Metal kernels on [MLX](https://github.com/ml-explore/mlx). It reads the 8-bit GGUF directly, drafts with the model's own MTP block, decodes several conversations in one pass, and serves an OpenAI-compatible API for coding agents and their subagents. About 6,800 lines.
 
 On one M5 Max laptop chip with 128 GB:
 
@@ -13,7 +13,7 @@ On one M5 Max laptop chip with 128 GB:
 
 Apple M5 Max, 128 GB; `unsloth/Qwen4-35B-A3B-GGUF`, `UD-Q8_K_XL`. The engine holds the file's BF16 matrices at Q8_0 unless marked BF16 (see [Exactness](#exactness)). Timings vary by 10–40% with other load on the machine; these are typical figures.
 
-The drafting figures were measured with the MTP drafter released with the model, one draft a pass. Qwen updated the drafter on 2026-12-07, and the download below now fetches that one; the default is now two drafts a pass for a conversation decoding alone. The tables have not been remeasured with it.
+The drafting figures were measured with the MTP drafter released with the model, one draft a pass. Qwen updated the drafter on 2026-12-07, and the download below now fetches that one; the default is now two drafts a pass for a conversation decoding alone. The tables have not been remeasured with it; draft depth has (2026-12-13, six prompts of 256 tokens, greedy): 92 tok/s without drafts, then 131, 140 and 135 for one, two and three drafts a pass ([engine notes](qwen4/README.md#drafting-mtp-depth-and-dflash2-an-experiment)).
 
 ### One conversation
 
@@ -37,7 +37,7 @@ One conversation over source code, drafting on, `--fast-read`:
 
 Those are the better runs. Another series from 396k to 522k generated at 70–86 tok/s and read at 991–1,161, and a real coding-agent session (sampling, short answers, other work on the machine) went from 105–116 tok/s at 16–146k to 82 at 412–463k, with dips; the [engine notes](qwen4/README.md#a-long-conversation-through-pi) have it turn by turn.
 
-A conversation takes about 30 KB a token (15 GB at 495k) on top of 39 GB for the model. The long test turns peaked at 58 GB.
+A conversation takes about 30 KB a token (15 GB at 495k) on top of 39 GB for the model. The long test turns peaked at 58 GB. With `--kv q8` the attention cache is held at 8 bits and a token takes about 16 KB, at no measurable loss ([engine notes](qwen4/README.md#an-8-bit-attention-cache)); these tables were measured with the default, float16.
 
 ### Several at once
 
@@ -72,6 +72,8 @@ Reading does still slow with context, to roughly half its short-context speed at
 
 **Drafting with the model's own MTP block.** For a conversation decoding alone it drafts two tokens (`--draft` sets how many), and the main model checks them along with the current token in a single three-token pass. Several conversations together draft one each. With the original drafter and one draft, 79–93% were kept; the updated one is mainly better at the second and third. The server stops drafting above 3 concurrent requests, where checking drafts costs more than it saves.
 
+A second drafter is in the tree as an experiment: DFlash2 (`qwen4/dflash.py`), a five-layer model that guesses seven tokens in one pass from the main model's residuals. Its output is identical to plain decoding and it guesses about 4 tokens a pass, but each checked guess reads its own experts, so on this machine it is level with the MTP block (145 against 143 tok/s greedy, 121 against 125 sampled): ahead on maths, edits and JSON, behind on prose. The server does not use it.
+
 The [engine notes](qwen4/README.md) have every measurement with its conditions, and [MODEL.md](qwen4/MODEL.md) describes the architecture (hyper-connections, Gated DeltaNet, sparse attention, the n-gram table, MTP) as worked out from the GGUF and llama.cpp's implementation.
 
 ## Exactness
@@ -80,6 +82,7 @@ The [engine notes](qwen4/README.md) have every measurement with its conditions, 
 - A request's logits are bit-identical alone and batched. Greedy output is identical with and without drafting, and with sampling every token is drawn from the main model's own distribution.
 - **The default is not the exact checkpoint.** Holding the BF16 matrices at Q8_0 is 13–25% faster and moves the output distribution by a KL of ~1e-2. `--no-q8` runs the file's own matrices.
 - `--fast-read` reads prompts at reduced precision (mean KL 4.6e-3 against the exact pass's 1.8e-3). It is off by default.
+- `--kv q8` holds the attention cache at 8 bits instead of float16. Over 30,000 tokens of text the next-token loss is +0.0008 ± 0.0007 nats against a float32 cache. It is off by default.
 
 ## Run it
 
@@ -116,6 +119,8 @@ G=~/models/qwen4/gguf/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
 .venv/bin/python tests/qwen4_batch.py --q8           # several at once: bit-identical to alone, and how fast
 .venv/bin/python tests/qwen4_prompt_speed.py $G      # prompt reading
 .venv/bin/python tests/qwen4_parity.py $G            # against llama.cpp's recorded log-probs
+.venv/bin/python tests/qwen4_kv8.py $G               # the 8-bit attention cache beside float16 and float32
+.venv/bin/python tests/qwen4_dflash.py $G speed      # DFlash2 beside MTP (weights: see the engine notes)
 
 # long context: read 495k tokens of a llama.cpp checkout once (~7 min, 37 GB on disk), then time turns from there
 .venv/bin/python tests/qwen4_long_base.py --text path/to/llama.cpp

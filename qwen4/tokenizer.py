@@ -20,6 +20,7 @@ import base64
 import codecs
 import copy
 import json
+import math
 import re
 from pathlib import Path
 
@@ -337,17 +338,152 @@ _PARAM_RE = re.compile(r"(?:^|\r?\n)<parameter=(?P<key>.*?)>\r?\n(?P<value>.*?)\
 _FUNC_RE = re.compile(r"^\r?\n?<function=(?P<name>.*?)>\r?\n(?P<body>.*?)</function>\r?\n?$", re.DOTALL)
 
 
-def parse_tool_call(text: str) -> dict | None:
-    """The text between <tool_call> and </tool_call> -> {"name", "arguments" (dict)}, or None if malformed."""
+def tool_params(tools) -> dict[str, dict]:
+    """The request's tools as {function name: its `parameters` schema}, which says how each argument is to be read."""
+    out = {}
+    for t in ChatEncoder._tools(tools):
+        f = t["function"]
+        if isinstance(f, dict) and isinstance(f.get("name"), str):
+            out[f["name"]] = f["parameters"] if isinstance(f.get("parameters"), dict) else {}
+    return out
+
+
+def _kind(v) -> str:
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "boolean"
+    if isinstance(v, (int, float)):
+        return "integer" if isinstance(v, int) or v.is_integer() else "number"
+    return "string" if isinstance(v, str) else "array" if isinstance(v, list) else "object"
+
+
+def _deref(ref: str, root):
+    if ref == "#":
+        return root
+    if not ref.startswith("#/"):
+        return None
+    for part in ref[2:].split("/"):
+        root = root.get(part.replace("~1", "/").replace("~0", "~")) if isinstance(root, dict) else None
+    return root
+
+
+def _kinds(schema, root, seen: tuple = ()) -> set[str] | None:
+    """The JSON types a schema admits ("number" stands beside "integer", never for it); None when it does not say."""
+    if not isinstance(schema, dict) or len(seen) > 16:
+        return None
+    said = []
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        if ref in seen:  # a schema that refers to itself says nothing here
+            return None
+        said.append(_kinds(_deref(ref, root), root, seen + (ref,)))
+    seen = seen + (None,)
+    t = schema.get("type")
+    if isinstance(t, (str, list)):
+        said.append({x for x in ([t] if isinstance(t, str) else t) if isinstance(x, str)})
+    if "const" in schema:
+        said.append({_kind(schema["const"])})
+    if isinstance(schema.get("enum"), list):
+        said.append({_kind(v) for v in schema["enum"]})
+    for key in ("anyOf", "oneOf"):
+        if isinstance(schema.get(key), list) and schema[key]:
+            parts = [_kinds(sub, root, seen) for sub in schema[key]]
+            said.append(None if None in parts else set().union(*parts))
+    if isinstance(schema.get("allOf"), list):
+        said += [_kinds(sub, root, seen) for sub in schema["allOf"]]
+    said = [k | {"integer"} if "number" in k else k for k in said if k is not None]
+    if not said:
+        return None
+    kinds = set.intersection(*said)
+    if schema.get("nullable") is True:
+        kinds.add("null")
+    return kinds or None
+
+
+def _finite(s: str) -> float:
+    v = float(s)
+    if not math.isfinite(v):
+        raise ValueError(s)
+    return v
+
+
+def _no_constant(s: str):
+    raise ValueError(s)
+
+
+def _json(text: str):
+    """Strict JSON: NaN, Infinity and numbers too large for a float are not values (a client's parser refuses them)."""
+    return json.loads(text, parse_float=_finite, parse_constant=_no_constant)
+
+
+_MISS = object()
+
+
+def _fit(v, kinds: set[str]):
+    """`v` as a value of one of `kinds`, or _MISS. Strings are never taken from here: a string argument is its text."""
+    k = _kind(v)
+    if k == "string" or k not in kinds:
+        return _MISS
+    return int(v) if k == "integer" and "number" not in kinds else v
+
+
+def _loose(text: str, kinds: set[str]):
+    """What a model writes for a value that is not JSON as it stands: True, None, a number in quotes."""
+    s = text.strip()
+    if len(s) > 1 and s[0] == s[-1] and s[0] in "\"'":
+        s = s[1:-1].strip()
+    if "boolean" in kinds and s.lower() in ("true", "false"):
+        return s.lower() == "true"
+    if "null" in kinds and s.lower() in ("null", "none"):
+        return None
+    if kinds & {"integer", "number"}:
+        try:
+            return _fit(_finite(s) if any(c in s for c in ".eE") else int(s), kinds)
+        except ValueError:
+            pass
+    return _MISS
+
+
+def _argument(text: str, schema, root):
+    """One parameter's text as its value, read the way the tool's schema types it.
+
+    A string is the text itself, whatever it looks like (file contents that are JSON, "42", "true", a quoted
+    word). Other types are decoded as JSON; where the schema allows a string too, text that is not a value of
+    the other types stays text. Without a schema the text is decoded if it is JSON, as before."""
+    kinds = _kinds(schema, root)
+    if kinds == {"string"}:
+        return text
+    try:
+        v = _json(text)
+    except (ValueError, RecursionError):
+        v = _MISS
+    if kinds is None:
+        return text if v is _MISS else v
+    got = _MISS if v is _MISS else _fit(v, kinds)
+    if got is not _MISS or "string" in kinds:
+        return text if got is _MISS else got
+    got = _loose(text, kinds)
+    if got is not _MISS:
+        return got
+    return text if v is _MISS or isinstance(v, str) else v  # not what the schema asks for: the client's check will say so
+
+
+def parse_tool_call(text: str, params: dict[str, dict] | None = None) -> dict | None:
+    """The text between <tool_call> and </tool_call> -> {"name", "arguments" (dict)}, or None if malformed.
+
+    params: `tool_params(tools)` of the request; each argument is read as its parameter's type (`_argument`)."""
     m = _FUNC_RE.match(text)
     if m is None:
         return None
+    root = (params or {}).get(m.group("name"))
+    props = root.get("properties") if isinstance(root, dict) else None
+    extra = root.get("additionalProperties") if isinstance(root, dict) else None
     args = {}
     for p in _PARAM_RE.finditer(m.group("body")):
-        try:
-            args[p.group("key")] = json.loads(p.group("value"))
-        except (json.JSONDecodeError, ValueError):
-            args[p.group("key")] = p.group("value")
+        key = p.group("key")
+        schema = props.get(key, extra) if isinstance(props, dict) else extra
+        args[key] = _argument(p.group("value"), schema, root)
     return {"name": m.group("name"), "arguments": args}
 
 
@@ -358,11 +494,12 @@ class ResponseParser:
 
     The turn starts inside the think block (the prompt ends with <think>), or after it when effort is off.
     A tool call is reported whole when its closing token arrives; one that does not parse is passed on as
-    content (raw), so nothing the model wrote is lost.
+    content (raw), so nothing the model wrote is lost. `tools` (the request's) type the arguments of a call.
     """
 
-    def __init__(self, tok: Qwen4Tokenizer, thinking: bool):
+    def __init__(self, tok: Qwen4Tokenizer, thinking: bool, tools: list[dict] | None = None):
         self.tok = tok
+        self.params = tool_params(tools)
         self.state = "reasoning" if thinking else "content"
         self.utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.tool_buf: list[str] = []
@@ -391,7 +528,7 @@ class ResponseParser:
             text = "".join(self.tool_buf) + self.utf8.decode(b"", final=True)
             self.utf8.reset()
             self.state = "content"
-            call = parse_tool_call(text)
+            call = parse_tool_call(text, self.params)
             if call is None:
                 raw = f"{TOOL_CALL_O}{text}{TOOL_CALL_C}"
                 self.content.append(raw)

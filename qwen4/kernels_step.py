@@ -47,6 +47,58 @@ def _kernel(key, inputs, outputs, source):
     return k
 
 
+# --------------------------------------------------------------------------- the 8-bit key/value cache
+
+KV8_BLOCK = 32  # elements under one scale (GGML's Q8_0 block); the kernels' lanes rely on 32
+
+
+def kv_width(DH: int, kv_dtype) -> int:
+    """The last axis of a key/value buffer: DH floats, or (int8) DH codes followed by the float16 scale of each
+    KV8_BLOCK of them, two bytes a scale."""
+    return DH + 2 * (DH // KV8_BLOCK) if kv_dtype == mx.int8 else DH
+
+
+def kidx_dtype(kv_dtype):
+    """The raw indexer keys beside a key/value cache of kv_dtype: float32, or float16 beside the 8-bit cache (they
+    are read once more, when their block of KPOOL is complete and its pooled key is made)."""
+    return mx.float16 if kv_dtype == mx.int8 else mx.float32
+
+
+def kv8(x: mx.array) -> mx.array:
+    """Vectors [..., DH] in the 8-bit form [..., kv_width]: per block of 32, scale = float16(max |x| / 127) and
+    codes = round(x / scale), as the decode step's kernel writes them (`attn_prep`)."""
+    *lead, DH = x.shape
+    b = x.astype(mx.float32).reshape(*lead, DH // KV8_BLOCK, KV8_BLOCK)
+    s = mx.minimum(mx.abs(b).max(axis=-1, keepdims=True) / 127.0, 65504.0).astype(mx.float16)
+    sf = s.astype(mx.float32)
+    inv = mx.where(sf > 0, 1.0 / mx.maximum(sf, 1e-30), 0.0)
+    codes = mx.clip(mx.round(b * inv), -127, 127).astype(mx.int8).reshape(*lead, DH)
+    return mx.concatenate([codes, mx.contiguous(s.reshape(*lead, DH // KV8_BLOCK)).view(mx.int8)], axis=-1)
+
+
+def kv8_floats(q: mx.array, DH: int, dtype=mx.float32) -> mx.array:
+    """The vectors [..., DH] an 8-bit buffer [..., kv_width] holds."""
+    lead = q.shape[:-1]
+    s = mx.contiguous(q[..., DH:]).view(mx.float16).astype(dtype)
+    return (q[..., :DH].astype(dtype).reshape(*lead, DH // KV8_BLOCK, KV8_BLOCK) * s[..., None]).reshape(*lead, DH)
+
+
+def _kv_rows(kv: mx.array, HKV: int, DH: int) -> tuple[str, str, str, str]:
+    """How an attention kernel reads cache row `row`, key/value head `g`: a tag for the kernel's name, the
+    declarations, and element lane + 32 * m of the key and of the value as float expressions."""
+    if kv.dtype == mx.int8:
+        VS = kv_width(DH, mx.int8)
+        decl = f"""const device char* kr = (const device char*)kv + ((row * 2 + 0) * {HKV} + g) * {VS};
+            const device char* vr = (const device char*)kv + ((row * 2 + 1) * {HKV} + g) * {VS};
+            const device half* ks = (const device half*)(kr + {DH});
+            const device half* vs = (const device half*)(vr + {DH});"""
+        return "q8", decl, "float(ks[m]) * float(kr[lane + 32 * m])", "float(vs[m]) * float(vr[lane + 32 * m])"
+    t = "half" if kv.dtype == mx.float16 else "float"
+    decl = f"""const device {t}* kr = kv + ((row * 2 + 0) * {HKV} + g) * {DH};
+            const device {t}* vr = kv + ((row * 2 + 1) * {HKV} + g) * {DH};"""
+    return t, decl, "float(kr[lane + 32 * m])", "float(vr[lane + 32 * m])"
+
+
 # --------------------------------------------------------------------------- weights as the kernels read them
 
 
@@ -581,10 +633,10 @@ def attn_prep(proj: mx.array, kidx: mx.array, pos: mx.array, shift: mx.array, in
     """Norms, RoPE and the cache rows of NT new tokens at positions pos[0] + (0..NT-1).
 
     proj [NT, H*2*DH (q|gate per head) + 2*HKV*DH (k, v) + IH*ID (indexer q) + ID (indexer k)].
-    kidx [cap, ID] the raw indexer keys, the new tokens' already written (rows pos[0] + k; the caller
+    kidx [cap, ID] the raw indexer keys (float32, or float16: `kidx_dtype`), the new tokens' already written (rows pos[0] + k; the caller
     copies them from proj first, so that only that copy reads the buffer before it changes and the
     update happens in place).
-    Returns q [NT, H, DH], kv [NT, 2, HKV, DH] (kv_dtype), iq [NT, IH, ID] and pooled [NB, ID]: the
+    Returns q [NT, H, DH], kv [NT, 2, HKV, kv_width] (kv_dtype; int8 is the 8-bit form of `kv8`), iq [NT, IH, ID] and pooled [NB, ID]: the
     pooled, normed, rotated key of each block from pos[0] // KPOOL on that the new tokens touch (with
     the members present so far; a block counts only once complete).
     pos counts cache rows; a token's rotation is by its row + rope_off - shift[0] (the MTP layer's row r holds
@@ -603,6 +655,20 @@ def attn_prep(proj: mx.array, kidx: mx.array, pos: mx.array, shift: mx.array, in
     MI = ID // 32
     half_r = inv_freq.shape[0]
     assert half_r == 32
+    VS = kv_width(DH, kv_dtype)
+
+    def store(part: int) -> str:  # v[m] (element lane + 32 * m of the vector) into the new rows
+        at = f"((k * 2 + {part}) * {HKV} + g) * {VS}"
+        if kv_dtype != mx.int8:
+            return f"for (uint m = 0; m < {MD}; ++m) kv[{at} + lane + 32 * m] = v[m];"
+        return f"""device char* dst = (device char*)kv + {at};
+            for (uint m = 0; m < {MD}; ++m) {{
+                half hs = half(metal::min(simd_max(metal::abs(v[m])) / 127.0f, 65504.0f));
+                float s = float(hs);
+                float inv = s > 0.0f ? 1.0f / s : 0.0f;
+                dst[lane + 32 * m] = char(metal::clamp(int(metal::rint(v[m] * inv)), -127, 127));
+                if (lane == 0) *((device half*)(dst + {DH} + 2 * m)) = hs;
+            }}"""
     src = f"""
     uint lane = thread_position_in_grid.x;
     uint vi = thread_position_in_grid.y;
@@ -639,10 +705,12 @@ def attn_prep(proj: mx.array, kidx: mx.array, pos: mx.array, shift: mx.array, in
             for (uint m = 0; m < {MD}; ++m) v[m] = v[m] * f * kn[lane + 32 * m];
             float a = v[0], b = v[1];
             v[0] = a * cs - b * sn; v[1] = b * cs + a * sn;
-            for (uint m = 0; m < {MD}; ++m) kv[((k * 2 + 0) * {HKV} + g) * {DH} + lane + 32 * m] = v[m];
+            {store(0)}
         }} else if (vi < {H + 2 * HKV}) {{
             uint g = vi - {H + HKV};
-            for (uint m = 0; m < {MD}; ++m) kv[((k * 2 + 1) * {HKV} + g) * {DH} + lane + 32 * m] = pk[{VO} + g * {DH} + lane + 32 * m];
+            float v[{MD}];
+            for (uint m = 0; m < {MD}; ++m) v[m] = pk[{VO} + g * {DH} + lane + 32 * m];
+            {store(1)}
         }}
     }} else if (k == 0) {{
         // pooled key of block b
@@ -669,7 +737,7 @@ def attn_prep(proj: mx.array, kidx: mx.array, pos: mx.array, shift: mx.array, in
     kern = _kernel(("aprep", NT, H, HKV, DH, IH, ID, KPOOL, str(kv_dtype).split(".")[-1], rope_off),
                    ["proj", "kidx", "pos", "shift", "inv_freq", "qn", "kn", "iqn", "ikn"], ["q", "kv", "iq", "pooled"], src)
     return tuple(kern(inputs=[proj, kidx, pos, shift, inv_freq, qn, kn, iqn, ikn], grid=(32, NV + NB, NT), threadgroup=(32, 1, 1),
-                      output_shapes=[(NT, H, DH), (NT, 2, HKV, DH), (NT, IH, ID), (NB, ID)],
+                      output_shapes=[(NT, H, DH), (NT, 2, HKV, VS), (NT, IH, ID), (NB, ID)],
                       output_dtypes=[_F32, kv_dtype, _F32, _F32]))
 
 
@@ -680,7 +748,8 @@ def attn(q: mx.array, kv: mx.array, pos: mx.array, proj: mx.array, sel: mx.array
          n_sel: int) -> mx.array:
     """Attention of NT new tokens over the cache, times sigmoid(gate): o [NT, H*DH].
 
-    kv [cap, 2, HKV, DH] holds every token so far including the new ones. Without sel, token at rank r
+    kv [cap, 2, HKV, kv_width] holds every token so far including the new ones (floats, or the 8-bit form, read
+    as it lies: codes times their block's scale). Without sel, token at rank r
     attends to cache rows 0..r (at most n_sel*KPOOL + KPOOL - 1 of them). With sel [NT, n_sel] (block
     indices), it attends to those blocks that are complete by r, and to the (r + 1) % KPOOL tokens of
     its own unfinished block.
@@ -693,7 +762,7 @@ def attn(q: mx.array, kv: mx.array, pos: mx.array, proj: mx.array, sel: mx.array
     MD = DH // 32
     scale = DH**-0.5
     sparse = sel is not None
-    kv_t = "half" if kv.dtype == mx.float16 else "float"
+    kv_t, kv_decl, kv_k, kv_v = _kv_rows(kv, HKV, DH)
     if sparse:
         keys = f"""
         uint r = p0 + k;
@@ -734,15 +803,14 @@ def attn(q: mx.array, kv: mx.array, pos: mx.array, proj: mx.array, sel: mx.array
     float mx = -INFINITY, l = 0.0f;
     for (uint j = 0; j < nkeys; ++j) {{
 {rowof}
-        const device {kv_t}* kr = kv + ((row * 2 + 0) * {HKV} + g) * {DH};
-        const device {kv_t}* vr = kv + ((row * 2 + 1) * {HKV} + g) * {DH};
+        {kv_decl}
         float sc = 0.0f;
-        for (uint m = 0; m < {MD}; ++m) sc += qv[m] * float(kr[lane + 32 * m]);
+        for (uint m = 0; m < {MD}; ++m) sc += qv[m] * ({kv_k});
         sc = simd_sum(sc);
         float mn = metal::max(mx, sc);
         float corr = metal::exp(mx - mn), e = metal::exp(sc - mn);
         l = l * corr + e;
-        for (uint m = 0; m < {MD}; ++m) o[m] = o[m] * corr + e * float(vr[lane + 32 * m]);
+        for (uint m = 0; m < {MD}; ++m) o[m] = o[m] * corr + e * ({kv_v});
         mx = mn;
     }}
     uint pi = (k * {H} + head) * {NCH} + c;
@@ -797,7 +865,7 @@ def attn_many(q: mx.array, kv: mx.array, pos: mx.array, gate_src: mx.array, sel:
     MD = DH // 32
     scale = DH**-0.5
     sparse = sel is not None
-    kv_t = "half" if kv.dtype == mx.float16 else "float"
+    kv_t, kv_decl, kv_k, kv_v = _kv_rows(kv, HKV, DH)
     if sparse:
         setup = f"""
     uint nvis = (r + 1) / {KPOOL};
@@ -827,15 +895,14 @@ def attn_many(q: mx.array, kv: mx.array, pos: mx.array, gate_src: mx.array, sel:
         BODY
     }
 """
-    body = f"""const device {kv_t}* kr = kv + ((row * 2 + 0) * {HKV} + g) * {DH};
-            const device {kv_t}* vr = kv + ((row * 2 + 1) * {HKV} + g) * {DH};
+    body = f"""{kv_decl}
             float sc = 0.0f;
-            for (uint m = 0; m < {MD}; ++m) sc += qv[m] * float(kr[lane + 32 * m]);
+            for (uint m = 0; m < {MD}; ++m) sc += qv[m] * ({kv_k});
             sc = simd_sum(sc);
             float mn = metal::max(mx, sc);
             float corr = metal::exp(mx - mn), e = metal::exp(sc - mn);
             l = l * corr + e;
-            for (uint m = 0; m < {MD}; ++m) o[m] = o[m] * corr + e * float(vr[lane + 32 * m]);
+            for (uint m = 0; m < {MD}; ++m) o[m] = o[m] * corr + e * ({kv_v});
             mx = mn;"""
     src = f"""
     uint lane = thread_index_in_simdgroup;

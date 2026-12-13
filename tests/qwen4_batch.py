@@ -1,6 +1,6 @@
 """Several sessions stepped together: the same logits as alone, bit for bit, and how fast.
 
-    python tests/qwen4_batch.py [--gguf ...] [--mtp ...] [--rounds 12] [--gen 128] [--lanes 1,2,3,4] [--skip-speed] [--q8]
+    python tests/qwen4_batch.py [--gguf ...] [--mtp ...] [--rounds 12] [--gen 128] [--lanes 1,2,3,4] [--skip-speed] [--q8] [--kv f16|f32|q8]
 
 1. Exactness: sessions of different lengths (one past the 2,051 tokens where the sparse attention starts
    choosing, so with other buffer sizes too) feed 1 or 2 tokens a round and keep a random number of them;
@@ -16,7 +16,7 @@ import time
 
 import mlx.core as mx
 
-from qwen4.cli import find_gguf, find_mtp
+from qwen4.cli import find_gguf, find_mtp, kv_dtype
 from qwen4.model import Qwen4
 from qwen4.step import Decoder, Lane, Session, Stepper, advance, draft_many, verify_many
 from qwen4.tokenizer import ChatEncoder, Qwen4Tokenizer
@@ -42,9 +42,10 @@ def main():
     ap.add_argument("--lanes", default="1,2,3,4")
     ap.add_argument("--skip-speed", action="store_true")
     ap.add_argument("--q8", action="store_true", help="dense matrices at Q8_0 (the server's default)")
+    ap.add_argument("--kv", default="f16", choices=["f16", "f32", "q8"], help="the key/value cache's form")
     args = ap.parse_args()
     model = Qwen4.from_gguf(str(args.gguf or find_gguf()), mtp_path=str(args.mtp or find_mtp()), dense_q8=args.q8)
-    st = Stepper(model)
+    st = Stepper(model, kv_dtype=kv_dtype(args.kv))
     tok = Qwen4Tokenizer()
     enc = ChatEncoder(tok)
     rng = random.Random(0)

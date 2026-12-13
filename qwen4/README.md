@@ -35,6 +35,8 @@ From cold, the first answer takes about 15 s: 5 s to load, 9 s to read Pi's ~8k-
 
 With that window Pi compacts by itself only near 1M. The longest context measured here is 573k tokens (below); a smaller `contextWindow` makes Pi compact earlier.
 
+The model writes each argument of a tool call as plain text, and the server reads it the way the tool's schema types it (`tokenizer.parse_tool_call`). A string argument is the text as written, so a `write` whose file content is JSON, `42` or `true` arrives as a string; numbers, booleans, arrays and objects are decoded, and where a schema allows a string beside other types, text that is not one of the others stays text. A parameter without a type is decoded when it is JSON. `tests/qwen4_tools.py` checks this without the model, `tests/qwen4_server.py --only typed` with it.
+
 ## Images
 
 With llama.cpp's vision encoder file for the model (`mmproj-F16.gguf`, 0.9 GB, looked for in `~/models/qwen4/gguf/mmproj/`; `--mmproj FILE`, `--no-vision`) a message may hold images: `image_url` parts with a `data:` URL (PNG, JPEG, anything Pillow reads; nothing is fetched from the network). `vision.py` is the encoder in MLX, a 27-layer ViT and a merger, loaded at the first image (0.2 s, 1.8 GB).
@@ -122,6 +124,54 @@ Reading falls with context (1,120 → 630 tok/s in the older table): each prompt
 Picking the 512 blocks was the larger part of that selection and grew faster than the context (0.11 s a chunk at 128k, 0.55 s at 500k): four passes over each token's scores by 32 GPU threads a token. `top_blocks` now takes a bound for each token from ~4,096 of its scores, marks the blocks at or above it in one pass with a thread per 32 blocks, and picks among the marked ones (~1,000 of 125,000), going over a whole row only where the bound came out too high: the same picks (so the same logits), 0.17 s at 500k. Old and new kernel in turn, chunk by chunk, on saved conversations (`tests/qwen4_long_base.py`): a 2,048-token chunk 1.57 → 1.51 s at 108k, 1.76 → 1.67 s at 238k, 1.90 → 1.75 s at 371k, 2.23 → 1.84 s at 495k (917 → 1,111 tok/s). From the 495k conversation three more turns of ~26k tokens through the engine (`tests/qwen4_long_turn.py --at 500000 --turns 3`, to 573k) read at 1,078–1,112 tok/s and generated at 79–98 tok/s, with 54 GB in use throughout (peak 58 GB). What is left of a chunk at 500k (~1.65 s on a quiet machine, ~1.1 s at 108k): the products of each token with every block and the sum over heads 0.40 s, picking 0.17 s, the attention itself 0.34 s, the experts 0.49 s, the recurrent layers 0.29 s.
 
 Tests at long context start from a saved conversation instead of reading one: `python tests/qwen4_long_base.py` reads 495k tokens of source files once (7 minutes) and saves the session at 108k, 238k, 371k and 495k in `~/.cache/qwen4-long-base` (37 GB); `long_base.load(stepper, 384_000)` then takes 0.4–1.9 s. Compacting at 412k took 122 s in all: Pi summarised from a 22k-token digest of the conversation, not the whole of it.
+
+## An 8-bit attention cache
+
+`--kv q8` holds the attention keys and values at 8 bits an element where the default holds float16: each 256-element vector is int8 codes with a float16 scale for every 32 of them (GGML's Q8_0 block). The raw indexer keys beside them, which are read only once more (when their block of four is complete and its pooled key is made), go to float16 from float32. A token of context then takes 15.8 KB of buffers in place of 28.9 KB: 7.9 GB for a 500k-token conversation instead of 14.4, so a shelf (`--cache-gb`) holds nearly twice the context, and session files shrink alike. The default stays float16.
+
+- **Read as it lies.** The attention kernels of both passes (`K.attn`, `K.attn_many`) gather a token's selected rows and multiply each block of codes by its scale inside the dot product; nothing is expanded to floats but the dense read of a short context (MLX's attention up to 2,048 tokens, or to 24k with `--fast-read`). The decode step writes the form in the kernel that norms and rotates the keys (`K.attn_prep`), the prompt pass with MLX ops (`K.kv8`); the two write the same bytes (`tests/qwen4_kernels.py`).
+- **Quality** (`tests/qwen4_kv8.py`, Q8 matrices as the server holds them). Over 30,000 tokens of this repository's sources read through the prompt pass, the loss on the next token is 0.5944 nats against the float32 cache's 0.5936: +0.0008 ± 0.0007, where float16 is -0.0002 ± 0.0005. KL from the float32 cache on the fixtures' continuations: median 3e-5 (float16 1e-6), mean 5e-3 (float16 1e-3), the top token the same at 194 of 195; after 120k tokens, median 3e-5 and mean 4e-3 for both. The means are near-ties tipping one way or the other, as any change of rounding tips them (the Q8 matrices are ~1e-2 from the checkpoint).
+- **Speed.** A decode pass costs the same: 10.9 against 10.8 ms after a short prompt, 11.8 against 11.8 at 30k, 12.7 against 12.5 at 120k. Reading is 1% slower with `--fast-read` (1,526 against 1,540 tok/s over 120k tokens) and 1-7% slower without it (three runs over 30k tokens; the machine's own spread between runs is as large).
+- **Exactness within the form.** Verifying several tokens and keeping some is bit-identical to stepping them (`tests/qwen4_verify.py <gguf> q8`), and drafting gives the tokens plain decoding gives (`tests/qwen4_mtp.py --q8 --kv q8`). The two passes agree less closely with each other than under float16: they write the same bytes for the same floats, but their floats differ in the last bits, and a value at a rounding edge then lands a whole step apart. After an 8k prompt the top token is the same at 24 of 24 steps and its log-prob differs by 9e-4 on average, against 4e-6 under float16 (`tests/qwen4_step.py --q8 --kv q8`).
+- **Through the server.** `tests/qwen4_server.py` against `qwen4 serve --kv q8`: turns kept and found again, tool calls, four requests at once.
+- **Session files.** A `q8` server takes in the float16 files a server already has in `--cache-dir`: their rows are put in the 8-bit form as they load (KL 5e-5 from the session they were saved from, over 32 tokens), and it writes its own at 8 bits. A float cache refuses an 8-bit file.
+
+Left in the buffers: the raw indexer keys are still 2.8 KB of the 15.8 KB, and all but the last block's are dead weight; keeping only the unfinished block's keys in each session would take them out (a change to the step's state and to the session files).
+
+## Drafting: MTP depth, and DFlash2 (an experiment)
+
+**MTP depth, measured again on 2026-12-13.** The drafter file in `~/models/qwen4/gguf/MTP/` is Unsloth's refresh of 2026-12-07 (sha256 `09ee7bbe...7cf6`, the file the repository serves today); its guesses are kept as Unsloth reports for the refresh (0.84 / 0.67 / 0.54 for guesses 1 / 2 / 3 here, 0.85 / 0.68 / 0.54 there). Six prompts (code, prose, an edit, maths and a plan with thinking, JSON), 256 tokens, Q8 matrices, the depths taking turns:
+
+| guesses a pass | 0 | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|---|
+| greedy, tok/s | 92 | 131 | **140** | 135 | 123 |
+| sampled as the server samples, tok/s | 87 | 112 | **118** | 110 | 103 |
+| tokens a pass (greedy) | 1.00 | 1.87 | 2.59 | 3.07 | 3.41 |
+| ms a pass (greedy) | 10.9 | 14.3 | 18.5 | 22.6 | 27.8 |
+
+Two stays the default: a third guess is kept 54% of the time and costs 4.1 ms (the block's pass and the main model's extra row), which is what it saves.
+
+**DFlash2** (`qwen4/dflash.py`; `RadixArk/Qwen4-35B-A3B-Dflash2`, Apache-2.0, 395M weights in `~/models/qwen4/dflash2/`: `hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/qwen4/dflash2`) guesses seven tokens in one pass of a five-layer model that reads the main model's residuals after layers 19, 23, 27, 31 and 35 instead of the text. The forward pass follows SGLang's serving code and SpecForge's trainer; `tests/qwen4_dflash.py - check` compares it with the maths written out plainly (1e-4 apart on random input).
+
+- **The tap.** Neither code base says how Qwen4's four residual streams become the one vector a tap is. Measured (`tests/qwen4_dflash.py <gguf> taps`: tokens a pass along the model's own greedy answers to the six prompts, all seven guesses checked): what the next layer reads of the streams, normed, gated and averaged (`Qwen4.hc_mix` with layer k+1's mixer), 4.01; the normed streams' mean without the gate 3.88; the last mixer's read 2.92; the plain mean 2.79; one stream 1.5-2.1; the right recipe a layer early or late 2.3. By prompt 5.1-5.7 on code, an edit, maths and JSON and 2.7 on prose and a plan, as the model card has it (4.9 on code sets, 3.0 on chat). The decode step has that read already (it is the next layer's input), so the taps cost it nothing.
+- **Exact.** The main model checks [token, guesses] as it checks MTP's, and guesses are kept while they equal its own draws: greedy output is identical to plain decoding (asserted in the test), sampled tokens are drawn from the main model's distribution.
+- **Speed** (`tests/qwen4_dflash.py <gguf> speed`, the same prompts, drafters taking turns). Checking all seven guesses is slow here, because every checked row reads its own experts (2.3 ms): 108 tok/s against MTP's 143. Guesses are kept 0.81 / 0.59 / 0.47 / 0.37 / 0.31 / 0.25 / 0.19 of the time, so the loop stops the block where the selector's running confidence (the product of its probabilities for the guesses so far) falls under a bound:
+
+| greedy | tok/s | tokens a pass | guesses checked | kept | ms a pass |
+|---|---|---|---|---|---|
+| MTP, 2 guesses | 142.8 | 2.59 | 2.00 | 79% | 18.2 |
+| DFlash2, all 7 | 107.5 | 3.89 | 7.00 | 42% | 36.2 |
+| DFlash2, confidence > 0.3 | 142.8 | 3.67 | 3.71 | 72% | 25.7 |
+| DFlash2, confidence > 0.5 | 144.6 | 3.33 | 2.78 | 84% | 23.0 |
+| DFlash2, confidence > 0.7 | 136.6 | 2.89 | 2.08 | 91% | 21.1 |
+
+| tok/s, MTP 2 / DFlash2 > 0.5 | code | prose | edit | maths | plan | JSON | all |
+|---|---|---|---|---|---|---|---|
+| greedy | 159 / 168 | 131 / 121 | 154 / 168 | 154 / 175 | 126 / 111 | 140 / 152 | 143 / 145 |
+| sampled | 132 / 126 | 113 / 101 | 136 / 142 | 132 / 150 | 108 / 91 | 137 / 143 | 125 / 121 |
+
+  So it works, and on this machine it is level with the refreshed MTP block over the mix: 4-14% ahead on maths, edits and JSON, about level on code, 8-16% behind on prose and plans. Its own pass is 4.9 ms of a 23 ms pass: 2.5 for the five layers (BF16 matrices through the engine's kernels; 4.3 with MLX's float32 products, which made the first form 0.90x of MTP), 1.9 to read the main model's output matrix once more for the seven slots, the rest the top sixteen, the selector and the new context rows. MTP's first two guesses are better (0.87 and 0.71) and cost 1.1 and 2 ms.
+- **Not wired into the server.** `Stepper.taps`, `dflash.Drafting` and the loop in the test are the whole of it. What would pay is choosing the drafter by what is being written: taking the better of the two per prompt above gives about 151 tok/s greedy and 130 sampled over this mix (+6% and +3%). Left out: rejection sampling against the selector's own probabilities (SGLang's block verification, which keeps more guesses when sampling), several conversations at once, images (positions are rows here).
 
 ## Exactness
 
