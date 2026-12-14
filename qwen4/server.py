@@ -64,7 +64,7 @@ given layer (or list of layers). `ple_gain` scales the n-gram block's rows. The 
 it is, so kept prompts serve every surgery; a turn written under a surgery is kept for requests with that same
 surgery only (to any other request it is text to read), and is not written to the cache dir.
 
-The wire format is Inkling's (inkling/server.py), which Pi already speaks: reasoning streams as
+The wire format is the one Pi already speaks: reasoning streams as
 `reasoning_content`, tool calls arrive whole, and the final chunk carries llama.cpp-style `timings`.
 Images: `image_url` parts with a data: URL (PNG, JPEG, ...; nothing is fetched), when there is a vision encoder
 (--mmproj). An image takes one token per 32 x 32 pixels, at most --image-rows.

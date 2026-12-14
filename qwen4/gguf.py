@@ -335,7 +335,3 @@ class GGUF:
         if t.ggml_type == Q6_K:
             return _dequant_q6_k(r, t.shape)
         raise ValueError(f"{name}: dequant not implemented for type {t.ggml_type}")
-
-
-# Backward-compatible alias for `inkling.gguf.GGUFFile`
-GGUFFile = GGUF

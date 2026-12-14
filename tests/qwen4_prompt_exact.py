@@ -7,7 +7,7 @@ order of their sums, except where noted. The forms compared:
   lhs      the experts' input rows read through lhs_indices: a row-by-row kernel (the old form)
   rows     the rows copied into expert order first: MLX's tiled kernel, ~3x faster
   +tf32    the prompt pass with TF32 on (`Stepper.fast_read`, the server's --fast-read): float32 inputs of MLX's products cut to 10 mantissa bits, ~2x faster
-           products (the package turns it off: it changed which experts Inkling's router picked)
+           products (the package turns it off: it changed which experts the router picked)
   +f16     a chunk's attention in float16 through MLX's kernel, past 2,051 tokens through a mask of the selected
            keys up to 24k (model.PROMPT_ATTN_F16, MASKED_ATTN_MAX); without it: float32, and past 2,051 tokens
            attn_many (our kernel reading each token's selected keys). lhs is the old pass, rows the default.
