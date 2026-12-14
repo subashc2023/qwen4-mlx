@@ -1371,7 +1371,7 @@ def serve(args) -> None:
             if first is not None:
                 engine.waiting.append(first)
             app.engine, app.state = engine, "ready"
-            notes = [n for n in ("dense matrices at Q8_0" if args.q8 else "", "prompts read in TF32" if args.fast_read else "", "8-bit attention cache" if args.kv == "q8" else "", f"MTP drafting, {args.draft} per pass" if args.mtp and args.draft else "",
+            notes = [n for n in ("dense matrices at Q8_0" if args.q8 else "", "prompts read fast (float16 products, TF32)" if args.fast_read else "", "8-bit attention cache" if args.kv == "q8" else "", f"MTP drafting, {args.draft} per pass" if args.mtp and args.draft else "",
                                  f"{engine.parallel} requests at once") if n]
             print(f"qwen4: loaded in {time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 2**30:.1f} GB"
                   f"{' (' + '; '.join(notes) + ')' if notes else ''}; {listening}", file=sys.stderr, flush=True)

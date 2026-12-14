@@ -1,6 +1,6 @@
 # qwen4-mlx
 
-A from-scratch inference engine for **Qwen4-35B-A3B** on Apple silicon, written in Python and custom Metal kernels on [MLX](https://github.com/ml-explore/mlx). It reads the 8-bit GGUF directly, drafts with the model's own MTP block, decodes several conversations in one pass, and serves an OpenAI-compatible API for coding agents and their subagents. About 6,800 lines.
+A from-scratch inference engine for **Qwen4-35B-A3B** on Apple silicon, written in Python and custom Metal kernels on [MLX](https://github.com/ml-explore/mlx). It reads the 8-bit GGUF directly, drafts with the model's own MTP block, decodes several conversations in one pass, and serves an OpenAI-compatible API for coding agents and their subagents. About 6,900 lines.
 
 On one M5 Max laptop chip with 128 GB:
 
@@ -23,7 +23,7 @@ The drafting figures were measured with the MTP drafter released with the model,
 | Generation, no drafting, default (Q8_0) | **100 tok/s** | – |
 | Generation, MTP drafting, one draft a pass | **130–133 tok/s** | not measured |
 | Prompt reading, default | 1,350 tok/s at 4k, 1,180 at 64k | 2,040 tok/s (512 tokens) |
-| Prompt reading, `--fast-read` | 2,040–2,110 tok/s (prompts of 5–13k) | |
+| Prompt reading, `--fast-read` | 2,550 tok/s (prompts of 8–20k) | |
 
 ### Long context
 
@@ -31,9 +31,11 @@ One conversation over source code, drafting on, `--fast-read`:
 
 | context | generating | reading ~26k new tokens |
 |---|---|---|
-| short | 130–133 tok/s | 2,040–2,110 tok/s (whole prompts of 5–13k) |
+| short | 130–133 tok/s | 2,550 tok/s (whole prompts of 8–20k) |
 | 371–421k | 99–100 tok/s | 1,230–1,330 tok/s |
 | 495–573k | 79–98 tok/s | 1,080–1,110 tok/s |
+
+The reading figures at 371k and beyond are from before `--fast-read` put float16 inputs into the 8-bit products (2026-12-14), which made it 1.20x faster on prompts of 8–20k and 1.15x at 32–98k of context ([engine notes](qwen4/README.md#not-done-yet)); they have not been remeasured.
 
 Those are the better runs. Another series from 396k to 522k generated at 70–86 tok/s and read at 991–1,161, and a real coding-agent session (sampling, short answers, other work on the machine) went from 105–116 tok/s at 16–146k to 82 at 412–463k, with dips; the [engine notes](qwen4/README.md#a-long-conversation-through-pi) have it turn by turn.
 
@@ -81,7 +83,7 @@ The [engine notes](qwen4/README.md) have every measurement with its conditions, 
 - Against llama.cpp on the same file, the top token agrees on 198 of 200 teacher-forced steps; both misses are near-ties.
 - A request's logits are bit-identical alone and batched. Greedy output is identical with and without drafting, and with sampling every token is drawn from the main model's own distribution.
 - **The default is not the exact checkpoint.** Holding the BF16 matrices at Q8_0 is 13–25% faster and moves the output distribution by a KL of ~1e-2. `--no-q8` runs the file's own matrices.
-- `--fast-read` reads prompts at reduced precision (mean KL 4.6e-3 against the exact pass's 1.8e-3). It is off by default.
+- `--fast-read` reads prompts at reduced precision (mean KL 3.1e-3 against the exact pass's 1.8e-3). It is off by default.
 - `--kv q8` holds the attention cache at 8 bits instead of float16. Over 30,000 tokens of text the next-token loss is +0.0008 ± 0.0007 nats against a float32 cache. It is off by default.
 
 ## Run it

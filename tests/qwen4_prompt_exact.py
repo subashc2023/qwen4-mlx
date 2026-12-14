@@ -11,6 +11,8 @@ order of their sums, except where noted. The forms compared:
   +f16     a chunk's attention in float16 through MLX's kernel, past 2,051 tokens through a mask of the selected
            keys up to 24k (model.PROMPT_ATTN_F16, MASKED_ATTN_MAX); without it: float32, and past 2,051 tokens
            attn_many (our kernel reading each token's selected keys). lhs is the old pass, rows the default.
+  +x16     the 8-bit products (dense Q8_0 matrices, experts) on float16 inputs (`Stepper.read_x16`, model._x16): MLX
+           runs them on the GPU's matrix units with or without TF32. "+tf32+x16" is --fast-read
 
 For each prompt (the long fixture, and source files of this repo with a question about them), the step reads
 it and writes a greedy answer (the reference); then each form's prompt pass reads it, the step is fed the same
@@ -105,8 +107,9 @@ def main():
         moe, *split = form.split("+")
         M.MOE_LHS, tf32 = moe == "lhs", int("tf32" in split)
         M.PROMPT_ATTN_F16 = "f16" in split
+        stepper.read_x16 = "x16" in split  # with or without TF32 ("+tf32+x16" is --fast-read, "+tf32" what it was before)
         kls, agree, n, t_all, n_all = [], 0, 0, 0.0, 0
-        stepper.fast_read = bool(tf32)  # Session.prefill sets TF32 by it (and float16 attention: "+tf32" is --fast-read)
+        stepper.fast_read = bool(tf32)  # Session.prefill sets TF32 by it, and float16 attention
         mx.eval(Session(stepper).prefill(cases["marbles"][:2048]))  # this form's shapes traced
         for name, ids in cases.items():
             answer, p_ref = refs[name]

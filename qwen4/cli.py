@@ -47,9 +47,9 @@ def _common(p: argparse.ArgumentParser) -> None:
                    help="hold the BF16 matrices at Q8_0 (default): faster decoding, close to the checkpoint but not equal (KL ~1e-2); "
                         "--no-q8 for the checkpoint's own BF16")
     p.add_argument("--fast-read", action=argparse.BooleanOptionalAction, default=False,
-                   help="read prompts with reduced-precision matrix products (TF32, and float16 attention up to 24k of context): "
-                        "1.5-1.9x faster reading, the same generation speed, answers slightly further from the exact pass "
-                        "(KL mean 3-5e-3 against 2e-3; Q8_0 itself costs ~1e-2)")
+                   help="read prompts with reduced-precision matrix products (float16 inputs to the 8-bit ones, TF32 for the rest, "
+                        "and float16 attention up to 24k of context): about 2.3x faster reading, the same generation speed, answers "
+                        "slightly further from the exact pass (KL mean 3-4e-3 against 2e-3; Q8_0 itself costs ~1e-2)")
     p.add_argument("--kv", choices=KV, default="f16", help="the attention key/value cache: f16 (default, as llama.cpp), f32 (exact) or "
                    "q8 (8 bits an element: about half of f16's memory, for long conversations and more kept sessions)")
     p.add_argument("--mtp", type=Path, default=None, help=f"the MTP drafter GGUF (default: the one in {DEFAULT_MTP_DIR}, if any)")

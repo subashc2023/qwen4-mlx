@@ -85,10 +85,13 @@ class Stepper:
 
     def __init__(self, model: Qwen4, kv_dtype=mx.float16, fast_read: bool = False):
         self.model = model
-        # prompts read with MLX's products in TF32 (their float32 inputs cut to 10 mantissa bits) and, up to 24k of
-        # context, attention in float16: 1.5-1.9x faster, the answers a little further from the decode step's
+        # prompts read with MLX's products in TF32 (their float32 inputs cut to 10 mantissa bits), up to 24k of
+        # context attention in float16, and the 8-bit products on float16 inputs (`read_x16`, model._x16; without it
+        # they too run in TF32): about twice as fast, the answers a little further from the decode step's
         # (tests/qwen4_prompt_exact.py). Decoding is the same.
         self.fast_read = fast_read
+        self.read_x16 = fast_read
+        self.x16_overflows = 0  # chunks read again with float32 products because a float16 one left its range
         self.cfg = c = model.cfg
         self.sw = StepWeights(model)
         self.kv_dtype = kv_dtype
@@ -373,8 +376,24 @@ class Session:
             with mx.config.scoped_update(MLX_ENABLE_TF32=int(self.stepper.fast_read)):  # the setting when the graph runs is what counts
                 at = cache.pos - base  # this chunk's image rows: the part of each image inside it
                 rows = [(max(j, at) - at, r[max(j, at) - j : at + len(ch) - j]) for j, nx, ny, r in images or [] if j < at + len(ch) and j + nx * ny > at]
-                logits = model(ch, cache, last_only=True, e=mx.array(fut.result()), f16_attn=self.stepper.fast_read, rows=rows)  # runs the chunk (with the MTP block, inside)
-                mx.eval(logits, cache.ple_hist, [(st.conv, st.S) for st in cache.layers if not isinstance(st, AttnState)])  # the states too: unevaluated, they keep the chunk's activations alive
+                e = mx.array(fut.result())
+                lin = [st for st in cache.layers if not isinstance(st, AttnState)]
+                x16 = self.stepper.read_x16
+                # what the chunk replaces (the attention rows it writes are only written again)
+                before = (cache.pos, len(cache.tokens), cache.ple_hist, [(st.conv, st.S) for st in lin], cache.mtp_n, list(cache.mtp_hs)) if x16 else None
+                logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows, x16=x16)  # runs the chunk (with the MTP block, inside)
+                mx.eval(logits, cache.ple_hist, [(st.conv, st.S) for st in lin], cache.finite)  # the states too: unevaluated, they keep the chunk's activations alive
+                if cache.finite is not None and not cache.finite.item():
+                    # a float16 product left float16's range (never seen: the largest values are 30 times inside it):
+                    # the chunk again, from where it began, with float32 products
+                    cache.pos, n_tok, cache.ple_hist, states, cache.mtp_n, cache.mtp_hs = before
+                    del cache.tokens[n_tok:]
+                    for st, (conv, S) in zip(lin, states):
+                        st.conv, st.S = conv, S
+                    self.stepper.x16_overflows += 1
+                    logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows)
+                    mx.eval(logits, cache.ple_hist, [(st.conv, st.S) for st in lin])
+                before = cache.finite = None
             if nxt:
                 self._ahead = (cache.pos, list(nxt), nxt_fut)
         return logits[-1]

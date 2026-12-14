@@ -29,6 +29,13 @@ PROMPT_ATTN_F16 = False  # a chunk's attention in float16 through MLX's kernel (
 #   from the step's (median KL 1.2e-5 against 4.5e-6, 2026-12-05), so off: float32, attn_many past 2,051
 MASKED_ATTN_MAX = 24576
 MOE_LHS = False  # the experts' input rows read through lhs_indices: ~3x slower (the old form)
+_x16 = False  # set while the graph of a chunk read with `x16` is built (`Qwen4.__call__`): the chunk's 8-bit products
+#   (the dense Q8_0 matrices and the experts) take float16 inputs. MLX then runs them on the GPU's matrix units
+#   whatever TF32 says, ~1.4x faster than TF32's float32 products and half as far from the exact ones (3.5e-4
+#   against 7e-4 of a product's size). Their results stay float16 up to the next fused stretch, which reads them
+#   as float32: no pass over a chunk's tensors only to change their type. Inputs and results stay far inside
+#   float16's range (largest seen 2,000 and 420, on junk prompts; it ends at 65,504), and `Cache.finite` tells
+#   whether they did (`Session.prefill` reads the chunk again in float32 if not)
 
 ROPE_SECTIONS = (11, 11, 10)  # rotated pairs turned by a position's time, height and width (`rope_sections`)
 IMAGE_BASE = 1 << 30  # ids from here up, in a token list, are image rows (`image_ids`); below 2**31, as token lists are int32
@@ -126,7 +133,15 @@ class Q8:
     scales: mx.array
     biases: mx.array
 
-    def __matmul__(self, x: mx.array) -> mx.array:  # W @ x for x [..., in]
+    def __matmul__(self, x: mx.array) -> mx.array:  # W @ x for x [..., in], in float32
+        y = self.mm(x)
+        return y.astype(mx.float32) if _x16 else y
+
+    def mm(self, x: mx.array) -> mx.array:
+        """W @ x as the pass multiplies: where `_x16` is set, on float16 inputs with a float16 result (for a fused
+        stretch to read); W @ x otherwise."""
+        if _x16:
+            x = x.astype(mx.float16)
         return mx.quantized_matmul(x, self.w, self.scales, self.biases, transpose=True, group_size=32, bits=8)
 
     def rows(self, idx: mx.array) -> mx.array:
@@ -141,7 +156,12 @@ class Dense:
         self.w = w
 
     def __matmul__(self, x: mx.array) -> mx.array:
+        if _x16:
+            x = x.astype(mx.float32)  # a float matrix multiplies in float32 in every form
         return x @ self.w.T
+
+    def mm(self, x: mx.array) -> mx.array:
+        return self @ x
 
 
 def _q8(raw: np.ndarray) -> Q8:
@@ -359,6 +379,8 @@ class Cache:
     # the images in the context, in order: (first row, rows across, rows down). Their rows hold the vision
     # encoder's output in place of token embeddings, and `tokens` holds ids from IMAGE_BASE up there (`image_ids`)
     images: list = field(default_factory=list)
+    finite: mx.array | None = None  # after a chunk read with float16 products (`Qwen4.__call__`, x16): whether
+    #   every residual of the chunk is finite, i.e. no product left float16's range (unevaluated; None otherwise)
 
     def __post_init__(self):
         self.shared.members.add(self)
@@ -534,6 +556,51 @@ def _silu_mul(g: mx.array, u: mx.array) -> mx.array:
     return g * mx.sigmoid(g) * u
 
 
+# The same stretches where the 8-bit products run on float16 inputs (`_x16`): float16 comes in from a product
+# and goes out to the next one, the arithmetic between is float32.
+
+
+@mx.compile
+def _hc_norm16(R: mx.array, norm: mx.array) -> tuple[mx.array, mx.array]:
+    """_hc_norm written in float16 for the mixer's product, and each stream's scale [T, hc, 1] (for `_hc_mix16`)."""
+    s = mx.rsqrt((R * R).mean(axis=-1, keepdims=True) + EPS)
+    return (R * s * norm).astype(mx.float16).reshape(R.shape[0], -1), s
+
+
+@mx.compile
+def _hc_mix16(R: mx.array, s: mx.array, norm: mx.array, gate: mx.array, hc_lo: mx.array) -> mx.array:
+    """_hc_mix, the normed streams made again from R and their scales (float32: they were written in float16 only)."""
+    hc = hc_lo.shape[0]
+    a = R * s * norm * mx.sigmoid(gate.astype(mx.float32).reshape(R.shape))
+    y = a[:, 0]
+    for i in range(1, hc):
+        y = y + a[:, i]
+    return y / hc
+
+
+@mx.compile
+def _conv_silu16(xx: mx.array, w: mx.array) -> mx.array:
+    K = w.shape[1]
+    T = xx.shape[0] - (K - 1)
+    w = w.astype(mx.float32)
+    y = xx[0:T].astype(mx.float32) * w[:, 0]
+    for k in range(1, K):
+        y = y + xx[k : k + T].astype(mx.float32) * w[:, k]
+    return y * mx.sigmoid(y)
+
+
+@mx.compile
+def _norm_gate16(o: mx.array, w: mx.array, z: mx.array) -> mx.array:
+    ms = (o * o).mean(axis=-1, keepdims=True)
+    return (o * mx.rsqrt(ms + EPS) * w * mx.sigmoid(z.astype(mx.float32))).astype(mx.float16)
+
+
+@mx.compile
+def _silu_mul16(g: mx.array, u: mx.array) -> mx.array:
+    g = g.astype(mx.float32)
+    return (g * mx.sigmoid(g) * u.astype(mx.float32)).astype(mx.float16)
+
+
 def _visible(sel: mx.array, pos0: int, n: int, kpool: int) -> mx.array:
     """attn_many's visibility as a mask [T, n]: token pos0 + i sees the complete blocks among sel[i] that end at or
     before it, and the keys of its own unfinished block up to itself."""
@@ -664,12 +731,17 @@ class Qwen4:
     def hc_mix(self, R: mx.array, P: dict) -> tuple[mx.array, mx.array | None]:
         """R [T, hc, d] -> mixed [T, d], inject logits [T, hc] (None for the output mixer)."""
         c = self.cfg
-        xn = _hc_norm(R, P["norm"])
+        if _x16:
+            xn, scale = _hc_norm16(R, P["norm"])
+        else:
+            xn = _hc_norm(R, P["norm"])
         lo = P["down"] @ xn
         inject = None
         if lo.shape[-1] > c.hc_rank:
             lo, inject = lo[:, : c.hc_rank], lo[:, c.hc_rank :] / c.hc
-        gate = P["up"] @ _silu_scaled(lo, self._inv_hc)
+        gate = P["up"].mm(_silu_scaled(lo, self._inv_hc))
+        if _x16:
+            return _hc_mix16(R, scale, P["norm"], gate, self._hc_shape), inject
         return _hc_mix(xn, gate, self._hc_shape), inject
 
     @staticmethod
@@ -771,6 +843,20 @@ class Qwen4:
         c = self.cfg
         T = x.shape[0]
         nk, nv, D = c.lin_k_heads, c.lin_v_heads, c.lin_dim
+        if _x16:
+            xh = x.astype(mx.float16)
+            qkvz = L["attn_qkv_gate"].mm(xh)  # float16 [T, 2 kd + 2 nv D] (float32 from a float matrix)
+            kd = nk * D
+            qkv, z = qkvz[:, : 2 * kd + nv * D], qkvz[:, 2 * kd + nv * D :]
+            beta, g = _beta_g(L["ssm_beta_alpha"] @ xh, L["ssm_dt"], L["ssm_a"])
+            xx = mx.concatenate([st.conv.astype(qkv.dtype), qkv], axis=0)
+            st.conv = _tail(xx, st.conv.shape[0]).astype(mx.float32)
+            conv = _conv_silu16(xx, L["ssm_conv1d"])
+            q = _l2(conv[:, :kd].reshape(T, nk, D))
+            k = _l2(conv[:, kd : 2 * kd].reshape(T, nk, D))
+            v = conv[:, 2 * kd :].reshape(T, nv, D)
+            o, st.S = gated_delta(q, k, v, g, beta, st.S)
+            return L["ssm_out"].mm(_norm_gate16(o, L["ssm_norm"], z.reshape(T, nv, D)).reshape(T, nv * D))
         qkvz = L["attn_qkv_gate"] @ x
         kd = nk * D
         qkv, z = qkvz[:, : 2 * kd + nv * D], qkvz[:, 2 * kd + nv * D :]
@@ -796,6 +882,8 @@ class Qwen4:
         at = (lambda rows: mx.array(cache.rope_at(rows))) if cache is not None and cache.images else mx.array
         pos = at(np.arange(pos0, n) + rope_off)
 
+        if _x16:
+            x = x.astype(mx.float16)  # once, for the layer's products
         qg = (L["attn_q"] @ x).reshape(T, H, 2 * D)
         q, gate = qg[..., :D], qg[..., D:]
         q = rope(rms_norm(q, L["attn_q_norm"]), pos, c.rope_dims, c.rope_base)
@@ -829,7 +917,7 @@ class Qwen4:
         else:
             sel = self._select(L, x, st, pos0, T, pos)
             o = K.attn_many(q, st.kv, mx.array([pos0], dtype=mx.uint32), qg.reshape(T, H * 2 * D), sel, H, Hkv, D, c.kpool, budget)
-        return L["attn_output"] @ o.reshape(T, H * D)
+        return L["attn_output"].mm(o.reshape(T, H * D))
 
     def _select(self, L: dict, x: mx.array, st: AttnState, pos0: int, T: int, pos: mx.array) -> mx.array:
         """The top blocks by indexer score for each of T tokens [T, budget] (uint32; blocks a token cannot see yet
@@ -866,6 +954,21 @@ class Qwen4:
         w = mx.take_along_axis(probs, idx, axis=-1)
         w = w / w.sum(-1, keepdims=True)
 
+        if _x16:  # as below with the rows in expert order, float16 between the products
+            flat = idx.reshape(-1)
+            order = mx.argsort(flat)
+            ids = flat[order]
+            xh = x.astype(mx.float16)
+            xe = xh[(order // k).astype(mx.uint32)][:, None, :]  # [T * k, 1, d]
+
+            def gq16(Wq: Q8, a):
+                return mx.gather_qmm(a, Wq.w, Wq.scales, Wq.biases, rhs_indices=ids, transpose=True, group_size=32, bits=8, sorted_indices=True)
+
+            y = gq16(L["exp_down"], _silu_mul16(gq16(L["exp_gate"], xe), gq16(L["exp_up"], xe)))
+            y = y[mx.argsort(order)].reshape(T, k, c.d)
+            sh = L["sh_down"].mm(_silu_mul16(L["sh_gate"].mm(xh), L["sh_up"].mm(xh)))
+            return _moe_out(y, w, sh, x @ L["sh_gate_inp"])
+
         sort = T * k >= 64
         if sort:
             # (token, expert) pairs in expert order, each pair's input row copied into place: with the rows in
@@ -897,11 +1000,26 @@ class Qwen4:
     # --- whole model --------------------------------------------------------
 
     def __call__(self, tokens: list[int], cache: Cache, last_only: bool = True, e: mx.array | None = None, f16_attn: bool = False,
-                 rows: list | None = None) -> mx.array:
+                 rows: list | None = None, x16: bool = False) -> mx.array:
         """Run tokens after what cache holds. Returns logits [T, vocab] (or [1, vocab]). e: their n-gram rows, if
         already fetched (`ple_fetch`). f16_attn: the trunk's attention in float16 where that is faster.
         rows: [(i, array [n, d])], the vision encoder's rows for tokens i .. i + n - 1, which are image rows (their
-        images already in `cache.images`)."""
+        images already in `cache.images`). x16: a chunk's 8-bit products on float16 inputs (see `_x16`; the head's
+        stay float32), and `cache.finite` set for the caller to check."""
+        global _x16
+        was, _x16 = _x16, x16 and len(tokens) >= 64  # a prompt chunk, not a few tokens
+        try:
+            R = self._trunk(tokens, cache, e, f16_attn, rows)
+            cache.finite = mx.isfinite(R).all() if _x16 else None
+        finally:
+            _x16 = was
+        if last_only:
+            R = R[-1:]
+        h, _ = self.hc_mix(R, self.w.out_hc)
+        return self.w.output @ h
+
+    def _trunk(self, tokens: list[int], cache: Cache, e: mx.array | None, f16_attn: bool, rows: list | None) -> mx.array:
+        """The layers over tokens (and the MTP block over the pairs they complete); the residual streams [T, hc, d]."""
         c = self.cfg
         T = len(tokens)
         tap = getattr(self, "tap", None)  # a `surgery.Tap` recording this pass, if set
@@ -935,10 +1053,7 @@ class Qwen4:
         if cache.mtp is not None:
             cache.mtp_hs.append(R)
             self.mtp_catch_up(cache)
-        if last_only:
-            R = R[-1:]
-        h, _ = self.hc_mix(R, self.w.out_hc)
-        return self.w.output @ h
+        return R
 
     # --- the MTP block --------------------------------------------------------
 
