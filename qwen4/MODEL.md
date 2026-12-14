@@ -11,6 +11,7 @@ Shapes are written numpy-style, `[out, in]` for weights. `d = 2048`, `hc = 4`.
 | `UD-Q8_K_XL/...-00001-of-00002.gguf` | everything but the n-gram table: 40 layers, the MTP block (as layer 40), embeddings, head | 40.5 GB |
 | `UD-Q8_K_XL/...-00002-of-00002.gguf` | `per_layer_token_embd.weight` only, the n-gram table, Q8_0 `[160003584, 128]` | 21.8 GB |
 | `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` | the MTP block again, at Q8_0 (the main file has it in BF16) | 2.0 GB |
+| `engram/Qwen4-35B-A3B-engram-BF16.gguf_file` | the n-gram table again, BF16 as in the checkpoint (unsloth's `engram/` folder); read in place of the Q8_0 one whenever it is there (`model.find_engram`) | 41.0 GB |
 
 Types in the main file: routed experts Q8_0 (34.2 GB), `token_embd`/`output` Q8_0, the hyper-connection down/inject matrices Q8_0, almost every other matrix BF16, norms and router F32. MTP layer 40 is BF16 throughout in the main file.
 

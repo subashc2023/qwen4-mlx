@@ -2,8 +2,9 @@
 
 Teacher-forces each fixture prompt's llama.cpp continuation through the compiled step in several forms
 sharing one set of weights, and reports KL(base || variant) per token (mean, 99th percentile, max) and
-top-1 agreement. The base is BF16 matrices with a float32 key/value cache (equal to the reference pass);
-the f16 cache is the noise floor every engine here already has (llama.cpp keeps f16 too).
+top-1 agreement. The base is BF16 matrices with a float32 key/value cache (equal to the reference pass) and the
+BF16 n-gram table where its file is there (`model.find_engram`); the f16 cache is the noise floor every engine here
+already has (llama.cpp keeps f16 too), and "n-gram table q8" is the base with the table the quant comes with.
 
     python tests/qwen4_kld.py <...-00001-of-00002.gguf> [--steps 39]
 """
@@ -42,6 +43,22 @@ def with_dense_q8(model: Qwen4) -> Qwen4:
     return Qwen4(w)
 
 
+def with_table_q8(model: Qwen4, gguf: str) -> Qwen4 | None:
+    """A second model object reading the GGUF's own n-gram table where `model` reads the BF16 one (None if it does
+    not: no BF16 engram file was found); everything else is shared."""
+    import copy
+
+    from qwen4.gguf import GGUF
+    from qwen4.model import ENGRAM
+
+    if model.w.ple_form != "bf16":
+        return None
+    w = copy.copy(model.w)
+    w.engram = GGUF(gguf)
+    w.ple_table, w.ple_form = w.engram.raw(ENGRAM), "q8"
+    return Qwen4(w)
+
+
 def run(stepper: Stepper, ids, cont):
     sess = Session(stepper)
     out = [sess.prefill(ids)]
@@ -67,6 +84,11 @@ def main():
         "dense q8, f32 kv": Stepper(model_q8, kv_dtype=mx.float32),
         "dense q8, f16 kv": Stepper(model_q8, kv_dtype=mx.float16),
     }
+    model_t8 = with_table_q8(model, args.gguf)
+    if model_t8 is not None:  # the base reads the BF16 n-gram table: what the quant's own Q8_0 table costs
+        forms["n-gram table q8"] = Stepper(model_t8, kv_dtype=mx.float32)
+    else:
+        print("(no BF16 engram file: the base reads the GGUF's own n-gram table)")
     stats = {k: {"kl": [], "agree": 0, "n": 0} for k in forms if not k.startswith("base")}
     for name, case in fx.items():
         ids = case["prompt_ids"]

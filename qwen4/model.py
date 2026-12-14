@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 import mlx.core as mx
 import numpy as np
 
+from pathlib import Path
+
 from .gguf import BF16, F16, F32, GGUF, Q8_0
 from . import kernels_step as K
 from .kernels import gated_delta
@@ -210,8 +212,24 @@ def _mat(g: GGUF, name: str, dense_q8: bool = False, lora=None):
     return Dense(w)
 
 
+ENGRAM = "per_layer_token_embd.weight"  # the n-gram table
+
+
+def find_engram(gguf: str | Path) -> Path | None:
+    """The n-gram table (the "engram") as BF16 in a file of its own, where there is one: `engram/*engram-BF16*.gguf*`
+    beside the quant's folder, as unsloth's repository lays it out (its files end in `.gguf_file`), or in the folder
+    of the GGUF itself. The table is 20.5B values of which a token reads sixteen rows of 128, from disk, so BF16
+    costs no memory and no time over the Q8_0 table a quant comes with, only 41 GB of disk against 22."""
+    d = Path(gguf).resolve().parent
+    for folder in (d.parent / "engram", d):
+        found = sorted(folder.glob("*engram-BF16*.gguf*"))
+        if found:
+            return found[0]
+    return None
+
+
 class Weights:
-    def __init__(self, g: GGUF, cfg: Config, verbose: bool = False, dense_q8: bool = False, lora=None):
+    def __init__(self, g: GGUF, cfg: Config, verbose: bool = False, dense_q8: bool = False, lora=None, engram: GGUF | None = None):
         """dense_q8: hold the BF16 projection matrices as Q8_0 (half the bytes a token reads; close to the
         checkpoint, not equal). lora: a `lora.Lora` merged into the attention matrices."""
         t0 = time.time()
@@ -267,8 +285,17 @@ class Weights:
             if verbose:
                 print(f"\r  layer {i + 1}/{cfg.n_layer}  {time.time() - t0:5.1f} s", end="", flush=True)
         mx.eval(self.tok_embd.w, self.output.w, _arrays(self.out_hc))
-        # the n-gram table stays on disk: (rows, 4 blocks, 34 bytes)
-        self.ple_table = g.raw("per_layer_token_embd.weight")
+        # the n-gram table stays on disk: BF16 bits [rows, 128] from a file of its own (`engram`), else as the GGUF
+        # has it, Q8_0: (rows, 4 blocks, 34 bytes)
+        src = g if engram is None else engram
+        t = src.tensors[ENGRAM]
+        if t.ggml_type not in (BF16, Q8_0):
+            raise ValueError(f"{ENGRAM}: the n-gram table is read as BF16 or Q8_0, not ggml type {t.ggml_type}")
+        if engram is not None and ENGRAM in g and tuple(t.shape) != tuple(g.tensors[ENGRAM].shape):
+            raise ValueError(f"{ENGRAM}: {tuple(t.shape)} in the engram file, {tuple(g.tensors[ENGRAM].shape)} in the model's")
+        self.ple_table = src.raw(ENGRAM)
+        self.ple_form = "bf16" if t.ggml_type == BF16 else "q8"
+        self.engram = engram  # keeps its file mapped
         if lora is not None:
             lora.check()
         if verbose:
@@ -637,16 +664,26 @@ class Qwen4:
         self._hc_shape = mx.zeros((self.cfg.hc,))
 
     @classmethod
-    def from_gguf(cls, path: str, verbose: bool = False, dense_q8: bool = False, mtp_path: str | None = None, lora=None) -> "Qwen4":
+    def from_gguf(cls, path: str, verbose: bool = False, dense_q8: bool = False, mtp_path: str | None = None, lora=None,
+                  engram: str | Path | None = "auto") -> "Qwen4":
         """mtp_path: a GGUF holding the MTP block (the drafter file), to draft tokens with; None = no drafting.
-        lora: a `lora.Lora` (or the path of one) merged into the attention matrices."""
+        lora: a `lora.Lora` (or the path of one) merged into the attention matrices.
+        engram: the file to read the n-gram table from. "auto" (the default) is the BF16 table `find_engram` finds,
+        and the GGUF's own (Q8_0 in the 8-bit quants) with a line on stderr where there is none; None is the GGUF's
+        own without a word (what a comparison with llama.cpp on the same file wants)."""
         if lora is not None and not hasattr(lora, "delta"):
             from .lora import Lora
 
             lora = Lora(lora)
         g = GGUF(path)
         cfg = Config.from_gguf(g)
-        w = Weights(g, cfg, verbose=verbose, dense_q8=dense_q8, lora=lora)
+        if engram == "auto":
+            engram = find_engram(path)
+            if engram is None and g.tensors[ENGRAM].ggml_type != BF16:
+                import sys
+
+                print(f"qwen4: no BF16 n-gram table (engram/*engram-BF16*.gguf*) beside {Path(path).resolve().parent}: reading the GGUF's own", file=sys.stderr)
+        w = Weights(g, cfg, verbose=verbose, dense_q8=dense_q8, lora=lora, engram=GGUF(engram) if engram is not None else None)
         return cls(w, load_mtp(mtp_path, cfg) if mtp_path else None)
 
     MARGIN = 16  # rows kept free at the end of the attention buffers (the decode step writes a few past the context)
@@ -797,7 +834,10 @@ class Qwen4:
     _ple_pool: ThreadPoolExecutor | None = None
 
     def _ple_part(self, rows: np.ndarray) -> np.ndarray:
-        blk = self.w.ple_table[rows]  # [n, 4, 34]
+        blk = self.w.ple_table[rows]
+        if self.w.ple_form == "bf16":  # [n, 128] bits: the upper half of a float32's
+            return (blk.astype(np.uint32) << 16).view(np.float32)
+        # Q8_0 [n, 4, 34]: a float16 scale, then 32 bytes
         d = blk[..., :2].copy().view(np.float16).astype(np.float32)  # [n, 4, 1]
         q = blk[..., 2:].view(np.int8).astype(np.float32)
         return q * d  # [n, 4, 32]

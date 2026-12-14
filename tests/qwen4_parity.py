@@ -29,7 +29,7 @@ def main():
 
     fx = json.loads(args.fixture.read_text())
     t0 = time.time()
-    model = Qwen4.from_gguf(args.gguf, verbose=True)
+    model = Qwen4.from_gguf(args.gguf, verbose=True, engram=None)  # the file's own n-gram table, as llama.cpp read it
     print(f"load {time.time() - t0:.1f} s")
 
     total_match = total_steps = 0

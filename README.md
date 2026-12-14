@@ -83,12 +83,13 @@ The [engine notes](qwen4/README.md) have every measurement with its conditions, 
 - Against llama.cpp on the same file, the top token agrees on 198 of 200 teacher-forced steps; both misses are near-ties.
 - A request's logits are bit-identical alone and batched. Greedy output is identical with and without drafting, and with sampling every token is drawn from the main model's own distribution.
 - **The default is not the exact checkpoint.** Holding the BF16 matrices at Q8_0 is 13–25% faster and moves the output distribution by a KL of ~1e-2. `--no-q8` runs the file's own matrices.
+- **The n-gram table is read at BF16 when its file is there.** The quant comes with the table at Q8_0, which alone moves the output by a KL of 2.8e-3. The table stays on disk in either form, so unsloth's BF16 copy (41 GB, the `engram/` download below) costs disk and nothing else: memory and speed are the same. Without it the engine reads the quant's own table and says so. The results above were measured with the Q8_0 table.
 - `--fast-read` reads prompts at reduced precision (mean KL 3.1e-3 against the exact pass's 1.8e-3). It is off by default.
 - `--kv q8` holds the attention cache at 8 bits instead of float16. Over 30,000 tokens of text the next-token loss is +0.0008 ± 0.0007 nats against a float32 cache. It is off by default.
 
 ## Run it
 
-You need an Apple silicon Mac with room for 39 GB of weights plus context, Python 3.11+, and 66 GB of disk. It has only been run on an M5 Max with 128 GB.
+You need an Apple silicon Mac with room for 39 GB of weights plus context, Python 3.11+, and 66 GB of disk (107 GB with the BF16 n-gram table). It has only been run on an M5 Max with 128 GB.
 
 ```bash
 git clone https://github.com/subashc2023/qwen4-mlx && cd qwen4-mlx
@@ -98,6 +99,8 @@ python3 -m venv .venv && .venv/bin/pip install -e .     # -e: the tokenizer file
 hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q8_K_XL/*" --local-dir ~/models/qwen4/gguf
 hf download unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --local-dir ~/models/qwen4/gguf
 hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-F16.gguf --local-dir ~/models/qwen4/gguf/mmproj
+# the n-gram table at BF16 (41 GB, optional but recommended: see Exactness)
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "engram/*BF16*" --local-dir ~/models/qwen4/gguf
 
 .venv/bin/qwen4 chat
 .venv/bin/qwen4 serve --port 8080 --fast-read           # http://127.0.0.1:8080/v1
@@ -122,6 +125,7 @@ G=~/models/qwen4/gguf/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
 .venv/bin/python tests/qwen4_prompt_speed.py $G      # prompt reading
 .venv/bin/python tests/qwen4_parity.py $G            # against llama.cpp's recorded log-probs
 .venv/bin/python tests/qwen4_kv8.py $G               # the 8-bit attention cache beside float16 and float32
+.venv/bin/python tests/qwen4_engram.py --gguf $G     # the BF16 n-gram table beside the quant's Q8_0 one
 .venv/bin/python tests/qwen4_dflash.py $G speed      # DFlash2 beside MTP (weights: see the engine notes)
 
 # long context: read 495k tokens of a llama.cpp checkout once (~7 min, 37 GB on disk), then time turns from there

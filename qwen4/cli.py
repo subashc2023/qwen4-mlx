@@ -24,6 +24,12 @@ def kv_dtype(name: str):
     return {"f16": mx.float16, "f32": mx.float32, "q8": mx.int8}[name]
 
 
+def engram_arg(args):
+    """--engram as `Qwen4.from_gguf` takes it."""
+    e = getattr(args, "engram", "auto")
+    return None if e == "own" else e
+
+
 def find_gguf() -> Path:
     found = sorted(DEFAULT_GGUF_DIR.glob("*-00001-of-*.gguf")) or sorted(DEFAULT_GGUF_DIR.glob("*.gguf"))
     if not found:
@@ -52,6 +58,10 @@ def _common(p: argparse.ArgumentParser) -> None:
                         "slightly further from the exact pass (KL mean 3-4e-3 against 2e-3; Q8_0 itself costs ~1e-2)")
     p.add_argument("--kv", choices=KV, default="f16", help="the attention key/value cache: f16 (default, as llama.cpp), f32 (exact) or "
                    "q8 (8 bits an element: about half of f16's memory, for long conversations and more kept sessions)")
+    p.add_argument("--engram", default="auto",
+                   help="the file of the n-gram table (default: the BF16 table in the engram/ folder beside the GGUF's, "
+                        "*engram-BF16*.gguf*, read from disk like the GGUF's own, so at no cost in memory or speed; "
+                        "`own` for the table the GGUF comes with)")
     p.add_argument("--mtp", type=Path, default=None, help=f"the MTP drafter GGUF (default: the one in {DEFAULT_MTP_DIR}, if any)")
     p.add_argument("--no-mtp", action="store_true", help="decode without drafting")
     p.add_argument("--lora", type=Path, default=None,
@@ -88,7 +98,7 @@ def chat(args) -> None:
     enc = ChatEncoder(tok)
     effort = normalize_effort(args.effort)
     t0 = time.perf_counter()
-    model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None, lora=load_lora(args))
+    model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None, lora=load_lora(args), engram=engram_arg(args))
     stepper = Stepper(model, kv_dtype=kv_dtype(args.kv), fast_read=args.fast_read)
     print(f"loaded in {time.perf_counter() - t0:.1f}s; effort {effort}. Empty line to quit.", file=sys.stderr)
     messages = [{"role": "system", "content": args.system}] if args.system else []

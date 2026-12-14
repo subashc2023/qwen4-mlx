@@ -1344,9 +1344,10 @@ def serve(args) -> None:
             t0 = time.perf_counter()
             model = stepper = engine = None
             try:
-                from .cli import kv_dtype, load_lora
+                from .cli import engram_arg, kv_dtype, load_lora
 
-                model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None, lora=load_lora(args))
+                model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None, lora=load_lora(args),
+                                        engram=engram_arg(args))
                 stepper = Stepper(model, kv_dtype=kv_dtype(args.kv), fast_read=args.fast_read)
                 engine = Engine(stepper, tok, app.inbox, args.cache_entries, args.cache_gb, log, n_draft=args.draft if args.mtp else 0,
                                 parallel=args.parallel, memory_gb=args.memory_gb, guest_parallel=args.guest_parallel if args.guest_port is not None else None,
@@ -1371,7 +1372,8 @@ def serve(args) -> None:
             if first is not None:
                 engine.waiting.append(first)
             app.engine, app.state = engine, "ready"
-            notes = [n for n in ("dense matrices at Q8_0" if args.q8 else "", "prompts read fast (float16 products, TF32)" if args.fast_read else "", "8-bit attention cache" if args.kv == "q8" else "", f"MTP drafting, {args.draft} per pass" if args.mtp and args.draft else "",
+            notes = [n for n in ("dense matrices at Q8_0" if args.q8 else "", "n-gram table BF16" if model.w.ple_form == "bf16" else "n-gram table NOT BF16 (the GGUF's own)",
+                                 "prompts read fast (float16 products, TF32)" if args.fast_read else "", "8-bit attention cache" if args.kv == "q8" else "", f"MTP drafting, {args.draft} per pass" if args.mtp and args.draft else "",
                                  f"{engine.parallel} requests at once") if n]
             print(f"qwen4: loaded in {time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 2**30:.1f} GB"
                   f"{' (' + '; '.join(notes) + ')' if notes else ''}; {listening}", file=sys.stderr, flush=True)
