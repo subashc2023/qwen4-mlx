@@ -63,6 +63,7 @@ class StepWeights:
         P = w.out_hc
         self.out_hc = (P["norm"], P["norm"].reshape(-1), kw(P["down"]), kw(P["up"]))
         self.output = kw(w.output)
+        self.draft_output = self.output  # the drafter's head: the first draft_vocab rows of it (`set_draft_vocab`)
         mx.eval(*[S["conv_w"] for S in self.layers if "conv_w" in S])
         self.mtp = None
         if model.mtp is not None:
@@ -83,6 +84,8 @@ class StepWeights:
 class Stepper:
     """The traced step for one model, shared by its sessions."""
 
+    DRAFT_VOCAB = 98_304  # the MTP drafter guesses among ids below this (`set_draft_vocab`)
+
     def __init__(self, model: Qwen4, kv_dtype=mx.float16, fast_read: bool = False):
         self.model = model
         # prompts read with MLX's products in TF32 (their float32 inputs cut to 10 mantissa bits), up to 24k of
@@ -94,6 +97,7 @@ class Stepper:
         self.x16_overflows = 0  # chunks read again with float32 products because a float16 one left its range
         self.cfg = c = model.cfg
         self.sw = StepWeights(model)
+        self.draft_vocab = None
         self.kv_dtype = kv_dtype
         self.n_sel = c.idx_top_k // c.kpool
         half = c.rope_dims // 2
@@ -101,6 +105,7 @@ class Stepper:
         self.iko = c.n_head * 2 * c.head_dim + 2 * c.n_kv_head * c.head_dim + c.idx_heads * c.idx_dim  # indexer keys in proj
         self._fns = {}
         self.compile = True
+        self.set_draft_vocab(self.DRAFT_VOCAB)
         self.taps: tuple = ()  # layers k for which the step also returns what layer k + 1 reads of the residual streams (`dflash.tap_of`)
 
     def fn(self, nts: tuple, sparse: tuple, surgery: bool = False):
@@ -185,12 +190,25 @@ class Stepper:
         y, lo = self._mix(R, L["hc_ffn"])
         lg = K.matvec(L["router"], y)
         eid, wts, shg = K.route(lg if rb is None else lg + rb, c.n_expert_used)
-        h = K.experts_gate_up(y, eid, L["gate"], L["up"], L["sh_gate"], L["sh_up"])
-        return K.experts_down_combine(h, eid, wts, shg, L["down"], L["sh_down"], R, lo, c.hc_rank)
+        once = y.shape[0] in K.ONCE_ROWS  # rows that pick the same expert read it once (bit-identical)
+        h = (K.experts_gate_up_once if once else K.experts_gate_up)(y, eid, L["gate"], L["up"], L["sh_gate"], L["sh_up"])
+        return (K.experts_down_combine_once if once else K.experts_down_combine)(h, eid, wts, shg, L["down"], L["sh_down"], R, lo, c.hc_rank)
 
-    def _head(self, R, P):
+    def set_draft_vocab(self, n: int | None) -> None:
+        """Let the MTP drafter guess only among token ids below n (None or 0: all of them; default DRAFT_VOCAB). Its
+        head then reads n rows of the 248k-row output matrix, not all: each draft step reads the whole 0.54 GB
+        matrix otherwise (~1 ms). BPE ids come roughly in order of frequency, so ids below 98,304 cover 99.7% of
+        the model's own answers (below 65,536, 97.4%). Exact: the main model checks every guess; a token above n
+        is just never guessed, so a few more drafts are rejected."""
+        out = self.sw.output
+        n = out.shape[0] if not n else min(n, out.shape[0])
+        self.draft_vocab = n
+        self.sw.draft_output = out if n == out.shape[0] else type(out)(*[a[:n] for a in out.arrays()])
+        self._fns = {k: f for k, f in self._fns.items() if k[0] != "mtp"}
+
+    def _head(self, R, P, out=None):
         h, _ = self._mix(R, P)
-        return K.matvec([self.sw.output], h)
+        return K.matvec([self.sw.output if out is None else out], h)
 
     # --- the passes -----------------------------------------------------------------
 
@@ -265,7 +283,7 @@ class Stepper:
             last = R[-1:]
         else:
             last = R[mx.array([o + n - 1 for o, n in self._spans(nts)], dtype=mx.uint32)]
-        return self._head(last, M["hc_head"]), R, sts
+        return self._head(last, M["hc_head"], self.sw.draft_output), R, sts
 
 
 class Session:
@@ -345,6 +363,12 @@ class Session:
                 seen.add(id(a))
                 n += a.nbytes
         return n
+
+    def reserve(self, n: int) -> None:
+        """Make room in the attention buffers for n more tokens now, at once. Grown chunk by chunk, a long prompt's
+        buffers are copied each time they grow by a quarter (~28 copies of everything from nothing to 500k, the old
+        ones left in MLX's buffer cache, or held by kept sessions that stand on them)."""
+        self.model.ensure_room(self.cache, self.cache.pos + n)
 
     def prefill(self, tokens: list[int], ahead: list[int] | None = None, images: list | None = None) -> mx.array:
         """Ingest tokens through the batched pass; returns the logits [vocab] after the last one.
@@ -479,13 +503,13 @@ class Session:
         further guess reads the block's own output with the previous guess. Only the block's rows change; the
         guessed pairs' rows (past mtp_n) are rewritten by the next call with the main model's residuals.
         """
-        first, R = _draft_first([self], [token], k)
+        first, R = _draft_first([self], [token], k, lazy=k > 1)
         if k == 1:
             return first
         c, cfg = self.cache, self.cfg
         st = [c.mtp.kv, c.mtp.kidx, c.mtp.pooled]
         c.mtp.kv = c.mtp.kidx = c.mtp.pooled = None
-        d = mx.array(first, dtype=mx.uint32)
+        d = first.astype(mx.uint32).reshape(1)  # not evaluated: the guesses are chained in one graph, evaluated once
         out = [d]
         for j in range(1, k):
             r = c.mtp_n + j - 1
@@ -499,9 +523,13 @@ class Session:
         return drafts.tolist()
 
 
-def verify_many(sessions: list[Session], tokens: list[list[int]]) -> list[mx.array]:
+def verify_many(sessions: list[Session], tokens: list[list[int]], choose: list | None = None):
     """`Session.verify` for several sessions in one pass: their tokens are the rows of one step, which reads the
-    weights once for all of them. Returns each session's logits [len(tokens[b]), vocab]; each then `accept`s."""
+    weights once for all of them. Returns each session's logits [len(tokens[b]), vocab]; each then `accept`s.
+
+    choose: a picker per session (logits [n, vocab] -> [n] tokens, lazy); the picks are then made in the same
+    evaluation as the pass (one wait for the GPU, not two), and (logits, picks as a list of ints, sessions' rows
+    one after another) is returned."""
     stepper = sessions[0].stepper
     for s in sessions:  # before any takes its buffers out: one that shares another's copies its rows from them
         s.model.own(s.cache)
@@ -521,9 +549,14 @@ def verify_many(sessions: list[Session], tokens: list[list[int]]) -> list[mx.arr
     else:
         logits, R, new, F = stepper.fn(nts, tuple(sparse))(ids, Stepper._join(es), pos, shift, states)
     del states, st  # the old buffers must have no other owner (the loop's `st` too), or their updates copy instead of writing in place
-    mx.eval(logits, R, new, F)
-    out, B = [], len(sessions)
-    for s, span, nw in zip(sessions, Stepper._spans(nts), new):
+    B, spans = len(sessions), Stepper._spans(nts)
+    out = [Stepper._part(logits, span, B) for span in spans]
+    picks = None
+    if choose is not None:
+        ps = [ch(lg) for ch, lg in zip(choose, out)]
+        picks = ps[0] if len(ps) == 1 else mx.concatenate(ps)
+    mx.eval(logits, R, new, F, *([picks] if picks is not None else []))
+    for s, span, nw in zip(sessions, spans, new):
         att = iter(nw[2])  # the attention buffers go back at once: other sessions may stand on them
         for st in s.cache.layers:
             if isinstance(st, AttnState):
@@ -531,13 +564,13 @@ def verify_many(sessions: list[Session], tokens: list[list[int]]) -> list[mx.arr
         s._pending = (span[1], nw[:2])
         s.last_residual = Stepper._part(R, span, B)
         s.last_taps = Stepper._part(F[0], span, B) if F else None
-        out.append(Stepper._part(logits, span, B))
-    return out
+    return out if choose is None else (out, picks.tolist())
 
 
-def _draft_first(sessions: list[Session], tokens: list[int], k: int = 1):
+def _draft_first(sessions: list[Session], tokens: list[int], k: int = 1, lazy: bool = False):
     """Each session's first MTP guess after its next token, in one pass of the block; returns the guesses and
-    the block's residual streams (for a chained guess when there is one session)."""
+    the block's residual streams (for a chained guess when there is one session). lazy: the guesses as an
+    mx.array, not evaluated (a chained guess builds on them, and all are evaluated together)."""
     stepper = sessions[0].stepper
     for s in sessions:  # as in verify_many
         s.model.own(s.cache)
@@ -550,13 +583,14 @@ def _draft_first(sessions: list[Session], tokens: list[int], k: int = 1):
     logits, R, new = stepper.mtp_fn(nts, tuple(x[4] for x in ins))(ids, H, [x[2] for x in ins], shift, sts)
     del sts, ins  # the old buffers must have no other owner, or their updates copy instead of writing in place
     drafts = mx.argmax(logits, axis=-1)
-    mx.eval(drafts, new)
+    if not lazy:
+        mx.eval(drafts, new)
     for s, n, st in zip(sessions, nts, new):
         c = s.cache
         c.mtp_n += n
         c.mtp_hs = []
         c.mtp.kv, c.mtp.kidx, c.mtp.pooled = st
-    return drafts.tolist(), R
+    return (drafts if lazy else drafts.tolist()), R
 
 
 def draft_many(sessions: list[Session], tokens: list[int]) -> list[int]:
@@ -591,6 +625,9 @@ def advance(lanes: list[Lane], stop_ids=(), draft: bool = True) -> list[list[int
     of the block); a lane alone may chain more.
     """
     stop = set(stop_ids)
+    for ln in lanes:  # the rows of each lane's next token are known now: their pages come in while the drafter runs
+        m = ln.sess.model
+        m.ple_hint(m.ple_rows_after(ln.sess.cache.tokens, [ln.t]))
     drafts: dict[int, list[int]] = {}
     drafting = [ln for ln in lanes if draft and ln.n_draft > 0]
     if len(drafting) == 1 and len(lanes) == 1:
@@ -600,9 +637,7 @@ def advance(lanes: list[Lane], stop_ids=(), draft: bool = True) -> list[list[int
         for ln, d in zip(drafting, draft_many([ln.sess for ln in drafting], [ln.t for ln in drafting])):
             drafts[id(ln)] = [d]
     fed = [[ln.t] + drafts.get(id(ln), []) for ln in lanes]
-    logits = verify_many([ln.sess for ln in lanes], fed)
-    picks = [ln.choose(lg) for ln, lg in zip(lanes, logits)]
-    ys_all = (picks[0] if len(picks) == 1 else mx.concatenate(picks)).tolist()
+    _, ys_all = verify_many([ln.sess for ln in lanes], fed, [ln.choose for ln in lanes])
     out, o = [], 0
     for ln, f in zip(lanes, fed):
         ys, d = ys_all[o : o + len(f)], f[1:]

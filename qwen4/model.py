@@ -8,6 +8,7 @@ to float32 inside the matmul.
 from __future__ import annotations
 
 import math
+import mmap
 import time
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -294,6 +295,8 @@ class Weights:
         if engram is not None and ENGRAM in g and tuple(t.shape) != tuple(g.tensors[ENGRAM].shape):
             raise ValueError(f"{ENGRAM}: {tuple(t.shape)} in the engram file, {tuple(g.tensors[ENGRAM].shape)} in the model's")
         self.ple_table = src.raw(ENGRAM)
+        # where its bytes are in the mapped file, for `Qwen4.ple_hint`
+        self.ple_map, self.ple_off, self.ple_row_bytes = t.file.mm, t.offset, self.ple_table[0].nbytes
         self.ple_form = "bf16" if t.ggml_type == BF16 else "q8"
         self.engram = engram  # keeps its file mapped
         if lora is not None:
@@ -842,12 +845,29 @@ class Qwen4:
         q = blk[..., 2:].view(np.int8).astype(np.float32)
         return q * d  # [n, 4, 32]
 
+    def ple_hint(self, rows: np.ndarray) -> None:
+        """Tell the system which table rows will be read soon (madvise WILLNEED on their pages): the pages not in the
+        page cache are then read from disk together, without waiting for one another. The table (41 GB at BF16) is
+        mostly not cached: 48 such rows, a decode pass's, took 4.7 ms read one after another and 0.5 ms after the hint;
+        a prompt chunk's ~32k rows 850 ms with 32 threads and 195 ms after the hint. A cached row costs ~1.5 us more."""
+        w = self.w
+        pg = mmap.PAGESIZE
+        start = w.ple_off + rows.reshape(-1).astype(np.int64) * w.ple_row_bytes
+        pages = np.unique(np.concatenate([start // pg, (start + w.ple_row_bytes - 1) // pg]))
+        if pages.size == 0:
+            return
+        # runs of neighbouring pages as one call each
+        cut = np.flatnonzero(np.diff(pages) != 1) + 1
+        mm = w.ple_map
+        for a, b in zip(np.concatenate([[0], cut]), np.concatenate([cut, [pages.size]])):
+            mm.madvise(mmap.MADV_WILLNEED, int(pages[a]) * pg, int(pages[b - 1] - pages[a] + 1) * pg)
+
     def ple_fetch(self, rows: np.ndarray) -> Future:
         """Start gathering and dequantizing table rows [T, n_heads]; the future's result is [T, n_heads * ple_dim] float32
-        (numpy). The rows are read by PLE_THREADS threads: a row not in the page cache costs a disk read, and these
-        overlap (a 2,048-token prompt chunk reads ~32k rows: ~1.9 s from disk one at a time, ~0.4 s 32 at a time)."""
+        (numpy). The rows' pages are asked for first (`ple_hint`); a large gather is then split over PLE_THREADS threads."""
         T = rows.shape[0]
         flat = rows.reshape(-1)
+        self.ple_hint(flat)
         if Qwen4._ple_pool is None:
             Qwen4._ple_pool = ThreadPoolExecutor(self.PLE_THREADS, thread_name_prefix="qwen4-ple")
         pool = Qwen4._ple_pool

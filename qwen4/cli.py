@@ -68,6 +68,9 @@ def _common(p: argparse.ArgumentParser) -> None:
                    help="a LoRA adapter on the attention projections (PEFT's adapter_model.safetensors, or its directory), merged in as the model loads (qwen4/lora.py)")
     p.add_argument("--lora-scale", type=float, default=1.0, help="times the adapter's own scale (default 1; 0: the base model)")
     p.add_argument("--draft", type=int, default=2, help="tokens the MTP block drafts per pass while one conversation is decoding (default 2; several together draft one each)")
+    p.add_argument("--draft-vocab", type=int, default=98_304,
+                   help="the MTP block guesses only among token ids below this (default 98304: 99.7%% of the model's own answers; "
+                        "its head reads 40%% of the output matrix); 0 for all ids. Output is the same either way")
 
 
 def load_lora(args):
@@ -100,6 +103,7 @@ def chat(args) -> None:
     t0 = time.perf_counter()
     model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None, lora=load_lora(args), engram=engram_arg(args))
     stepper = Stepper(model, kv_dtype=kv_dtype(args.kv), fast_read=args.fast_read)
+    stepper.set_draft_vocab(args.draft_vocab)
     print(f"loaded in {time.perf_counter() - t0:.1f}s; effort {effort}. Empty line to quit.", file=sys.stderr)
     messages = [{"role": "system", "content": args.system}] if args.system else []
     sampling = SAMPLING_THINKING if effort != "off" else SAMPLING_DIRECT
@@ -166,6 +170,8 @@ def main(argv=None) -> None:
                    help="past this much MLX memory, kept sessions are dropped and new requests wait for one in flight to finish (default 72)")
     s.add_argument("--idle-unload", type=float, default=None, metavar="MINUTES",
                    help="load the model on the first request and drop it after this many minutes with nothing in flight or waiting")
+    s.add_argument("--idle-trim", type=float, default=5.0, metavar="SECONDS",
+                   help="after this many seconds with nothing in flight or waiting, return MLX's buffer cache to the system; the model stays (default 5; negative: never)")
     s.add_argument("--cache-dir", type=Path, default=None, help="keep sessions on disk here too, found again by prefix after an unload or restart")
     s.add_argument("--cache-dir-gb", type=float, default=64.0, help="disk budget of --cache-dir (default 64)")
     s.add_argument("--cache-dir-min-tokens", type=int, default=2048, help="only sessions this long, and this much past the nearest stored one, are written")

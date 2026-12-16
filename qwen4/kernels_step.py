@@ -625,6 +625,151 @@ def experts_down_combine(h: mx.array, ids: mx.array, wts: mx.array, shg: mx.arra
                 output_shapes=[R.shape], output_dtypes=[_F32])[0]
 
 
+ONCE_ROWS = range(3, 6)  # rows a pass for which _once beats the plain expert kernels (measured: slower at 1, 2 and 9)
+
+
+def experts_gate_up_once(x: mx.array, ids: mx.array, gate: Q8M, up: Q8M, sh_gate: BF, sh_up: BF) -> mx.array:
+    """experts_gate_up, reading each picked expert's rows once for all the tokens that picked it.
+
+    The threadgroup of a token's slot leads when no earlier token picked that expert; it then works the
+    rows for every later token that did, and the others return at once. The shared expert is led by token 0.
+    Each token's sums take the same steps in the same order as in experts_gate_up, so h is bit-identical.
+    """
+    NT, D = x.shape
+    kk = ids.shape[1]
+    E, F, _ = gate.shape
+    S = kk + 1
+    W = (NT * kk + 31) // 32
+    assert D % 512 == 0 and sh_gate.kind == sh_up.kind and 32 % kk == 0
+    if sh_gate.kind == "bf16":
+        shared = f"""        const device ushort* gw = (const device ushort*)sg_w + i * {D};
+        const device ushort* uw = (const device ushort*)su_w + i * {D};
+        for (uint c = t * 4; c < {D}; c += 128) {{
+            float4 gv = bf4(*(const device uint2*)(gw + c)), uv = bf4(*(const device uint2*)(uw + c));
+            for (uint j = 0; j < NT; ++j) {{
+                float4 xv = ld4(x + j * {D} + c);
+                g[j] += dot(gv, xv);
+                u[j] += dot(uv, xv);
+            }}
+        }}"""
+        sh_names, sh_arrays = ["sg_w", "su_w"], [sh_gate.w, sh_up.w]
+    else:
+        shared = f"""        const device uint* gw = sg_w + i * {D // 4};
+        const device uint* uw = su_w + i * {D // 4};
+        const device half* gs = sg_s + i * {D // 32};
+        const device half* us = su_s + i * {D // 32};
+        for (uint c = t * 16; c < {D}; c += 512) {{
+            uint4 qg = *(const device uint4*)(gw + c / 4), qu = *(const device uint4*)(uw + c / 4);
+            float sg = float(gs[c / 32]), su = float(us[c / 32]);
+            for (uint j = 0; j < NT; ++j) {{
+                const device float* xk = x + j * {D};
+                float4 x0 = ld4(xk + c), x1 = ld4(xk + c + 4), x2 = ld4(xk + c + 8), x3 = ld4(xk + c + 12);
+                g[j] += sg * (dot(u8f(qg.x), x0) + dot(u8f(qg.y), x1) + dot(u8f(qg.z), x2) + dot(u8f(qg.w), x3));
+                u[j] += su * (dot(u8f(qu.x), x0) + dot(u8f(qu.y), x1) + dot(u8f(qu.z), x2) + dot(u8f(qu.w), x3));
+            }}
+        }}"""
+        sh_names, sh_arrays = ["sg_w", "sg_s", "su_w", "su_s"], [sh_gate.w, sh_gate.scales, sh_up.w, sh_up.scales]
+    src = f"""
+    uint t = thread_position_in_grid.x;
+    uint i = thread_position_in_grid.y;
+    uint z = thread_position_in_grid.z;
+    uint tok = z / {S}, slot = z % {S};
+    int at[NT];  // the slot of this expert in token j's picks, -1 if j did not pick it
+    float g[NT], u[NT];
+    for (uint j = 0; j < NT; ++j) {{ at[j] = -1; g[j] = 0.0f; u[j] = 0.0f; }}
+    if (slot < {kk}) {{
+        uint e = ids[tok * {kk} + slot];
+        uint hit[{W}];  // bit j * {kk} + s: token j picked e in slot s; one vote of the 32 lanes a word
+        for (uint w = 0; w < {W}; ++w) {{
+            uint m = w * 32 + t;
+            hit[w] = (uint)(uint64_t)simd_ballot(m < NT * {kk} && ids[m] == e);
+        }}
+        uint before = tok * {kk};  // a hit in an earlier token: its threadgroup leads
+        for (uint w = 0; w < {W} && w * 32 < before; ++w) {{
+            uint n = before - w * 32;
+            if (hit[w] & (n >= 32 ? 0xffffffffu : (1u << n) - 1u)) return;
+        }}
+        for (uint j = tok; j < NT; ++j) {{
+            uint b = j * {kk};
+            uint bits = (hit[b / 32] >> (b % 32)) & {(1 << kk) - 1}u;
+            if (bits) at[j] = ctz(bits);
+        }}
+        uint row = e * {F} + i;
+        const device uint* gw = wg + row * {D // 4};
+        const device uint* uw = wu + row * {D // 4};
+        const device half* gs = wgs + row * {D // 32};
+        const device half* us = wus + row * {D // 32};
+        for (uint c = t * 16; c < {D}; c += 512) {{
+            uint4 qg = *(const device uint4*)(gw + c / 4), qu = *(const device uint4*)(uw + c / 4);
+            float sg = float(gs[c / 32]), su = float(us[c / 32]);
+            for (uint j = tok; j < NT; ++j) {{
+                if (at[j] < 0) continue;
+                const device float* xk = x + j * {D};
+                float4 x0 = ld4(xk + c), x1 = ld4(xk + c + 4), x2 = ld4(xk + c + 8), x3 = ld4(xk + c + 12);
+                g[j] += sg * (dot(u8f(qg.x), x0) + dot(u8f(qg.y), x1) + dot(u8f(qg.z), x2) + dot(u8f(qg.w), x3));
+                u[j] += su * (dot(u8f(qu.x), x0) + dot(u8f(qu.y), x1) + dot(u8f(qu.z), x2) + dot(u8f(qu.w), x3));
+            }}
+        }}
+    }} else {{
+        if (tok != 0) return;
+        for (uint j = 0; j < NT; ++j) at[j] = {kk};
+{shared}
+    }}
+    for (uint j = tok; j < NT; ++j) {{
+        if (at[j] < 0) continue;
+        float gj = simd_sum(g[j]), uj = simd_sum(u[j]);
+        if (t == 0) h[(j * {S} + at[j]) * {F} + i] = gj / (1.0f + metal::exp(-gj)) * uj;
+    }}
+"""
+    k = _kernel(("gateup1", NT, D, kk, F, sh_gate.kind), ["x", "ids", "wg", "wgs", "wu", "wus"] + sh_names, ["h"], src.replace("NT", str(NT)))
+    return k(inputs=[x, ids, gate.w, gate.scales, up.w, up.scales] + sh_arrays, grid=(32, F, NT * S), threadgroup=(32, 2, 1),
+             output_shapes=[(NT, S, F)], output_dtypes=[_F32])[0]
+
+
+def experts_down_combine_once(h: mx.array, ids: mx.array, wts: mx.array, shg: mx.array, down: Q8M, sh_down: BF,
+                              R: mx.array, lo: mx.array, rank: int) -> mx.array:
+    """experts_down_combine with the tokens of one output row side by side in the grid.
+
+    The same sums in the same order (bit-identical); a row's weights for an expert two tokens share are
+    then read back to back, from cache the second time.
+    """
+    NT, S, F = h.shape
+    kk = S - 1
+    _, D, _ = down.shape
+    HC = R.shape[1]
+    ROWS = lo.shape[1]
+    assert F == 512
+    if sh_down.kind == "bf16":
+        shared = f"""    const device ushort* sw = (const device ushort*)sd_w + d * {F} + t * 16;
+    uint4 qa = *(const device uint4*)sw, qb = *(const device uint4*)(sw + 8);
+    float sh = dot(bf4(qa.xy), ld4(hs)) + dot(bf4(qa.zw), ld4(hs + 4)) + dot(bf4(qb.xy), ld4(hs + 8)) + dot(bf4(qb.zw), ld4(hs + 12));"""
+        sh_names, sh_arrays = ["sd_w"], [sh_down.w]
+    else:
+        shared = f"""    uint4 qs = *(const device uint4*)(sd_w + d * {F // 4} + t * 4);
+    float sh = float(sd_s[d * {F // 32} + t / 2]) * (dot(u8f(qs.x), ld4(hs)) + dot(u8f(qs.y), ld4(hs + 4)) + dot(u8f(qs.z), ld4(hs + 8)) + dot(u8f(qs.w), ld4(hs + 12)));"""
+        sh_names, sh_arrays = ["sd_w", "sd_s"], [sh_down.w, sh_down.scales]
+    src = f"""
+    uint t = thread_position_in_grid.x;
+    uint k = thread_position_in_grid.y % {NT};
+    uint d = thread_position_in_grid.y / {NT};
+    float acc = 0.0f;
+    for (uint slot = 0; slot < {kk}; ++slot) {{
+        uint row = ids[k * {kk} + slot] * {D} + d;
+        uint4 q = *(const device uint4*)(wd + row * {F // 4} + t * 4);
+        const device float* hk = h + (k * {S} + slot) * {F} + t * 16;
+        float part = dot(u8f(q.x), ld4(hk)) + dot(u8f(q.y), ld4(hk + 4)) + dot(u8f(q.z), ld4(hk + 8)) + dot(u8f(q.w), ld4(hk + 12));
+        acc += wts[k * {kk} + slot] * float(wds[row * {F // 32} + t / 2]) * part;
+    }}
+    const device float* hs = h + (k * {S} + {kk}) * {F} + t * 16;
+{shared}
+    float y = simd_sum(acc) + shg[k] * simd_sum(sh);
+    {_combine_epilogue(HC, D, ROWS, rank, "y")}
+"""
+    kern = _kernel(("down1", NT, D, kk, F, HC, ROWS, sh_down.kind), ["h", "ids", "wts", "shg", "wd", "wds"] + sh_names + ["R", "lo"], ["Rn"], src)
+    return kern(inputs=[h, ids, wts, shg, down.w, down.scales] + sh_arrays + [R, lo], grid=(32, D * NT, 1), threadgroup=(32, 2, 1),
+                output_shapes=[R.shape], output_dtypes=[_F32])[0]
+
+
 # --------------------------------------------------------------------------- sparse attention
 
 

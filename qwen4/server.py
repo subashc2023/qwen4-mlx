@@ -485,6 +485,7 @@ class Engine:
     # 103/134/166/182 (and 192 at 8). A wide batch already fills the GPU, so checking drafts there costs more than
     # it saves. QWEN4_DRAFT_LANES overrides it.
     DRAFT_LANES = int(os.environ.get("QWEN4_DRAFT_LANES", 3))
+    RESERVE_ANSWER = 4096  # answer tokens the buffers have room for when a prompt is read (they grow by a quarter past it)
 
     @property
     def health(self) -> dict:
@@ -516,18 +517,31 @@ class Engine:
 
     # --- the loop ------------------------------------------------------------------------
 
-    def run(self, idle_exit: float | None = None) -> bool:
+    def run(self, idle_exit: float | None = None, idle_trim: float | None = None) -> bool:
         """Serve until stopped (-> False), or, given `idle_exit`, until nothing has been in flight or waiting for that
-        many seconds (-> True; a request that arrives after that stays in the inbox for the next engine)."""
+        many seconds (-> True; a request that arrives after that stays in the inbox for the next engine; `self.asked`
+        says whether POST /unload ended it). Given `idle_trim`, once nothing has been in flight or waiting for that
+        many seconds MLX's buffer cache (freed buffers kept for reuse, often 10-20 GB after a busy spell) is returned
+        to the system; the model and the kept sessions stay."""
         busy = time.perf_counter()
+        trimmed = False
+        self.asked = False
         while not self.stopping.is_set():
             self._collect(block=not self.streams and not self.waiting)
             self.waiting = [j for j in self.waiting if not j.cancel.is_set()]
             if self.streams or self.waiting:
-                busy = time.perf_counter()
+                busy, trimmed = time.perf_counter(), False
             elif idle_exit is not None and (time.perf_counter() - busy >= idle_exit or self.unload.is_set()):
+                self.asked = self.unload.is_set()
                 self.unload.clear()
                 return True
+            elif idle_trim is not None and not trimmed and time.perf_counter() - busy >= idle_trim:
+                trimmed = True
+                cached = mx.get_cache_memory()
+                gc.collect()
+                mx.clear_cache()
+                if cached >= 1e8:
+                    self.log(f"idle {time.perf_counter() - busy:.0f}s: returned {cached / 1e9:.1f} GB of MLX buffer cache; {mx.get_active_memory() / 1e9:.1f} GB still held")
             self._admit()
             if not self.streams:
                 continue
@@ -714,6 +728,8 @@ class Engine:
         if job.cancel.is_set():
             return self._drop(st)
         self._room()
+        # room for the rest of the prompt and the start of the answer at once (a no-op after the first chunk)
+        st.sess.reserve(len(job.tokens) - st.at + min(job.max_tokens, self.RESERVE_ANSWER))
         end = self._chunk_end(st, st.at)
         nxt = self._chunk_end(st, end) if end < len(job.tokens) else end
         images = [(p.at - st.at, p.nx, p.ny, self._picture_rows(p)) for p in job.pictures if p.at < end and p.at + p.nx * p.ny > st.at]
@@ -1301,6 +1317,7 @@ def serve(args) -> None:
         threading.Thread(target=lifeline, name="lifeline", daemon=True).start()
     lazy = args.idle_unload is not None
     idle_exit = max(args.idle_unload, 0.0) * 60 if lazy else None
+    idle_trim = args.idle_trim if getattr(args, "idle_trim", None) is not None and args.idle_trim >= 0 else None
     if args.cache_dir_on_unload and not (args.cache_dir and lazy):
         raise SystemExit("qwen4 serve: --cache-dir-on-unload needs --cache-dir and --idle-unload")
     stopping = threading.Event()
@@ -1349,6 +1366,7 @@ def serve(args) -> None:
                 model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None, lora=load_lora(args),
                                         engram=engram_arg(args))
                 stepper = Stepper(model, kv_dtype=kv_dtype(args.kv), fast_read=args.fast_read)
+                stepper.set_draft_vocab(getattr(args, "draft_vocab", Stepper.DRAFT_VOCAB))
                 engine = Engine(stepper, tok, app.inbox, args.cache_entries, args.cache_gb, log, n_draft=args.draft if args.mtp else 0,
                                 parallel=args.parallel, memory_gb=args.memory_gb, guest_parallel=args.guest_parallel if args.guest_port is not None else None,
                                 pool_parallel=args.pool_parallel if getattr(args, "pool_port", None) is not None else None,
@@ -1373,11 +1391,12 @@ def serve(args) -> None:
                 engine.waiting.append(first)
             app.engine, app.state = engine, "ready"
             notes = [n for n in ("dense matrices at Q8_0" if args.q8 else "", "n-gram table BF16" if model.w.ple_form == "bf16" else "n-gram table NOT BF16 (the GGUF's own)",
-                                 "prompts read fast (float16 products, TF32)" if args.fast_read else "", "8-bit attention cache" if args.kv == "q8" else "", f"MTP drafting, {args.draft} per pass" if args.mtp and args.draft else "",
+                                 "prompts read fast (float16 products, TF32)" if args.fast_read else "", "8-bit attention cache" if args.kv == "q8" else "", f"MTP drafting, {args.draft} per pass" + (f" among the first {stepper.draft_vocab:,} ids" if stepper.draft_vocab < model.cfg.n_vocab else "") if args.mtp and args.draft else "",
                                  f"{engine.parallel} requests at once") if n]
             print(f"qwen4: loaded in {time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 2**30:.1f} GB"
                   f"{' (' + '; '.join(notes) + ')' if notes else ''}; {listening}", file=sys.stderr, flush=True)
-            idle = engine.run(idle_exit)
+            idle = engine.run(idle_exit, idle_trim)
+            asked = engine.asked
             app.engine = None
             if not idle:
                 break
@@ -1391,7 +1410,8 @@ def serve(args) -> None:
             gc.collect()
             mx.clear_cache()
             app.memory, app.state = memory(), "unloaded"  # in this order, so "unloaded" never shows the memory of before
-            print(f"qwen4: unloaded after {args.idle_unload:g} min idle; {app.memory['active'] / 1e9:.2f} GB still in use", file=sys.stderr, flush=True)
+            why = "as asked (POST /unload)" if asked else f"after {args.idle_unload:g} min idle"
+            print(f"qwen4: unloaded {why}; {app.memory['active'] / 1e9:.2f} GB still in use", file=sys.stderr, flush=True)
     except KeyboardInterrupt:
         pass
     finally:

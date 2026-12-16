@@ -1,6 +1,6 @@
 # qwen4-mlx
 
-A from-scratch inference engine for **Qwen4-35B-A3B** on Apple silicon, written in Python and custom Metal kernels on [MLX](https://github.com/ml-explore/mlx). It reads the 8-bit GGUF directly, drafts with the model's own MTP block, decodes several conversations in one pass, and serves an OpenAI-compatible API for coding agents and their subagents. About 6,900 lines.
+A from-scratch inference engine for **Qwen4-35B-A3B** on Apple silicon, written in Python and custom Metal kernels on [MLX](https://github.com/ml-explore/mlx). It reads the 8-bit GGUF directly, drafts with the model's own MTP block, decodes several conversations in one pass, and serves an OpenAI-compatible API for coding agents and their subagents. About 7,200 lines.
 
 On one M5 Max laptop chip with 128 GB:
 
