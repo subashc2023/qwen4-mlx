@@ -69,8 +69,11 @@ class Lora:
         if not self.targets:
             raise ValueError(f"{path}: no LoRA tensors found")
         self.used: set[str] = set()
-        # what names the merged model: sessions kept on disk were computed with it (store.py)
-        self.tag = hashlib.sha256(bytes(self._buf[: self._at]) + f"{self.scale:.6g}".encode()).hexdigest()[:12]
+        # what names the merged model: sessions kept on disk were computed with it (store.py). The whole file, weights
+        # and all: two adapters of one shape have the same header, and once had the same tag
+        h = hashlib.sha256(self._buf)
+        h.update(f"{self.scale:.6g}".encode())
+        self.tag = h.hexdigest()[:12]
 
     def _tensor(self, key: str) -> np.ndarray:
         t = self._head[key]

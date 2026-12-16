@@ -1,6 +1,6 @@
 # qwen4-mlx
 
-A from-scratch inference engine for **Qwen4-35B-A3B** on Apple silicon, written in Python and custom Metal kernels on [MLX](https://github.com/ml-explore/mlx). It reads the 8-bit GGUF directly, drafts with the model's own MTP block, decodes several conversations in one pass, and serves an OpenAI-compatible API for coding agents and their subagents. About 7,200 lines.
+A from-scratch inference engine for **Qwen4-35B-A3B** on Apple silicon, written in Python and custom Metal kernels on [MLX](https://github.com/ml-explore/mlx). It reads the 8-bit GGUF directly, drafts with the model's own MTP block, decodes several conversations in one pass, and serves an OpenAI-compatible API for coding agents and their subagents. About 7,300 lines.
 
 On one M5 Max laptop chip with 128 GB:
 
@@ -112,7 +112,7 @@ For a coding agent with subagents, give the workers their own port, so they cann
 .venv/bin/qwen4 serve --port 8080 --fast-read --parallel 8 --pool-port 8085 --pool-parallel 6 --cache-gb 16
 ```
 
-The server does streaming, tool calls, reasoning, images, prefix reuse, sessions on disk and loading on demand. It does not do stop sequences, logprobs, `response_format`, penalties or video. `scripts/qwen4pi` runs the [Pi coding agent](https://pi.dev) on it in one command.
+The server does streaming, tool calls, reasoning, images, prefix reuse, sessions on disk and loading on demand. It also does stop strings, presence and frequency penalties, and logprobs; it does not do `response_format` or video. `scripts/qwen4pi` runs the [Pi coding agent](https://pi.dev) on it in one command.
 
 ## Reproduce the numbers
 

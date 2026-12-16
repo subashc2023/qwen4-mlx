@@ -1,7 +1,8 @@
 """`qwen4 serve`: an OpenAI-compatible HTTP server on 127.0.0.1 for Qwen4-35B-A3B.
 
-    POST /v1/chat/completions    messages, tools, stream, max_tokens, temperature, top_p, top_k, min_p, seed, reasoning_effort,
-                                 logprobs, top_logprobs, resumable, pause_entropy, pause_after, continue_final_message, surgery
+    POST /v1/chat/completions    messages, tools, stream, max_tokens, temperature, top_p, top_k, min_p, presence_penalty,
+                                 frequency_penalty, stop, seed, reasoning_effort, logprobs, top_logprobs, resumable,
+                                 pause_entropy, pause_after, continue_final_message, surgery
     GET  /v1/models, GET /health
 
 One thread owns MLX (the engine, on the main thread). HTTP threads validate and encode a request, hand it
@@ -69,7 +70,12 @@ The wire format is the one Pi already speaks: reasoning streams as
 Images: `image_url` parts with a data: URL (PNG, JPEG, ...; nothing is fetched), when there is a vision encoder
 (--mmproj). An image takes one token per 32 x 32 pixels, at most --image-rows.
 
-Not implemented: n > 1 (send the request n times: the prompt is read once), stop sequences, response_format, penalties, video.
+Stop strings (`stop`) are looked for in the content only, never in the reasoning or a tool call; the content ends before
+the first one found, with finish_reason "stop". Penalties (`presence_penalty`, `frequency_penalty`, -2 to 2) count the
+answer's tokens (reasoning included, and an unfinished turn's own tokens when going on from it), not the prompt's; log-
+probabilities stay the model's own. Without them the logits are not touched.
+
+Not implemented: n > 1 (send the request n times: the prompt is read once), response_format, video.
 """
 
 from __future__ import annotations
@@ -118,6 +124,8 @@ class Sampling:
     top_p: float
     top_k: int
     min_p: float
+    presence: float = 0.0  # OpenAI's presence_penalty: taken off the logit of every token already in the answer
+    frequency: float = 0.0  # frequency_penalty: taken off once for each time it is there
 
 
 # Qwen's recommended settings (generation_config.json and the model card), used for what a request leaves out
@@ -147,6 +155,34 @@ def sample(logits: mx.array, s: Sampling, key: mx.array) -> mx.array:
     return idx[pick] if idx is not None else pick
 
 
+class StopText:
+    """Finds a request's stop strings in the content it generates, as it streams: a tail that could be the start of
+    one is held back until the next text says whether it is."""
+
+    def __init__(self, stops: list[str]):
+        self.stops, self.held = stops, ""
+
+    def feed(self, text: str) -> tuple[str, bool]:
+        """The text that can go out now, and whether a stop string was found (then nothing from it on goes out)."""
+        text = self.held + text
+        hits = [i for i in (text.find(s) for s in self.stops) if i >= 0]
+        if hits:
+            self.held = ""
+            return text[: min(hits)], True
+        k = 0
+        for s in self.stops:
+            for n in range(min(len(s) - 1, len(text)), k, -1):
+                if text.endswith(s[:n]):
+                    k = n
+                    break
+        self.held = text[len(text) - k :]
+        return text[: len(text) - k], False
+
+    def flush(self) -> str:
+        held, self.held = self.held, ""
+        return held
+
+
 @dataclass
 class Picture:
     """An image of a prompt: its rows are tokens at .. at + nx * ny - 1 (ids `model.image_ids(digest, nx * ny)`)."""
@@ -163,6 +199,7 @@ class Job:
                  pictures: list | None = None):
         self.pictures = pictures or []
         self.tools = None  # the request's tools: they say how a tool call's arguments are typed
+        self.stop: list[str] = []  # stop strings: the answer ends before the first of them in its content
         self.id = "chatcmpl-" + uuid.uuid4().hex[:24]
         self.created = time.time()
         self.tokens, self.sampling, self.max_tokens, self.seed = tokens, sampling, max_tokens, seed
@@ -366,22 +403,50 @@ class Chooser:
     finished request's session in memory until a full collection, which a long-lived server seldom runs
     (tests/qwen4_server_memory.py)."""
 
-    def __init__(self, sampling: Sampling, seed: int | None, top: int | None = None, keep: bool = False):
+    def __init__(self, sampling: Sampling, seed: int | None, top: int | None = None, keep: bool = False, seen=()):
+        """seen: tokens of the answer that are already in the prompt (an unfinished turn going on), for the penalties."""
         self.sampling = sampling
         self.key = mx.random.key(seed if seed is not None else int.from_bytes(uuid.uuid4().bytes[:4], "little"))
         self.top = top  # report each pick's log-probability and entropy with this many alternatives (None: nothing)
         self.keep = keep  # hold on to the logits last chosen from (`lg`), for a session kept mid-turn
         self.lg = self.stats = None
         self._keys = [self.key]
+        self.penalized = bool(sampling.presence or sampling.frequency)
+        self.counts: dict[int, int] = {}  # the answer's tokens so far, and how often each is there (with penalties only)
+        for t in seen:
+            self.counts[t] = self.counts.get(t, 0) + 1
+        self._last = None  # the last call's picks and how many of them were kept, not yet in `counts`
+
+    def _fold(self) -> None:
+        if self._last is not None:
+            picks, n = self._last
+            for t in picks.tolist()[:n]:
+                self.counts[t] = self.counts.get(t, 0) + 1
+            self._last = None
 
     def __call__(self, lg: mx.array) -> mx.array:
-        """A token from each row of lg [n, vocab], each with its own key."""
+        """A token from each row of lg [n, vocab], each with its own key. With penalties, row j is penalized for the
+        answer so far plus the picks of rows 0..j-1: when row j is kept, those picks are the drafts it followed, so the
+        tokens are the ones plain steps would have drawn."""
         picks, self._keys = [], [self.key]
+        if self.penalized:
+            self._fold()
+            s = self.sampling
+            n = mx.zeros((lg.shape[-1],), dtype=mx.float32)
+            if self.counts:
+                n[mx.array(list(self.counts), dtype=mx.int32)] = mx.array(list(self.counts.values()), dtype=mx.float32)
         for row in range(lg.shape[0]):
             self.key, sub = mx.random.split(self.key)
             self._keys.append(self.key)
-            picks.append(sample(lg[row], self.sampling, sub))
+            x = lg[row]
+            if self.penalized:
+                x = x.astype(mx.float32) - (s.presence * (n > 0) + s.frequency * n)
+            picks.append(sample(x, self.sampling, sub))
+            if self.penalized and row + 1 < lg.shape[0]:
+                n = n + (mx.arange(lg.shape[-1]) == picks[-1])
         picks = mx.stack(picks)
+        if self.penalized:
+            self._last = (picks, lg.shape[0])
         if self.keep:
             self.lg = lg
         if self.top is not None:  # under the model's own distribution: no temperature, nothing cut off
@@ -397,6 +462,8 @@ class Chooser:
         to where n draws leave it, so the next token is drawn with the key plain steps would have reached. A seeded
         answer then does not depend on how many drafts a pass checked, which changes with how busy the server is."""
         self.key = self._keys[n]
+        if self._last is not None:
+            self._last = (self._last[0], n)
 
     def rows(self, n: int) -> list[tuple] | None:
         """For the first n rows last chosen from: (the pick's log-probability, the entropy, [(token, log-probability)] of the
@@ -427,8 +494,10 @@ class Stream:
         self.queue_s = self.t_start - job.created
         self.t_prompt = None
         pausing = job.pause_entropy is not None
-        self.choose = Chooser(job.sampling, job.seed, max(job.logprobs or 0, 5) if pausing else job.logprobs, job.resumable)
+        self.choose = Chooser(job.sampling, job.seed, max(job.logprobs or 0, 5) if pausing else job.logprobs, job.resumable,
+                              job.tokens[job.base :])
         self.row = 0  # the row of the logits last chosen from that follows everything the session holds
+        self.stops = StopText(job.stop) if job.stop else None
 
 
 class Engine:
@@ -812,8 +881,9 @@ class Engine:
             job.out.put(("logprob", self._entry(t, row, job.logprobs)))
         if st.parser.state == "reasoning":
             st.reasoning_n += 1
-        for ev in st.parser.feed(t):
-            job.out.put(("event", ev))
+        if self._events(st, st.parser.feed(t)):
+            self._finish(st, "stop string")
+            return True
         stop = ("stop" if t in self.tok.stop_ids else "max tokens" if len(st.generated) >= job.max_tokens else "cancelled" if job.cancel.is_set()
                 else "context" if st.sess.n_tokens + 2 + st.lane.n_draft >= MAX_CONTEXT else None)
         if stop is None:
@@ -821,10 +891,31 @@ class Engine:
         self._finish(st, stop)
         return True
 
+    def _events(self, st: Stream, events) -> bool:
+        """Pass the parser's events to the request, its content through the stop strings; True when one was found (the
+        events after it are dropped)."""
+        for ev in events:
+            if st.stops is not None:
+                if ev[0] == "content":
+                    text, hit = st.stops.feed(ev[1])
+                    if text:
+                        st.job.out.put(("event", ("content", text)))
+                    if hit:
+                        return True
+                    continue
+                held = st.stops.flush()  # content held back goes out before what follows it
+                if held:
+                    st.job.out.put(("event", ("content", held)))
+            st.job.out.put(("event", ev))
+        return False
+
     def _finish(self, st: Stream, stop: str) -> None:
         job = st.job
-        for ev in st.parser.finish():
-            job.out.put(("event", ev))
+        if stop != "stop string":
+            self._events(st, st.parser.finish())
+            held = st.stops.flush() if st.stops is not None else ""
+            if held:
+                job.out.put(("event", ("content", held)))
         t_end = time.perf_counter()
         info = {"prompt_tokens": len(job.tokens), "completion_tokens": len(st.generated), "cached_tokens": st.cached, "cache": st.how,
                 "reasoning_tokens": st.reasoning_n, "prompt_seconds": st.t_prompt - st.t_start, "decode_seconds": t_end - st.t_prompt,
@@ -1040,7 +1131,7 @@ class App:
             return kind(v)
 
         sampling = Sampling(num("temperature", base.temperature, 0, 100), num("top_p", base.top_p, 0, 1), num("top_k", base.top_k, 0, 1 << 20, int),
-                            num("min_p", base.min_p, 0, 1))
+                            num("min_p", base.min_p, 0, 1), num("presence_penalty", 0.0, -2, 2), num("frequency_penalty", 0.0, -2, 2))
         if sampling.top_p <= 0:
             raise BadRequest("`top_p` must be above 0")
         max_tokens = num("max_completion_tokens", None, 1, MAX_CONTEXT, int) or num("max_tokens", None, 1, MAX_CONTEXT, int) or self.max_tokens
@@ -1109,6 +1200,11 @@ class App:
         job.logprobs, job.resumable, job.pause_entropy, job.pause_after = logprobs, resumable, pause_entropy, pause_after
         job.state, job.base, job.before = state, base, before
         job.tools = body.get("tools") or None
+        stop = body.get("stop")
+        stop = [stop] if isinstance(stop, str) else stop
+        if stop is not None and (not isinstance(stop, list) or len(stop) > 16 or not all(isinstance(x, str) and len(x) <= 256 for x in stop)):
+            raise BadRequest("`stop` must be a string or a list of at most 16 strings, each at most 256 characters")
+        job.stop = [x for x in stop or [] if x]
         if body.get("surgery") is not None:
             if guest:
                 raise BadRequest("`surgery` is the host's")

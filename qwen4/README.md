@@ -37,6 +37,8 @@ With that window Pi compacts by itself only near 1M. The longest context measure
 
 The model writes each argument of a tool call as plain text, and the server reads it the way the tool's schema types it (`tokenizer.parse_tool_call`). A string argument is the text as written, so a `write` whose file content is JSON, `42` or `true` arrives as a string; numbers, booleans, arrays and objects are decoded, and where a schema allows a string beside other types, text that is not one of the others stays text. A parameter without a type is decoded when it is JSON. `tests/qwen4_tools.py` checks this without the model, `tests/qwen4_server.py --only typed` with it.
 
+`stop` (a string or up to 16) ends the answer before the first one found in its content; the reasoning and tool calls are not searched, and content that could be the start of one is held back until the next text settles it. `presence_penalty` and `frequency_penalty` (-2 to 2) count the answer's own tokens, reasoning included, not the prompt's; drafting still gives the tokens plain steps would (a drafted row is penalized for the drafts before it, which are the picks when it is kept), and a request without them is decoded exactly as before. `tests/qwen4_request_fields.py` checks both without the model, `tests/qwen4_server.py --only fields` with it.
+
 ## Images
 
 With llama.cpp's vision encoder file for the model (`mmproj-F16.gguf`, 0.9 GB, looked for in `~/models/qwen4/gguf/mmproj/`; `--mmproj FILE`, `--no-vision`) a message may hold images: `image_url` parts with a `data:` URL (PNG, JPEG, anything Pillow reads; nothing is fetched from the network). `vision.py` is the encoder in MLX, a 27-layer ViT and a merger, loaded at the first image (0.2 s, 1.8 GB).

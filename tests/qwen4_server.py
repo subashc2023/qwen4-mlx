@@ -1,8 +1,8 @@
 """A running `qwen4 serve`, end to end: streaming, a tool call and its result, prefix reuse across turns,
-string arguments that read as JSON, and several requests at once (a seeded answer the same alone and in
-company; a long prompt read while others decode).
+string arguments that read as JSON, stop strings and penalties, and several requests at once (a seeded answer the
+same alone and in company; a long prompt read while others decode).
 
-    python tests/qwen4_server.py [--port 8082] [--only turns|typed|parallel]
+    python tests/qwen4_server.py [--port 8082] [--only turns|typed|fields|parallel]
 """
 
 import argparse
@@ -46,9 +46,9 @@ def post(port, body, stream=False):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8082)
-    ap.add_argument("--only", choices=["turns", "typed", "parallel"], default=None)
+    ap.add_argument("--only", choices=["turns", "typed", "fields", "parallel"], default=None)
     args = ap.parse_args()
-    for part in (turns, typed, parallel):
+    for part in (turns, typed, fields, parallel):
         if args.only in (None, part.__name__):
             part(args)
     print("all ok")
@@ -124,6 +124,30 @@ QUESTIONS = [
     "What is 2 to the power of 20? Explain in two sentences.",
     "Give a one-paragraph summary of what a TCP handshake does.",
 ]
+
+
+def fields(args):
+    count = {"messages": [{"role": "user", "content": "Count from 1 to 20, separated by commas and spaces, nothing else."}],
+             "reasoning_effort": "none", "temperature": 0, "max_tokens": 100, "cache_prompt": False}
+    r = post(args.port, {**count, "stop": [", 5"]})
+    c = r["choices"][0]
+    assert c["message"]["content"].strip() == "1, 2, 3, 4" and c["finish_reason"] == "stop", c
+    s = post(args.port, {**count, "stop": [", 5", "zzz"]}, stream=True)
+    assert s["message"]["content"].strip() == "1, 2, 3, 4" and s["finish"] == "stop", s
+    print("fields: stop string cuts the answer, streamed and not")
+    # greedy with penalties: drafted (rows checked several at once) and not (a request that may pause takes no drafts)
+    story = {"messages": [{"role": "user", "content": "Write a short paragraph about a lighthouse keeper and the sea."}],
+             "reasoning_effort": "none", "temperature": 0, "max_tokens": 120, "cache_prompt": False}
+    plain = post(args.port, story)["choices"][0]["message"]["content"]
+    for pen in ({"presence_penalty": 1.5}, {"frequency_penalty": 1.0}):
+        drafted = post(args.port, {**story, **pen})
+        undrafted = post(args.port, {**story, **pen, "pause_entropy": 100})
+        a, b = drafted["choices"][0]["message"]["content"], undrafted["choices"][0]["message"]["content"]
+        assert drafted["timings"]["draft_n"] > 0 and undrafted["timings"]["draft_n"] == 0
+        assert a == b, (pen, a[:200], b[:200])
+        assert a != plain, pen
+        print(f"fields: {pen}: the same with drafts ({drafted['timings']['draft_n_accepted']}/{drafted['timings']['draft_n']} kept) "
+              "and without, and not the unpenalized answer")
 
 
 def together(port, bodies, stagger=0.0):
