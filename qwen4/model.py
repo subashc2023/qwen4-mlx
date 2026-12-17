@@ -7,8 +7,10 @@ to float32 inside the matmul.
 
 from __future__ import annotations
 
+import ctypes
 import math
 import mmap
+import threading
 import time
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -24,6 +26,11 @@ from . import kernels_step as K
 from .kernels import gated_delta
 
 EPS = 1e-6
+
+# madvise through ctypes, not mmap.madvise: it lets go of the GIL while the kernel works, so a prompt chunk's ~32k
+# calls on a thread of their own leave the main thread free (`Qwen4.ple_fetch`)
+_madvise = ctypes.CDLL(None, use_errno=True).madvise
+_madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 
 # Forms of the prompt pass (tests/qwen4_prompt_exact.py compares them on what the model writes after a prompt):
 PROMPT_ATTN_F16 = False  # a chunk's attention in float16 through MLX's kernel (the queries rounded, the cache's
@@ -167,23 +174,19 @@ class Dense:
         return self @ x
 
 
-def _q8(raw: np.ndarray) -> Q8:
-    """Raw Q8_0 blocks (..., nb, 34) to MLX 8-bit affine arrays. q + 128 as uint8, scale d, bias -128 d."""
-    a = mx.array(raw)
-    scales = a[..., :2].flatten().view(mx.float16).reshape(raw.shape[:-1])
+def _q8(a: mx.array | np.ndarray) -> Q8:
+    """Raw Q8_0 blocks (..., nb, 34), uint8, to MLX 8-bit affine arrays. q + 128 as uint8, scale d, bias -128 d."""
+    if not isinstance(a, mx.array):  # numpy blocks (tests, scripts); the loader passes MLX's own
+        a = mx.array(a)
+    scales = a[..., :2].flatten().view(mx.float16).reshape(a.shape[:-1])
     q = mx.bitwise_xor(a[..., 2:], mx.array(0x80, dtype=mx.uint8))
-    w = mx.contiguous(q).reshape(*raw.shape[:-2], raw.shape[-2] * 32).view(mx.uint32)
+    w = mx.contiguous(q).reshape(*a.shape[:-2], a.shape[-2] * 32).view(mx.uint32)
     return Q8(w, scales, scales * -128)
 
 
-def _load(g: GGUF, name: str):
-    t = g.tensors[name]
-    raw = g.read(name)  # file reads: copying from the mapped file pulls it in at a sixth of the disk's speed
-    if t.ggml_type == Q8_0:
-        return _q8(raw)
-    if t.ggml_type == BF16:
-        return mx.array(raw).view(mx.bfloat16)
-    return mx.array(raw)
+def _load(g: "_ReadAhead", name: str):
+    a = g.read(name)
+    return _q8(a) if g.tensors[name].ggml_type == Q8_0 else a
 
 
 def quantize_q8(w: mx.array) -> Q8:
@@ -229,32 +232,78 @@ def find_engram(gguf: str | Path) -> Path | None:
     return None
 
 
+_alloc = mx.fast.metal_kernel(name="qwen4_alloc", input_names=["x"], output_names=["out"], source="")
+
+
+def empty(shape, dtype=mx.uint8) -> mx.array:
+    """An array whose memory nothing writes, to be filled through its buffer (`memoryview`) once evaluated: a file
+    read straight into MLX's memory. (mx.zeros writes it, and `mx.array` of a numpy buffer copies it: either way a
+    second pass over fresh memory, on the thread that makes it.)"""
+    if math.prod(shape) == 0:
+        return mx.zeros(shape, dtype)
+    return _alloc(inputs=[mx.array(0, mx.uint8)], output_shapes=[tuple(shape)], output_dtypes=[dtype], grid=(1, 1, 1), threadgroup=(1, 1, 1),
+                  stream=mx.gpu)[0]
+
+
+_MX = {F32: mx.float32, F16: mx.float16, BF16: mx.bfloat16}
+
+
+def _shaped(t, a: mx.array) -> mx.array:
+    """A tensor's bytes (uint8) in `GGUF.raw`'s shape, BF16 as bfloat16: Q8_0 as (..., blocks, 34) uint8."""
+    if t.ggml_type == Q8_0:
+        return a.reshape(*t.shape[:-1], t.shape[-1] // 32, 34)
+    if t.ggml_type not in _MX:
+        raise ValueError(f"{t.name}: ggml type {t.ggml_type} is not loaded")
+    return a.view(_MX[t.ggml_type]).reshape(t.shape)
+
+
+def read_mx(g: GGUF, names) -> dict[str, mx.array]:
+    """Tensors of `g` as MLX arrays (`_shaped`), read with file reads straight into MLX's memory, several at once."""
+    ts = [g.tensors[n] for n in names]
+    bufs = [empty((t.nbytes,)) for t in ts]
+    mx.eval(bufs)
+    with ThreadPoolExecutor(4, thread_name_prefix="qwen4-read") as ex:
+        list(ex.map(lambda t, mv: t.file.read_into(mv, t.offset), ts, [memoryview(b) for b in bufs]))
+    return {t.name: _shaped(t, b) for t, b in zip(ts, bufs)}
+
+
 class _ReadAhead:
-    """`GGUF.read` for the loader, with the next layer's tensors read on a thread of their own while the current
-    layer's are copied into MLX and converted (the conversion holds the GPU, the reads the disk). At most one layer
-    ahead: about a gigabyte of reads waiting."""
+    """The loader's reads, straight into MLX's memory (`empty`), with the next layer's tensors read on a thread of
+    their own while the current layer's are converted (the conversion holds the GPU, the reads the disk). At most one
+    layer ahead: about a gigabyte of reads waiting."""
 
     def __init__(self, g: GGUF):
         self.g, self.tensors = g, g.tensors
-        self._ahead: dict[str, Future] = {}
+        self._ahead: dict[str, tuple[mx.array, Future]] = {}
         self._ex = ThreadPoolExecutor(1, thread_name_prefix="qwen4-read-ahead")
 
     def ahead(self, prefix: str) -> None:
-        """Start reading every tensor whose name starts with `prefix` (the n-gram table never)."""
-        for name in self.tensors:
-            if name.startswith(prefix) and name != ENGRAM and name not in self._ahead:
-                self._ahead[name] = self._ex.submit(self.g.read, name)
+        """Start reading every tensor whose name starts with `prefix` (the n-gram table never). The arrays are made
+        here, on the caller's thread: the reading thread only fills their memory."""
+        ts = [t for name, t in self.tensors.items() if name.startswith(prefix) and name != ENGRAM and name not in self._ahead]
+        bufs = [empty((t.nbytes,)) for t in ts]
+        mx.eval(bufs)
+        for t, b in zip(ts, bufs):
+            self._ahead[t.name] = (b, self._ex.submit(t.file.read_into, memoryview(b), t.offset))
 
-    def read(self, name: str) -> np.ndarray:
-        f = self._ahead.pop(name, None)
-        return f.result() if f is not None else self.g.read(name)
+    def read(self, name: str) -> mx.array:
+        """The tensor as `_shaped` gives it."""
+        t = self.tensors[name]
+        b, f = self._ahead.pop(name, (None, None))
+        if f is not None:
+            f.result()
+        else:
+            b = empty((t.nbytes,))
+            mx.eval(b)
+            t.file.read_into(memoryview(b), t.offset)
+        return _shaped(t, b)
 
     def close(self) -> None:
         """Drop reads nobody asked for (a tensor of the file the model does not use) and stop the thread."""
-        for f in self._ahead.values():
+        for _, f in self._ahead.values():
             f.cancel()
+        self._ex.shutdown(wait=True)  # before the arrays go: a read under way writes into one
         self._ahead.clear()
-        self._ex.shutdown(wait=True)
 
 
 class Weights:
@@ -348,31 +397,35 @@ def load_mtp(path: str, cfg: Config, dense_q8: bool = False) -> dict:
 
     The drafter file `mtp-...-Q8_0.gguf` holds it at Q8_0 (its own copies of the embedding and output head are
     not loaded: the trunk's are used)."""
-    g = GGUF(path)
     p = f"blk.{cfg.n_layer}."
+    g = _ReadAhead(GGUF(path))
+    g.ahead(p)  # read while the first of them convert
 
     def mat(name):
         return _mat(g, name, dense_q8)
 
-    L = {}
-    for part in ("attn", "ffn"):
-        L[f"hc_{part}"] = {"norm": _load(g, p + f"hc_{part}_norm.weight").reshape(cfg.hc, cfg.d),
-                           "down": mat(p + f"hc_{part}_down_inject.weight"), "up": mat(p + f"hc_{part}_up.weight")}
-    for n in ("attn_q", "attn_k", "attn_v", "attn_output", "indexer.q_proj", "indexer.k_proj"):
-        L[n] = mat(p + n + ".weight")
-    for n in ("attn_q_norm", "attn_k_norm", "indexer.q_norm", "indexer.k_norm"):
-        L[n] = _load(g, p + n + ".weight")
-    L["router"] = _load(g, p + "ffn_gate_inp.weight")
-    for n in ("gate", "up", "down"):
-        L[f"exp_{n}"] = _load(g, p + f"ffn_{n}_exps.weight")
-        L[f"sh_{n}"] = mat(p + f"ffn_{n}_shexp.weight")
-    L["sh_gate_inp"] = _load(g, p + "ffn_gate_inp_shexp.weight").reshape(-1)
-    L["eh_proj"] = mat(p + "nextn.eh_proj.weight")
-    L["enorm"] = _load(g, p + "nextn.enorm.weight")
-    L["hnorm"] = _load(g, p + "nextn.hnorm.weight").reshape(cfg.hc, cfg.d)
-    L["hc_head"] = {"norm": _load(g, p + "nextn.hc_head_norm.weight").reshape(cfg.hc, cfg.d),
-                    "down": mat(p + "nextn.hc_head_down.weight"), "up": mat(p + "nextn.hc_head_up.weight")}
-    mx.eval(_arrays(L))
+    try:
+        L = {}
+        for part in ("attn", "ffn"):
+            L[f"hc_{part}"] = {"norm": _load(g, p + f"hc_{part}_norm.weight").reshape(cfg.hc, cfg.d),
+                               "down": mat(p + f"hc_{part}_down_inject.weight"), "up": mat(p + f"hc_{part}_up.weight")}
+        for n in ("attn_q", "attn_k", "attn_v", "attn_output", "indexer.q_proj", "indexer.k_proj"):
+            L[n] = mat(p + n + ".weight")
+        for n in ("attn_q_norm", "attn_k_norm", "indexer.q_norm", "indexer.k_norm"):
+            L[n] = _load(g, p + n + ".weight")
+        L["router"] = _load(g, p + "ffn_gate_inp.weight")
+        for n in ("gate", "up", "down"):
+            L[f"exp_{n}"] = _load(g, p + f"ffn_{n}_exps.weight")
+            L[f"sh_{n}"] = mat(p + f"ffn_{n}_shexp.weight")
+        L["sh_gate_inp"] = _load(g, p + "ffn_gate_inp_shexp.weight").reshape(-1)
+        L["eh_proj"] = mat(p + "nextn.eh_proj.weight")
+        L["enorm"] = _load(g, p + "nextn.enorm.weight")
+        L["hnorm"] = _load(g, p + "nextn.hnorm.weight").reshape(cfg.hc, cfg.d)
+        L["hc_head"] = {"norm": _load(g, p + "nextn.hc_head_norm.weight").reshape(cfg.hc, cfg.d),
+                        "down": mat(p + "nextn.hc_head_down.weight"), "up": mat(p + "nextn.hc_head_up.weight")}
+        mx.eval(_arrays(L))
+    finally:
+        g.close()
     return L
 
 
@@ -872,6 +925,7 @@ class Qwen4:
 
     PLE_THREADS = 32  # the table is read from disk where it is not in the page cache: one row a page fault, so read in parallel
     _ple_pool: ThreadPoolExecutor | None = None
+    _ple_hinter: ThreadPoolExecutor | None = None  # one thread: the kernel takes madvise calls one at a time anyway
 
     def _ple_part(self, rows: np.ndarray) -> np.ndarray:
         blk = self.w.ple_table[rows]
@@ -895,30 +949,60 @@ class Qwen4:
             return
         # runs of neighbouring pages as one call each
         cut = np.flatnonzero(np.diff(pages) != 1) + 1
-        mm = w.ple_map
-        for a, b in zip(np.concatenate([[0], cut]), np.concatenate([cut, [pages.size]])):
-            mm.madvise(mmap.MADV_WILLNEED, int(pages[a]) * pg, int(pages[b - 1] - pages[a] + 1) * pg)
+        a, b = np.concatenate([[0], cut]), np.concatenate([cut, [pages.size]])
+        at = np.frombuffer(w.ple_map, dtype=np.uint8).ctypes.data  # where the file is mapped
+        for p, n in zip((at + pages[a] * pg).tolist(), ((pages[b - 1] - pages[a] + 1) * pg).tolist()):
+            _madvise(p, n, mmap.MADV_WILLNEED)
 
-    def ple_fetch(self, rows: np.ndarray) -> Future:
+    def ple_fetch(self, rows: np.ndarray, hinted: int = 0) -> Future:
         """Start gathering and dequantizing table rows [T, n_heads]; the future's result is [T, n_heads * ple_dim] float32
-        (numpy). The rows' pages are asked for first (`ple_hint`); a large gather is then split over PLE_THREADS threads."""
+        (numpy). The rows' pages are asked for first (`ple_hint`; those of rows[:hinted] were just asked for already).
+        A decode pass's few rows are read here, at once; a large gather (a prompt chunk's) is split over PLE_THREADS
+        threads, and it and its hint run off the caller's thread: it returns at once, and the hint (~200 ms a chunk
+        where the table is not cached) runs while the GPU does the chunk before."""
         T = rows.shape[0]
         flat = rows.reshape(-1)
-        self.ple_hint(flat)
-        if Qwen4._ple_pool is None:
-            Qwen4._ple_pool = ThreadPoolExecutor(self.PLE_THREADS, thread_name_prefix="qwen4-ple")
-        pool = Qwen4._ple_pool
         n = 1 if flat.size < 256 else min(self.PLE_THREADS, flat.size // 128)
         if n == 1:
+            self.ple_hint(rows[hinted:])
             fut: Future = Future()
             fut.set_result(self._ple_part(flat).reshape(T, -1))
             return fut
-        parts = [pool.submit(self._ple_part, p) for p in np.array_split(flat, n)]
-        return pool.submit(lambda: np.concatenate([f.result() for f in parts]).reshape(T, -1))
+        if Qwen4._ple_pool is None:
+            Qwen4._ple_pool = ThreadPoolExecutor(self.PLE_THREADS, thread_name_prefix="qwen4-ple")
+            Qwen4._ple_hinter = ThreadPoolExecutor(1, thread_name_prefix="qwen4-ple-hint")
+        pool, out = Qwen4._ple_pool, Future()
 
-    def ple_embed(self, rows: np.ndarray) -> mx.array:
+        # no task waits on another (the last part to finish joins them), so no number of fetches at once can leave
+        # the pool's threads all waiting
+        def start():
+            try:
+                self.ple_hint(rows[hinted:])
+                parts = [pool.submit(self._ple_part, p) for p in np.array_split(flat, n)]
+            except BaseException as e:
+                out.set_exception(e)
+                return
+            left, lock = [n], threading.Lock()
+
+            def done(_):
+                with lock:
+                    left[0] -= 1
+                    if left[0]:
+                        return
+                try:
+                    out.set_result(np.concatenate([f.result() for f in parts]).reshape(T, -1))
+                except BaseException as e:
+                    out.set_exception(e)
+
+            for f in parts:
+                f.add_done_callback(done)
+
+        Qwen4._ple_hinter.submit(start)
+        return out
+
+    def ple_embed(self, rows: np.ndarray, hinted: int = 0) -> mx.array:
         """Gather and dequantize table rows -> [T, n_heads * ple_dim] float32."""
-        return mx.array(self.ple_fetch(rows).result())
+        return mx.array(self.ple_fetch(rows, hinted).result())
 
     def ple(self, L: dict, R: mx.array, e: mx.array, cache: Cache) -> mx.array:
         c = self.cfg

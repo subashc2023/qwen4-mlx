@@ -106,7 +106,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from .tokenizer import ChatEncoder, Qwen4Tokenizer, ResponseParser, _reasoning_text, normalize_effort
+from .tokenizer import ChatEncoder, Qwen4Tokenizer, ResponseParser, _reasoning_text, _reorder_tool_results, normalize_effort
 
 MAX_CONTEXT = 1 << 20
 MAX_BODY = 64 << 20
@@ -133,26 +133,56 @@ SAMPLING_THINKING = Sampling(1.0, 0.95, 20, 0.0)
 SAMPLING_DIRECT = Sampling(0.7, 0.8, 20, 0.0)
 
 
-def sample(logits: mx.array, s: Sampling, key: mx.array) -> mx.array:
-    """One token from logits [vocab]: temperature, then top-k, top-p and min-p over what is left."""
+TOP_CHUNK = 1940  # 248,320 / 128
+_CHUNK_AT: dict[int, mx.array] = {}  # each chunk's first id, by row length
+
+
+def top_k(x: mx.array, k: int) -> mx.array:
+    """The ids of the k largest of each row of x [..., n], largest first and ties by id: exactly `mx.argpartition(-x,
+    k - 1, axis=-1)[..., :k]`, which on the GPU is a stable sort of the whole row. Over the vocabulary it is taken from
+    each chunk's k largest (every one of the k is among its chunk's k), so that one sort of 248k logits a row, most of
+    what choosing a token cost, is 128 small ones and one of 128 k."""
+    n, c = x.shape[-1], TOP_CHUNK
+    if k > 64 or n % c or n < 16 * c:
+        return mx.argpartition(-x, k - 1, axis=-1)[..., :k]
+    lead, x = x.shape[:-1], -x
+    at = _CHUNK_AT.get(n)
+    if at is None:
+        at = _CHUNK_AT[n] = mx.arange(0, n, c, dtype=mx.uint32)[:, None]
+    ids = mx.argpartition(x.reshape(*lead, n // c, c), k - 1, axis=-1)[..., :k] + at
+    ids = ids.reshape(*lead, -1)  # chunk by chunk, so a stable sort of them keeps ties in id order
+    return mx.take_along_axis(ids, mx.argpartition(mx.take_along_axis(x, ids, axis=-1), k - 1, axis=-1)[..., :k], axis=-1)
+
+
+def sample_rows(logits: mx.array, s: Sampling, keys: list) -> mx.array:
+    """A token from each row of logits [n, vocab], row i drawn with keys[i]: temperature, then top-k, top-p and min-p
+    over what is left. All rows at once; each gets what it would alone (`sample`)."""
     if s.temperature <= 0:
-        return mx.argmax(logits)
+        return mx.argmax(logits, axis=-1)
     lg = logits.astype(mx.float32) / s.temperature
     idx = None
-    if 0 < s.top_k < lg.size:
-        idx = mx.argpartition(-lg, s.top_k - 1)[: s.top_k]
-        lg = lg[idx]
+    if 0 < s.top_k < lg.shape[-1]:
+        idx = top_k(lg, s.top_k)
+        lg = mx.take_along_axis(lg, idx, axis=-1)
+    order = None
     if s.top_p < 1.0 or s.min_p > 0.0:
-        order = mx.argsort(-lg)
-        sv = lg[order]
-        p = mx.softmax(sv)
-        keep = (mx.cumsum(p) - p) < s.top_p
+        order = mx.argsort(-lg, axis=-1)
+        lg = mx.take_along_axis(lg, order, axis=-1)
+        p = mx.softmax(lg, axis=-1)
+        keep = (mx.cumsum(p, axis=-1) - p) < s.top_p
         if s.min_p > 0.0:
-            keep = keep & (p >= s.min_p * p[0])
-        pick = order[mx.random.categorical(mx.where(keep, sv, -mx.inf), key=key)]
-    else:
-        pick = mx.random.categorical(lg, key=key)
-    return idx[pick] if idx is not None else pick
+            keep = keep & (p >= s.min_p * p[:, :1])
+        lg = mx.where(keep, lg, -mx.inf)
+    pick = mx.stack([mx.random.categorical(lg[i], key=key) for i, key in enumerate(keys)])  # a draw is its key's alone
+    for ids in (order, idx):
+        if ids is not None:
+            pick = mx.take_along_axis(ids, pick[:, None], axis=-1)[:, 0]
+    return pick
+
+
+def sample(logits: mx.array, s: Sampling, key: mx.array) -> mx.array:
+    """One token from logits [vocab] (`sample_rows`)."""
+    return sample_rows(logits[None], s, [key])[0]
 
 
 class StopText:
@@ -224,6 +254,7 @@ class Kept:
         self.kind, self.tokens, self.session, self.logits, self.nbytes = kind, tokens, session, logits, nbytes
         self.mark = mark  # the surgery its turns were written under (None: the model as it is); only such a request starts from it
         self.np = np.asarray(tokens, dtype=np.int32)
+        self.key = (mark, tuple(tokens))  # its key on a shelf, built once (a tuple does not keep its hash: 0.2 ms at 150k tokens)
         self.own = max(0, nbytes - session.attn_nbytes())  # without the attention buffers, which kept sessions may share
         self.under: list[Kept] = []  # the other kept sessions a request extending this one could start from instead
 
@@ -232,6 +263,12 @@ class Kept:
         n = len(o.np)
         return (0 < n < len(self.np) and o.mark in (None, self.mark) and o.session.n_tokens == n
                 and o.np[-1] == self.np[n - 1] and np.array_equal(o.np, self.np[:n]))
+
+
+def prefix(a: np.ndarray, b: np.ndarray) -> bool:
+    """Whether the tokens `a` begin `b` (the last one first: a kept session that is not a prefix mostly differs there)."""
+    n = len(a)
+    return n <= len(b) and (n == 0 or a[-1] == b[n - 1]) and np.array_equal(a, b[:n])
 
 
 def common(a: np.ndarray, b: np.ndarray) -> int:
@@ -253,7 +290,10 @@ class Shelf:
     CHEAP = 4096  # tokens to read again (about two seconds): a session no more than this past another kept one is cheap
 
     def __init__(self, max_entries: int, max_bytes: int):
-        self.items: OrderedDict[tuple, Kept] = OrderedDict()  # least recently used first (`Engine.spill` writes in that order)
+        # least recently used first (`Engine.spill` writes in that order). A dict, which keeps that order too, and not an
+        # OrderedDict: each walk of one hashes every key again, a whole prompt each (with 30 kept 150k-token prompts 10 ms
+        # a walk, and a request walks the shelf some twenty times on the engine thread)
+        self.items: dict[tuple, Kept] = {}
         self.max_entries, self.max_bytes = max_entries, max_bytes
 
     def nbytes(self) -> int:
@@ -272,35 +312,33 @@ class Shelf:
     def best(self, tokens, mark=None) -> Kept | None:
         """The longest kept session whose tokens are a prefix of `tokens`: of those written by the model as it is, or
         under the surgery `mark` names."""
+        t = tokens if isinstance(tokens, np.ndarray) else np.asarray(tokens, dtype=np.int32)
         best = None
         for e in self.items.values():
-            n = len(e.tokens)
-            if e.mark in (None, mark) and n <= len(tokens) and (best is None or n > len(best.tokens)) and tokens[:n] == e.tokens:
+            if e.mark in (None, mark) and (best is None or len(e.np) > len(best.np)) and prefix(e.np, t):
                 best = e
         if best is not None:
-            self.items.move_to_end((best.mark, tuple(best.tokens)))
+            self.items[best.key] = self.items.pop(best.key)  # to the end: the most recently used
         return best
 
     def longest(self, tokens: np.ndarray, mark=None) -> int:
         """The length of the longest kept whole prefix of `tokens` (as `best`, without counting as a use)."""
-        return max((len(e.np) for e in self.items.values()
-                    if e.mark in (None, mark) and len(e.np) <= len(tokens) and np.array_equal(e.np, tokens[: len(e.np)])), default=0)
+        return max((len(e.np) for e in self.items.values() if e.mark in (None, mark) and prefix(e.np, tokens)), default=0)
 
     def shared(self, tokens: np.ndarray) -> int:
         """The most tokens `tokens` begins with alike with any kept session."""
         return max((common(e.np, tokens) for e in self.items.values()), default=0)
 
     def put(self, kind, tokens, session, logits, mark=None) -> None:
-        key = (mark, tuple(tokens))
-        if key in self.items:
-            self._remove(key)
         new = Kept(kind, list(tokens), session, logits, session.nbytes(), mark)
+        if new.key in self.items:
+            self._remove(new.key)
         for o in self.items.values():
             if new.extends(o):
                 new.under.append(o)
             elif o.extends(new):
                 o.under.append(new)
-        self.items[key] = new
+        self.items[new.key] = new
         # the one just put stays even if it alone is over the limit (a conversation past ~500k tokens is, at 16 GB:
         # dropped, every turn of it would be read again from its start, minutes each); the memory limit still holds
         while len(self.items) > 1 and (len(self.items) > self.max_entries or self.nbytes() > self.max_bytes):
@@ -465,30 +503,33 @@ class Chooser:
         answer so far plus the picks of rows 0..j-1: when row j is kept, those picks are the drafts it followed, so the
         tokens are the ones plain steps would have drawn."""
         picks, self._keys = [], [self.key]
-        if self.penalized:
+        if not self.penalized:
+            subs = []
+            for _ in range(lg.shape[0]):
+                self.key, sub = mx.random.split(self.key)
+                self._keys.append(self.key)
+                subs.append(sub)
+            picks = sample_rows(lg, self.sampling, subs)
+        else:
             self._fold()
             s = self.sampling
             n = mx.zeros((lg.shape[-1],), dtype=mx.float32)
             if self.counts:
                 n[mx.array(list(self.counts), dtype=mx.int32)] = mx.array(list(self.counts.values()), dtype=mx.float32)
-        for row in range(lg.shape[0]):
-            self.key, sub = mx.random.split(self.key)
-            self._keys.append(self.key)
-            x = lg[row]
-            if self.penalized:
-                x = x.astype(mx.float32) - (s.presence * (n > 0) + s.frequency * n)
-            picks.append(sample(x, self.sampling, sub))
-            if self.penalized and row + 1 < lg.shape[0]:
-                n = n + (mx.arange(lg.shape[-1]) == picks[-1])
-        picks = mx.stack(picks)
-        if self.penalized:
+            for row in range(lg.shape[0]):  # one at a time: a row's penalties count the picks before it
+                self.key, sub = mx.random.split(self.key)
+                self._keys.append(self.key)
+                picks.append(sample(lg[row].astype(mx.float32) - (s.presence * (n > 0) + s.frequency * n), self.sampling, sub))
+                if row + 1 < lg.shape[0]:
+                    n = n + (mx.arange(lg.shape[-1]) == picks[-1])
+            picks = mx.stack(picks)
             self._last = (picks, lg.shape[0])
         if self.keep:
             self.lg = lg
         if self.top is not None:  # under the model's own distribution: no temperature, nothing cut off
             lp = lg.astype(mx.float32)
             lp = lp - mx.logsumexp(lp, axis=-1, keepdims=True)
-            ids = mx.argpartition(-lp, self.top - 1, axis=-1)[:, : self.top] if self.top else None
+            ids = top_k(lp, self.top) if self.top else None
             self.stats = (mx.take_along_axis(lp, picks[:, None].astype(mx.int32), axis=-1)[:, 0], -(mx.exp(lp) * lp).sum(axis=-1), ids,
                           mx.take_along_axis(lp, ids, axis=-1) if self.top else None)
         return picks
@@ -686,7 +727,7 @@ class Engine:
         items = list(self.shelf.items.values())
         prompts = [o for o in items if o.kind == "prompt"]
         ends = [e for e in items if e.mark is None and e.session.n_tokens == len(e.tokens)
-                and not any(len(o.tokens) > len(e.tokens) and o.tokens[: len(e.tokens)] == e.tokens for o in prompts)]
+                and not any(len(o.np) > len(e.np) and prefix(e.np, o.np) for o in prompts)]
         written = nbytes = 0
         for e in ends:
             if self.disk.wants(e.tokens, e.nbytes) and self.disk.put(e.session, e.logits):
@@ -794,14 +835,14 @@ class Engine:
 
     def _begin(self, job: Job) -> None:
         shelf = self._shelf(job)
-        kept = shelf.best(job.tokens, job.mark) if job.use_cache else None
+        kept = shelf.best(job.np, job.mark) if job.use_cache else None
         from_disk = False
         if job.use_cache and self.disk is not None and not job.guest:
-            key = self.disk.best(np.asarray(job.tokens, dtype=np.int32), len(kept.tokens) if kept is not None else 0)
+            key = self.disk.best(job.np, len(kept.tokens) if kept is not None else 0)
             got = self.disk.load(key) if key is not None else None
             if got is not None:
                 shelf.put("prompt", got.tokens, got.session, got.logits)
-                kept = shelf.best(job.tokens, job.mark)
+                kept = shelf.best(job.np, job.mark)
                 if kept is None or len(kept.tokens) < len(got.tokens):  # too large to keep on the shelf: this request takes it
                     kept = Kept("prompt", got.tokens, got.session, got.logits, 0)
                 from_disk = True
@@ -1201,9 +1242,9 @@ class App:
             if unfinished["role"] != "assistant" or unfinished.get("tool_calls") or not messages:
                 raise BadRequest("`continue_final_message` needs a last message from the assistant, without tool calls, after at least one other")
         enc = ChatEncoder(self.tok)  # its own: requests are parsed on several threads, and an encoder holds the callback
+        preserve = kwargs.get("preserve_thinking", True) is not False
         try:
-            tokens = enc.encode(messages, body.get("tools") or None, reasoning_effort=effort,
-                                preserve_thinking=kwargs.get("preserve_thinking", True) is not False, image=image)
+            tokens = enc.encode(messages, body.get("tools") or None, reasoning_effort=effort, preserve_thinking=preserve, image=image)
         except (ValueError, TypeError, KeyError) as e:
             raise BadRequest(f"could not encode the conversation: {e}") from None
         base, state, before = len(tokens), None, ("", "")
@@ -1225,15 +1266,24 @@ class App:
             raise BadRequest(f"the prompt is {len(tokens)} tokens; the context is {MAX_CONTEXT}")
         pics = sorted(pictures.values(), key=lambda p: p.at)  # what the whole prompt registered: the head encoding below must not add to it
         head = base if unfinished is not None and base < len(tokens) else 0
-        if unfinished is None and len(messages) > 1:
+        # Unless taking the last message away reorders the tool results before it or changes which assistant turns keep
+        # their reasoning, every other message renders as in the whole prompt (a message's tokens depend only on it and
+        # where it starts), so the head ends where the last message starts: at the last <|im_start|> but the generation
+        # prompt's (no message text or image holds one). Found so instead of encoding the head again (23 ms at 150k
+        # tokens, before the first token); otherwise encoded and compared, as before.
+        last_starts = (unfinished is None and len(messages) > 1 and (preserve or messages[-1]["role"] != "user")
+                       and all(a is b for a, b in zip(_reorder_tool_results(messages[:-1]), _reorder_tool_results(messages))))
+        if unfinished is None and len(messages) > 1 and not last_starts:
             try:
                 h = enc.encode(messages[:-1], body.get("tools") or None, add_generation_prompt=False, reasoning_effort=effort,
-                               preserve_thinking=kwargs.get("preserve_thinking", True) is not False, image=image)
+                               preserve_thinking=preserve, image=image)
                 head = len(h) if 0 < len(h) < len(tokens) and tokens[: len(h)] == h else 0
             except (ValueError, TypeError, KeyError):
                 head = 0
         job = Job(tokens, sampling, min(max_tokens, MAX_CONTEXT - len(tokens)), None if seed is None else seed % (1 << 32), thinking,
                   body.get("cache_prompt") is not False, head, guest, pics)
+        if last_starts:
+            job.head = int(np.flatnonzero(job.np == self.tok.im_start)[-2])
         job.logprobs, job.resumable, job.pause_entropy, job.pause_after = logprobs, resumable, pause_entropy, pause_after
         job.state, job.base, job.before = state, base, before
         job.tools = body.get("tools") or None

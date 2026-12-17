@@ -304,6 +304,7 @@ class Session:
         self.surgery = None  # a `surgery.Surgery`: what this session's decode steps do differently (forks take it along)
         self._pending = None
         self._ahead = None  # (position, tokens, future of their n-gram rows): fetched while the chunk before ran
+        self._hinted = (-1, 0)  # (i, n): the n-gram rows of the n tokens to go in at cache.tokens[i] were just hinted
 
     @property
     def n_tokens(self) -> int:
@@ -395,12 +396,14 @@ class Session:
                 fut = got[2]
             else:
                 fut = model.ple_fetch(model.ple_rows_after(cache.tokens, ch))
+            e = mx.array(fut.result())
+            # the next chunk's rows: hinted and gathered off this thread (`ple_fetch` returns at once) while the GPU runs
+            # this one; asked for only once this one's are in, which they would slow
             nxt = chunks[i + 1] if i + 1 < len(chunks) else ahead
             nxt_fut = model.ple_fetch(model.ple_rows_after(cache.tokens[len(cache.tokens) - self.cfg.ple_ngram :] + list(ch), nxt)) if nxt else None
             with mx.config.scoped_update(MLX_ENABLE_TF32=int(self.stepper.fast_read)):  # the setting when the graph runs is what counts
                 at = cache.pos - base  # this chunk's image rows: the part of each image inside it
                 rows = [(max(j, at) - at, r[max(j, at) - j : at + len(ch) - j]) for j, nx, ny, r in images or [] if j < at + len(ch) and j + nx * ny > at]
-                e = mx.array(fut.result())
                 lin = [st for st in cache.layers if not isinstance(st, AttnState)]
                 x16 = self.stepper.read_x16
                 # what the chunk replaces (the attention rows it writes are only written again)
@@ -437,8 +440,11 @@ class Session:
         NT = len(tokens)
         cache = self.cache
         self.model.ensure_room(cache, cache.pos + NT)
+        at, n = self._hinted
+        self._hinted = (-1, 0)
+        hinted = min(n, NT) if at == len(cache.tokens) else 0  # those rows' pages are not asked for again
         cache.tokens.extend(tokens)
-        e = self.model.ple_embed(self.model.ple_rows(cache, NT))
+        e = self.model.ple_embed(self.model.ple_rows(cache, NT), hinted)
         if self.surgery is not None:
             e = self.surgery.ple(e, self.model.real_ids(cache.tokens[-NT - 2 :]), NT, self.cfg.ple_heads_per_ngram, self.cfg.ple_dim)
         pos = mx.array([cache.pos], dtype=mx.uint32)
@@ -533,6 +539,13 @@ def verify_many(sessions: list[Session], tokens: list[list[int]], choose: list |
     stepper = sessions[0].stepper
     for s in sessions:  # before any takes its buffers out: one that shares another's copies its rows from them
         s.model.own(s.cache)
+    if len(sessions) > 1:  # every session's n-gram rows asked for before any is read: their pages come in together
+        for s, toks in zip(sessions, tokens):
+            c, (at, n), g = s.cache, s._hinted, s.cfg.ple_ngram
+            n = n if at == len(c.tokens) else 0
+            if n < len(toks):
+                s.model.ple_hint(s.model.ple_rows_after(c.tokens[max(0, len(c.tokens) - g) :] + toks[:n], toks[n:]))
+            s._hinted = (len(c.tokens), len(toks))
     es, pos, sparse, states = [], [], [], []
     for s, toks in zip(sessions, tokens):
         e, p, sp, st = s._verify_inputs(toks)
@@ -626,8 +639,9 @@ def advance(lanes: list[Lane], stop_ids=(), draft: bool = True) -> list[list[int
     """
     stop = set(stop_ids)
     for ln in lanes:  # the rows of each lane's next token are known now: their pages come in while the drafter runs
-        m = ln.sess.model
-        m.ple_hint(m.ple_rows_after(ln.sess.cache.tokens, [ln.t]))
+        m, c = ln.sess.model, ln.sess.cache
+        m.ple_hint(m.ple_rows_after(c.tokens, [ln.t]))
+        ln.sess._hinted = (len(c.tokens), 1)  # verify does not ask for them again
     drafts: dict[int, list[int]] = {}
     drafting = [ln for ln in lanes if draft and ln.n_draft > 0]
     if len(drafting) == 1 and len(lanes) == 1:

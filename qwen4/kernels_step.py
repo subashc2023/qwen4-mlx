@@ -1073,29 +1073,49 @@ def attn_many(q: mx.array, kv: mx.array, pos: mx.array, gate_src: mx.array, sel:
     return kern(inputs=inputs, grid=(32 * G, HKV, NT), threadgroup=(32 * G, 1, 1), output_shapes=[(NT, H * DH)], output_dtypes=[_F32])[0]
 
 
+ISCORE_REGS = 48  # floats of queries a lane keeps in registers (64 spill: 2-3x slower)
+
+
 def index_scores(iq: mx.array, pooled: mx.array, pos: mx.array, KPOOL: int) -> mx.array:
-    """Indexer scores [NT, nb_cap]: sum over heads of relu(q_h . K_b) / sqrt(ID), -inf for blocks not yet visible."""
+    """Indexer scores [NT, nb_cap]: sum over heads of relu(q_h . K_b) / sqrt(ID), -inf for blocks not yet visible.
+
+    A SIMD group takes a block at a time and scores it for all NT rows, so the pooled keys (61 MB a layer at 400k)
+    are read once, not once a row; the groups stride over the blocks, which lets a few rows' queries stay in
+    registers. The capacity is read at run time (`pooled_shape`): a growing buffer needs no new kernel."""
     NT, IH, ID = iq.shape
     NBC = pooled.shape[0]
     MI = ID // 32
+    regs = NT * IH * MI <= ISCORE_REGS
+    if regs:
+        qdecl = f"""float qv[{NT * IH * MI}];
+    for (uint i = 0; i < {NT * IH}; ++i) for (uint m = 0; m < {MI}; ++m) qv[i * {MI} + m] = iq[i * {ID} + lane + 32 * m];"""
+        qref = f"qv[(k * {IH} + h) * {MI} + m]"
+    else:
+        qdecl, qref = "", f"iq[(k * {IH} + h) * {ID} + lane + 32 * m]"
     src = f"""
-    uint lane = thread_position_in_grid.x;
-    uint b = thread_position_in_grid.y;
-    uint k = thread_position_in_grid.z;
-    uint r = pos[0] + k;
-    if (b >= (r + 1) / {KPOOL}) {{ if (lane == 0) out[k * {NBC} + b] = -INFINITY; return; }}
-    float kb[{MI}];
-    for (uint m = 0; m < {MI}; ++m) kb[m] = pooled[b * {ID} + lane + 32 * m];
-    float tot = 0.0f;
-    for (uint h = 0; h < {IH}; ++h) {{
-        float d = 0.0f;
-        for (uint m = 0; m < {MI}; ++m) d += iq[(k * {IH} + h) * {ID} + lane + 32 * m] * kb[m];
-        tot += metal::max(simd_sum(d), 0.0f);
+    uint lane = thread_index_in_simdgroup;
+    uint nbc = pooled_shape[0], p0 = pos[0];
+    uint nany = (p0 + {NT}) / {KPOOL};  // blocks the last row sees
+    {qdecl}
+    for (uint b = thread_position_in_grid.y; b < nbc; b += threads_per_grid.y) {{
+        if (b >= nany) {{ for (uint k = lane; k < {NT}; k += 32) out[k * nbc + b] = -INFINITY; continue; }}
+        float kb[{MI}];
+        for (uint m = 0; m < {MI}; ++m) kb[m] = pooled[b * {ID} + lane + 32 * m];
+        for (uint k = 0; k < {NT}; ++k) {{
+            if (b >= (p0 + k + 1) / {KPOOL}) {{ if (lane == 0) out[k * nbc + b] = -INFINITY; continue; }}
+            float tot = 0.0f;
+            for (uint h = 0; h < {IH}; ++h) {{
+                float d = 0.0f;
+                for (uint m = 0; m < {MI}; ++m) d += {qref} * kb[m];
+                tot += metal::max(simd_sum(d), 0.0f);
+            }}
+            if (lane == 0) out[k * nbc + b] = tot / {math.sqrt(ID)}f;
+        }}
     }}
-    if (lane == 0) out[k * {NBC} + b] = tot / {math.sqrt(ID)}f;
 """
-    kern = _kernel(("iscore", NT, IH, ID, KPOOL, NBC), ["iq", "pooled", "pos"], ["out"], src)
-    return kern(inputs=[iq, pooled, pos], grid=(32, NBC, NT), threadgroup=(32, 2, 1), output_shapes=[(NT, NBC)], output_dtypes=[_F32])[0]
+    kern = _kernel(("iscore", NT, IH, ID, KPOOL), ["iq", "pooled", "pos"], ["out"], src)
+    ng = -(-min(NBC, max(2048, NBC // 8)) // 8) * 8  # ~8 blocks a group, enough groups for a short cache
+    return kern(inputs=[iq, pooled, pos], grid=(32, ng, 1), threadgroup=(32, 8, 1), output_shapes=[(NT, NBC)], output_dtypes=[_F32])[0]
 
 
 def head_scores(d: mx.array, IH: int, div: float) -> mx.array:
@@ -1139,7 +1159,8 @@ def top_blocks(sc: mx.array, pos0: int, KPOOL: int, n_sel: int) -> mx.array:
     is done whole: the picks are the same either way."""
     NT, nb = sc.shape
     nw = (nb + 31) // 32
-    dims = mx.array([pos0, nb, nw], dtype=mx.uint32)
+    step = nb // TOP_SAMPLE  # the bound's sample: every step-th score (run time, like nb: no kernel per length)
+    dims = mx.array([pos0, nb, nw, step, -(-2 * n_sel // max(step, 1))], dtype=mx.uint32)
     head = f"""
     uint lane = thread_index_in_simdgroup;
     uint k = thread_position_in_grid.y;
@@ -1212,14 +1233,13 @@ def top_blocks(sc: mx.array, pos0: int, KPOOL: int, n_sel: int) -> mx.array:
         return kern(inputs=[sc, dims], grid=(32, NT, 1), threadgroup=(32, 1, 1), output_shapes=[(NT, n_sel)], output_dtypes=[mx.uint32])[0]
 
     # the bounds (0 for a row too short to sample: every block it sees is marked)
-    step = nb // TOP_SAMPLE
     src = f"""{head}
     if (nvis < {16 * n_sel}) {{ if (lane == 0) lo[k] = 0; return; }}
-    uint thr = 0, need = {-(-2 * n_sel // step)};
-{level(f"for (uint b = b0; b < b1; b += {step}) {{ {value}", "}", 19, 12)}{level(f"for (uint b = b0; b < b1; b += {step}) {{ {value}", "}", 7, 12)}
+    uint thr = 0, need = dims[4], step = dims[3];
+{level(f"for (uint b = b0; b < b1; b += step) {{ {value}", "}", 19, 12)}{level(f"for (uint b = b0; b < b1; b += step) {{ {value}", "}", 7, 12)}
     if (lane == 0) lo[k] = thr;
 """
-    kern = _kernel(("topbound", KPOOL, n_sel, step), ["sc", "dims"], ["lo"], src)
+    kern = _kernel(("topbound", KPOOL, n_sel), ["sc", "dims"], ["lo"], src)
     lo = kern(inputs=[sc, dims], grid=(32, NT, 1), threadgroup=(32, 1, 1), output_shapes=[(NT,)], output_dtypes=[mx.uint32])[0]
 
     # the marks

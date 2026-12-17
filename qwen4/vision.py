@@ -25,7 +25,8 @@ import io
 import mlx.core as mx
 import numpy as np
 
-from .gguf import GGUF
+from .gguf import BF16, F16, F32, GGUF
+from .model import read_mx
 
 EPS = 1e-6
 ROWS_MAX = 1 << 26  # query rows x keys per attention pass (x 16 heads x 4 bytes of scores: ~4 GB)
@@ -102,14 +103,21 @@ class Vision:
             raise ValueError("deepstack layers are not implemented")
         self.dtype = dtype
 
+        # read straight into MLX's memory (`read_mx`), and widened there: copying out of the mapped file and widening
+        # in numpy took ~0.3 s at the first image
+        r = read_mx(g, [n for n, ti in g.tensors.items() if ti.ggml_type in (F32, F16, BF16)])
+
+        def f32(name: str) -> mx.array:  # what `GGUF.dequant` gives: F16 and BF16 widen to float32 exactly
+            return r[name].astype(mx.float32) if name in r else mx.array(g.dequant(name))
+
         def t(name: str, dt=dtype) -> mx.array:
-            return mx.array(g.dequant(name)).astype(dt)
+            return f32(name).astype(dt)
 
         # a still image is its own second frame: the two temporal kernels add up
-        pe = g.dequant("v.patch_embd.weight") + g.dequant("v.patch_embd.weight.1")  # [d, 3, p, p]
-        self.patch_w = mx.array(pe.reshape(self.d, -1)).astype(dtype)  # [d, 3 * p * p], a patch read as (channel, y, x)
+        pe = f32("v.patch_embd.weight") + f32("v.patch_embd.weight.1")  # [d, 3, p, p]
+        self.patch_w = pe.reshape(self.d, -1).astype(dtype)  # [d, 3 * p * p], a patch read as (channel, y, x)
         self.patch_b = t("v.patch_embd.bias")
-        pos = g.dequant("v.position_embd.weight")  # [side * side, d], row-major
+        pos = np.array(f32("v.position_embd.weight"))  # [side * side, d], row-major
         self.side = math.isqrt(pos.shape[0])
         self.pos = pos.reshape(self.side, self.side, self.d)
         self.layers = [

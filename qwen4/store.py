@@ -26,19 +26,48 @@ import json
 import os
 import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple
 
 import mlx.core as mx
 import numpy as np
 
 from . import kernels_step as K
-from .model import AttnState, LinState
+from .model import AttnState, LinState, empty
 
 FORMAT = "qwen4-session"
 VERSION = 1
 _DT = {mx.float32: ("F32", np.float32), mx.float16: ("F16", np.float16), mx.uint32: ("U32", np.uint32), mx.int32: ("I32", np.int32), mx.int8: ("I8", np.int8)}
-_NP = {name: np_t for name, np_t in _DT.values()}
+_MX = {name: dt for dt, (name, _) in _DT.items()}
 _KV = {"float16": mx.float16, "float32": mx.float32, "int8": mx.int8}
+CHUNK = 64 << 20  # bytes per read in `load`, several at once: ~2.8x one buffered read where the file is cached
+
+
+def _fill(fd: int, parts) -> None:
+    """parts: (array, offset in the file, bytes there): each array's first bytes read from the file and the rest
+    zeroed, CHUNK at a time on a few threads, through its buffer."""
+    mx.eval([a for a, _, _ in parts])
+    jobs = []
+    for a, off, n in parts:
+        if a.size == 0:
+            continue
+        mv = memoryview(a).cast("B")
+        jobs += [(mv[s : min(s + CHUNK, n)], off + s) for s in range(0, n, CHUNK)]
+        jobs += [(mv[s : min(s + CHUNK, mv.nbytes)], None) for s in range(n, mv.nbytes, CHUNK)]
+
+    def one(job):
+        mv, off = job
+        if off is None:
+            np.frombuffer(mv, dtype=np.uint8).fill(0)
+            return
+        while len(mv):
+            got = os.preadv(fd, [mv], off)
+            if got <= 0:
+                raise ValueError("the file is cut short")
+            mv, off = mv[got:], off + got
+
+    with ThreadPoolExecutor(4, thread_name_prefix="qwen4-store-read") as ex:
+        list(ex.map(one, jobs))
 
 
 class Loaded(NamedTuple):
@@ -186,27 +215,37 @@ def load(stepper, path) -> Loaded:
     with open(path, "rb") as f:
         entries, info, base = read_header(f)
         check(stepper, info)
+        size, pending = os.fstat(f.fileno()).st_size, []
 
-        def read(name):
+        def read(name, rows=0):
+            """The array, at `rows` rows where it saved fewer (the saved rows, then zeros), made now and filled by
+            `fill`: read straight into its memory, with no copy in numpy and none to grow it."""
             e = entries[name]
             a, b = e["data_offsets"]
-            f.seek(base + a)
-            buf = np.empty(e["shape"], dtype=_NP[e["dtype"]])
-            if f.readinto(memoryview(buf).cast("B")) != b - a:
+            if base + b > size:
                 raise ValueError(f"{name}: the file is cut short")
-            return mx.array(buf)
+            shape = list(e["shape"])
+            if shape and rows > shape[0]:
+                shape[0] = rows
+            out = empty(shape, _MX[e["dtype"]])
+            pending.append((out, base + a, b - a))
+            return out
+
+        def fill():
+            _fill(f.fileno(), pending)
+            pending.clear()
 
         def kv_form(a):  # a float cache's rows into this stepper's 8-bit form, a part at a time
-            if stepper.kv_dtype != mx.int8 or a.dtype == mx.int8:
-                return a
             parts = [K.kv8(a[s : s + 65536]) for s in range(0, a.shape[0], 65536)]
             mx.eval(parts)
             return parts[0] if len(parts) == 1 else mx.concatenate(parts)
 
-        def grown(name, rows, form=None):  # a buffer back at its capacity: the saved rows, then zeros
-            a = read(name)
-            if form is not None:
-                a = form(a)
+        def grown(name, rows, dtype=None, form=None):  # a buffer back at its capacity: the saved rows, then zeros
+            if dtype is None or _DT[dtype][0] == entries[name]["dtype"]:
+                return read(name, rows)
+            a = read(name)  # into another form (`form`, to `dtype`): one buffer at a time, its saved rows held only while they convert
+            fill()
+            a = form(a)
             if a.shape[0] < rows:
                 a = mx.concatenate([a, mx.zeros((rows - a.shape[0], *a.shape[1:]), dtype=a.dtype)])
             mx.eval(a)
@@ -222,13 +261,14 @@ def load(stepper, path) -> Loaded:
         for name, st in states:
             if isinstance(st, LinState):
                 st.conv, st.S = read(f"{name}.conv"), read(f"{name}.S")
-                mx.eval(st.conv, st.S)
-            elif cache.cap:
-                st.kv = grown(f"{name}.kv", cache.cap, kv_form)
-                st.kidx = grown(f"{name}.kidx", cache.cap, lambda a: a.astype(K.kidx_dtype(stepper.kv_dtype)))
+            elif cache.cap:  # check() let a float cache into the 8-bit one only
+                st.kv = grown(f"{name}.kv", cache.cap, stepper.kv_dtype, kv_form)
+                kidx = K.kidx_dtype(stepper.kv_dtype)
+                st.kidx = grown(f"{name}.kidx", cache.cap, kidx, lambda a: a.astype(kidx))
                 st.pooled = grown(f"{name}.pooled", cache.cap // c.kpool)
         cache.mtp_hs = [read("mtp.hs")] if "mtp.hs" in entries else []
         logits = read("logits") if "logits" in entries else None
+        fill()
     if len(cache.tokens) != cache.pos:
         raise ValueError("the token ids do not match the context")
     return Loaded(sess, info["tokens"], info["meta"], logits)
