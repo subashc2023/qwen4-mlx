@@ -178,7 +178,7 @@ def _q8(raw: np.ndarray) -> Q8:
 
 def _load(g: GGUF, name: str):
     t = g.tensors[name]
-    raw = g.raw(name)
+    raw = g.read(name)  # file reads: copying from the mapped file pulls it in at a sixth of the disk's speed
     if t.ggml_type == Q8_0:
         return _q8(raw)
     if t.ggml_type == BF16:

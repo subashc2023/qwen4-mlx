@@ -1,6 +1,7 @@
 """Unified memory-mapped GGUF v2/v3 reader across single or split shard files.
 
-Supports zero-copy raw views and float32 reference dequantization for:
+Supports zero-copy raw views, copies read with plain file reads (`GGUF.read`), and float32 reference
+dequantization for:
   - F32 (0), F16 (1), BF16 (30)
   - Q4_0 (2), Q4_1 (3), Q8_0 (8)
   - Q4_K (12), Q5_K (13), Q6_K (14)
@@ -12,8 +13,11 @@ Shapes are exposed in NumPy / MLX order `[out, in]` (GGUF stores fastest-varying
 from __future__ import annotations
 
 import mmap
+import os
 import re
 import struct
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -96,6 +100,20 @@ def tensor_nbytes(name: str, shape: tuple[int, ...], ggml_type: int) -> int:
     raise ValueError(f"{name}: unsupported GGUF tensor type {ggml_type}")
 
 
+READ_CHUNK = 64 << 20  # bytes per read in `GGUF.read`
+READ_THREADS = 4
+_pool: ThreadPoolExecutor | None = None
+_pool_lock = threading.Lock()
+
+
+def _read_pool() -> ThreadPoolExecutor:
+    global _pool
+    with _pool_lock:
+        if _pool is None:
+            _pool = ThreadPoolExecutor(READ_THREADS, thread_name_prefix="gguf-read")
+        return _pool
+
+
 class _File:
     def __init__(self, path: Path, skip: tuple[str, ...]):
         self.path = path
@@ -118,6 +136,25 @@ class _File:
 
     def __del__(self) -> None:
         self.close()
+
+    def read_into(self, out: np.ndarray, offset: int) -> None:
+        """Fill the uint8 array `out` with the file's bytes from `offset`, READ_CHUNK at a time (several reads at
+        once for a large tensor)."""
+        mv, fd, n = memoryview(out).cast("B"), self._f.fileno(), out.nbytes
+
+        def one(start: int) -> None:
+            end = min(start + READ_CHUNK, n)
+            while start < end:
+                got = os.preadv(fd, [mv[start:end]], offset + start)
+                if got <= 0:
+                    raise EOFError(f"{self.path}: {offset + start} is past the end of the file")
+                start += got
+
+        starts = range(0, n, READ_CHUNK)
+        if len(starts) == 1:
+            one(0)
+        else:
+            list(_read_pool().map(one, starts))
 
     def _unpack(self, fmt: str):
         value = struct.unpack_from("<" + fmt, self.mm, self._pos)[0]
@@ -288,7 +325,20 @@ class GGUF:
         - Block types (Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, NVFP4) -> uint8 `(*shape[:-1], n_blocks, block_bytes)`
         """
         t = self.tensors[name]
-        buf = np.frombuffer(t.file.mm, dtype=np.uint8, count=t.nbytes, offset=t.offset)
+        return self._shaped(t, np.frombuffer(t.file.mm, dtype=np.uint8, count=t.nbytes, offset=t.offset))
+
+    def read(self, name: str) -> np.ndarray:
+        """A copy of a tensor's stored bytes, in `raw`'s shape and dtype, read with plain file reads. Where the
+        file is not in the system's file cache this runs at the disk's speed (11-13 GB/s on an M5 Max), where
+        copying from `raw`'s mapped view faults the file in 16 KB pages at about 2 GB/s; where it is cached the
+        two are about as fast. For loading whole tensors; `raw` for reading parts of one in place."""
+        t = self.tensors[name]
+        buf = np.empty(t.nbytes, dtype=np.uint8)
+        t.file.read_into(buf, t.offset)
+        return self._shaped(t, buf)
+
+    @staticmethod
+    def _shaped(t: TensorInfo, buf: np.ndarray) -> np.ndarray:
         if t.ggml_type == F32:
             return buf.view(np.float32).reshape(t.shape)
         if t.ggml_type == F16:
