@@ -606,17 +606,18 @@ class Engine:
                              "kept": len(self.pool_shelf.items), "kept_bytes": self.pool_shelf.nbytes()}} if self.pool_parallel is not None else {})}
 
     def warm(self) -> None:
-        """Trace the steps requests need (1..parallel lanes, drafts and their checks, the two tokens that close a
-        turn) before the first one arrives."""
+        """Trace what a first request needs before it arrives: the prompt pass, the step of one conversation with
+        its drafts and their check, and the two tokens that close a turn. The steps of several conversations at
+        once are traced the first time that many decode together, 20-80 ms each, once (as the steps past the dense
+        length always were): tracing 1..parallel here held the first request 3.9 s at parallel 10, nearly all of
+        it the passes run, not the tracing."""
         step = self.step
         s = step.Session(self.stepper)
         logits = s.prefill(self.tok.encode("Count from one to twenty: one, two, three,"))
-        for n in range(1, self.parallel + 1):
-            lanes = [step.Lane(s.fork(), lambda lg: mx.argmax(lg, axis=-1), self.n_draft) for _ in range(n)]
-            for ln in lanes:
-                ln.start(logits)
-            for _ in range(3):
-                step.advance(lanes)
+        lane = step.Lane(s.fork(), lambda lg: mx.argmax(lg, axis=-1), self.n_draft)
+        lane.start(logits)
+        for _ in range(3):
+            step.advance([lane])
         s.step([self.tok.im_end] + self.nl)
         mx.eval(s.step([self.tok.encode("!")[0]]))
 

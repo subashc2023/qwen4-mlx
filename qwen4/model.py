@@ -229,6 +229,34 @@ def find_engram(gguf: str | Path) -> Path | None:
     return None
 
 
+class _ReadAhead:
+    """`GGUF.read` for the loader, with the next layer's tensors read on a thread of their own while the current
+    layer's are copied into MLX and converted (the conversion holds the GPU, the reads the disk). At most one layer
+    ahead: about a gigabyte of reads waiting."""
+
+    def __init__(self, g: GGUF):
+        self.g, self.tensors = g, g.tensors
+        self._ahead: dict[str, Future] = {}
+        self._ex = ThreadPoolExecutor(1, thread_name_prefix="qwen4-read-ahead")
+
+    def ahead(self, prefix: str) -> None:
+        """Start reading every tensor whose name starts with `prefix` (the n-gram table never)."""
+        for name in self.tensors:
+            if name.startswith(prefix) and name != ENGRAM and name not in self._ahead:
+                self._ahead[name] = self._ex.submit(self.g.read, name)
+
+    def read(self, name: str) -> np.ndarray:
+        f = self._ahead.pop(name, None)
+        return f.result() if f is not None else self.g.read(name)
+
+    def close(self) -> None:
+        """Drop reads nobody asked for (a tensor of the file the model does not use) and stop the thread."""
+        for f in self._ahead.values():
+            f.cancel()
+        self._ahead.clear()
+        self._ex.shutdown(wait=True)
+
+
 class Weights:
     def __init__(self, g: GGUF, cfg: Config, verbose: bool = False, dense_q8: bool = False, lora=None, engram: GGUF | None = None):
         """dense_q8: hold the BF16 projection matrices as Q8_0 (half the bytes a token reads; close to the
@@ -238,54 +266,64 @@ class Weights:
         self.dense_q8 = dense_q8
         self.lora_tag = lora.tag if lora is not None and lora.scale else None
 
+        file = g
+        g = _ReadAhead(file)  # what the weights are read through; `file` for the n-gram table, read in place
+        g.ahead("blk.0.")
+
         def mat(name):
             return _mat(g, name, dense_q8, lora)
 
-        self.tok_embd = _load(g, "token_embd.weight")
-        self.output = mat("output.weight")
-        self.out_hc = {
-            "norm": _load(g, "output_hc_norm.weight").reshape(cfg.hc, cfg.d),
-            "down": mat("output_hc_down.weight"),
-            "up": mat("output_hc_up.weight"),
-        }
-        self.layers = []
-        for i in range(cfg.n_layer):
-            p = f"blk.{i}."
-            L = {}
-            for part in ("attn", "ffn"):
-                L[f"hc_{part}"] = {
-                    "norm": _load(g, p + f"hc_{part}_norm.weight").reshape(cfg.hc, cfg.d),
-                    "down": mat(p + f"hc_{part}_down_inject.weight"),
-                    "up": mat(p + f"hc_{part}_up.weight"),
-                }
-            if cfg.recurrent[i]:
-                for n in ("attn_qkv_gate", "ssm_beta_alpha", "ssm_out"):
-                    L[n] = mat(p + n + ".weight")
-                L["ssm_conv1d"] = _load(g, p + "ssm_conv1d.weight")
-                L["ssm_dt"] = _load(g, p + "ssm_dt.bias")
-                L["ssm_a"] = _load(g, p + "ssm_a")
-                L["ssm_norm"] = _load(g, p + "ssm_norm.weight")
-            else:
-                for n in ("attn_q", "attn_k", "attn_v", "attn_output", "indexer.q_proj", "indexer.k_proj"):
-                    L[n] = mat(p + n + ".weight")
-                for n in ("attn_q_norm", "attn_k_norm", "indexer.q_norm", "indexer.k_norm"):
-                    L[n] = _load(g, p + n + ".weight")
-            if i == cfg.ple_layer:
-                for n in ("ple_key", "ple_value"):
-                    L[n] = mat(p + n + ".weight")
-                for n in ("ple_norm_key", "ple_norm_query", "ple_norm_conv"):
-                    L[n] = _load(g, p + n + ".weight").reshape(cfg.hc, cfg.d)
-                L["ple_conv1d"] = _load(g, p + "ple_conv1d.weight").astype(mx.float32).reshape(cfg.hc * cfg.d, cfg.ple_conv_kernel)
-            L["router"] = _load(g, p + "ffn_gate_inp.weight")
-            for n in ("gate", "up", "down"):
-                L[f"exp_{n}"] = _load(g, p + f"ffn_{n}_exps.weight")
-                L[f"sh_{n}"] = mat(p + f"ffn_{n}_shexp.weight")
-            L["sh_gate_inp"] = _load(g, p + "ffn_gate_inp_shexp.weight").reshape(-1)
-            mx.eval(_arrays(L))
-            self.layers.append(L)
-            if verbose:
-                print(f"\r  layer {i + 1}/{cfg.n_layer}  {time.time() - t0:5.1f} s", end="", flush=True)
-        mx.eval(self.tok_embd.w, self.output.w, _arrays(self.out_hc))
+        try:
+            self.tok_embd = _load(g, "token_embd.weight")
+            self.output = mat("output.weight")
+            self.out_hc = {
+                "norm": _load(g, "output_hc_norm.weight").reshape(cfg.hc, cfg.d),
+                "down": mat("output_hc_down.weight"),
+                "up": mat("output_hc_up.weight"),
+            }
+            self.layers = []
+            for i in range(cfg.n_layer):
+                p = f"blk.{i}."
+                if i + 1 < cfg.n_layer:
+                    g.ahead(f"blk.{i + 1}.")
+                L = {}
+                for part in ("attn", "ffn"):
+                    L[f"hc_{part}"] = {
+                        "norm": _load(g, p + f"hc_{part}_norm.weight").reshape(cfg.hc, cfg.d),
+                        "down": mat(p + f"hc_{part}_down_inject.weight"),
+                        "up": mat(p + f"hc_{part}_up.weight"),
+                    }
+                if cfg.recurrent[i]:
+                    for n in ("attn_qkv_gate", "ssm_beta_alpha", "ssm_out"):
+                        L[n] = mat(p + n + ".weight")
+                    L["ssm_conv1d"] = _load(g, p + "ssm_conv1d.weight")
+                    L["ssm_dt"] = _load(g, p + "ssm_dt.bias")
+                    L["ssm_a"] = _load(g, p + "ssm_a")
+                    L["ssm_norm"] = _load(g, p + "ssm_norm.weight")
+                else:
+                    for n in ("attn_q", "attn_k", "attn_v", "attn_output", "indexer.q_proj", "indexer.k_proj"):
+                        L[n] = mat(p + n + ".weight")
+                    for n in ("attn_q_norm", "attn_k_norm", "indexer.q_norm", "indexer.k_norm"):
+                        L[n] = _load(g, p + n + ".weight")
+                if i == cfg.ple_layer:
+                    for n in ("ple_key", "ple_value"):
+                        L[n] = mat(p + n + ".weight")
+                    for n in ("ple_norm_key", "ple_norm_query", "ple_norm_conv"):
+                        L[n] = _load(g, p + n + ".weight").reshape(cfg.hc, cfg.d)
+                    L["ple_conv1d"] = _load(g, p + "ple_conv1d.weight").astype(mx.float32).reshape(cfg.hc * cfg.d, cfg.ple_conv_kernel)
+                L["router"] = _load(g, p + "ffn_gate_inp.weight")
+                for n in ("gate", "up", "down"):
+                    L[f"exp_{n}"] = _load(g, p + f"ffn_{n}_exps.weight")
+                    L[f"sh_{n}"] = mat(p + f"ffn_{n}_shexp.weight")
+                L["sh_gate_inp"] = _load(g, p + "ffn_gate_inp_shexp.weight").reshape(-1)
+                mx.eval(_arrays(L))
+                self.layers.append(L)
+                if verbose:
+                    print(f"\r  layer {i + 1}/{cfg.n_layer}  {time.time() - t0:5.1f} s", end="", flush=True)
+            mx.eval(self.tok_embd.w, self.output.w, _arrays(self.out_hc))
+        finally:
+            g.close()
+        g = file
         # the n-gram table stays on disk: BF16 bits [rows, 128] from a file of its own (`engram`), else as the GGUF
         # has it, Q8_0: (rows, 4 blocks, 34 bytes)
         src = g if engram is None else engram
