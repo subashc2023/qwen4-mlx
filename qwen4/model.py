@@ -808,29 +808,28 @@ class Qwen4:
     def ple_rows_of(self, toks: list[int], start: int, n_new: int) -> np.ndarray:
         """Table rows [n_new, n_heads] for toks[start : start + n_new], with the tokens before start as their context."""
         c = self.cfg
-        eos = c.ple_eos
-        n_heads = (c.ple_ngram - 1) * c.ple_heads_per_ngram
-        mult = np.array(c.ple_mult, dtype=np.uint64)
+        g, eos, h = c.ple_ngram, c.ple_eos, c.ple_heads_per_ngram
+        # only the tokens these rows hash: a decode step passes the whole conversation, and turning 400k tokens into an
+        # array (or scanning them for image ids) took 2.6 ms a call
+        lo = max(0, start - (g - 1))
+        t = np.asarray(toks[lo : start + n_new], dtype=np.int64)
+        t = np.where(t >= IMAGE_BASE, c.ple_image, t)  # an image row hashes as the image token (`real_ids`)
+        p = np.arange(n_new) + (start - lo)  # each new token's place in t
+        ctx = np.empty((n_new, g), dtype=np.int64)
+        ctx[:, 0] = t[p]
+        cut = np.zeros(n_new, dtype=bool)  # the context ends at the start or at an end-of-text token: eos from there on
+        for s in range(1, g):
+            before = np.where(p - s >= 0, t[np.maximum(p - s, 0)], -1)
+            cut |= (before < 0) | (before == eos)
+            ctx[:, s] = np.where(cut, eos, before)
+        prods = ctx.astype(np.uint64) * np.array(c.ple_mult[:g], dtype=np.uint64)  # wraps modulo 2^64, as the hash means to
+        mixed = np.bitwise_xor.accumulate(prods, axis=1)  # [:, n - 1]: the hash of the n-gram
         vocab = np.array(c.ple_vocab, dtype=np.uint64)
         offs = np.array(c.ple_offsets, dtype=np.uint64)
-        rows = np.zeros((n_new, n_heads), dtype=np.int64)
-        toks = self.real_ids(toks)  # an image row hashes as the image token
-        for i in range(n_new):
-            p = start + i
-            ctx = [toks[p]]
-            cut = False
-            for s in range(1, c.ple_ngram):
-                t = toks[p - s] if p - s >= 0 and not cut else -1
-                cut = cut or t < 0 or t == eos
-                ctx.append(eos if cut else t)
-            ctx = np.array(ctx, dtype=np.uint64)
-            with np.errstate(over="ignore"):
-                prods = ctx * mult[: len(ctx)]
-            for n in range(2, c.ple_ngram + 1):
-                mixed = np.bitwise_xor.reduce(prods[:n])
-                base = (n - 2) * c.ple_heads_per_ngram
-                hs = slice(base, base + c.ple_heads_per_ngram)
-                rows[i, hs] = (mixed % vocab[hs] + offs[hs]).astype(np.int64)
+        rows = np.empty((n_new, (g - 1) * h), dtype=np.int64)
+        for n in range(2, g + 1):
+            hs = slice((n - 2) * h, (n - 1) * h)
+            rows[:, hs] = (mixed[:, n - 1 : n] % vocab[hs] + offs[hs]).astype(np.int64)
         return rows
 
     PLE_THREADS = 32  # the table is read from disk where it is not in the page cache: one row a page fault, so read in parallel

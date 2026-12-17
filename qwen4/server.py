@@ -20,7 +20,7 @@ On demand (`--idle-unload MINUTES`). The server listens without the model; the f
 wait in the App's inbox meanwhile), and once nothing has been in flight or waiting for that long the engine
 returns, and the model, its kept sessions and its traced steps are dropped until the next request. `/health`
 says which: "unloaded" or "unloading" (200), "loading" (503), "ready" (200). With `--cache-dir` the host's kept
-sessions are written to disk (`store.py`): as the model is dropped with `--cache-dir-on-unload`, else every
+sessions are written to disk (`store.py`): as the model is dropped or the server stopped with `--cache-dir-on-unload`, else every
 prompt of `--cache-dir-min-tokens` or more past what is stored; a new prompt then takes the longest stored prefix.
 
 Guests (`--guest-port`). A second listener whose requests are guests': at most `--guest-parallel` in flight,
@@ -31,7 +31,7 @@ Director cannot take each other's slots; host requests still go before both.
 
 Prefix reuse. The linear-attention state cannot be rolled back, so a kept session is reused only when its
 tokens are a whole prefix of the new prompt: it is forked (arrays shared, copied on first write) and only
-the rest is ingested. Kept, least recently used out first, within a count and a byte budget:
+the rest is ingested. Kept within a count and a byte budget (`Shelf`: cheap ones to read again go first):
 
   * the session at the end of every prompt, before generation. A follow-up turn hits it: the client sends
     the conversation back, which renders to the previous prompt plus the answer plus the new message;
@@ -225,6 +225,13 @@ class Kept:
         self.mark = mark  # the surgery its turns were written under (None: the model as it is); only such a request starts from it
         self.np = np.asarray(tokens, dtype=np.int32)
         self.own = max(0, nbytes - session.attn_nbytes())  # without the attention buffers, which kept sessions may share
+        self.under: list[Kept] = []  # the other kept sessions a request extending this one could start from instead
+
+    def extends(self, o: "Kept") -> bool:
+        """Whether `o` is a shorter kept session that a request extending this one could start from."""
+        n = len(o.np)
+        return (0 < n < len(self.np) and o.mark in (None, self.mark) and o.session.n_tokens == n
+                and o.np[-1] == self.np[n - 1] and np.array_equal(o.np, self.np[:n]))
 
 
 def common(a: np.ndarray, b: np.ndarray) -> int:
@@ -235,10 +242,18 @@ def common(a: np.ndarray, b: np.ndarray) -> int:
 
 
 class Shelf:
-    """Kept sessions, least recently used first out."""
+    """Kept sessions, within a count and a byte budget. When one is over, the least recently used session that is
+    cheap to have again goes first (`CHEAP`: few tokens past another kept session it extends), and only then the
+    least recently used of all. So a long head many requests start from outlasts the prompts read on top of it: a
+    prompt 400 tokens past a kept 139k head is read again in a moment, while each of several requests started from
+    that head at once holds a 4 GB copy of its rows (only one may write the head's buffers), and evicting by age
+    alone dropped the head under four of them, so the next request read 139k tokens again (77-94 s, five times in
+    one burst of questions about a document). A head nobody uses still goes once nothing cheap is left."""
+
+    CHEAP = 4096  # tokens to read again (about two seconds): a session no more than this past another kept one is cheap
 
     def __init__(self, max_entries: int, max_bytes: int):
-        self.items: OrderedDict[tuple, Kept] = OrderedDict()
+        self.items: OrderedDict[tuple, Kept] = OrderedDict()  # least recently used first (`Engine.spill` writes in that order)
         self.max_entries, self.max_bytes = max_entries, max_bytes
 
     def nbytes(self) -> int:
@@ -249,6 +264,10 @@ class Shelf:
             k = id(e.session.cache.shared)
             shared[k] = max(shared.get(k, 0), e.nbytes - e.own, e.session.attn_nbytes())
         return sum(e.own for e in list(self.items.values())) + sum(shared.values())
+
+    def rebuild(self, e: Kept) -> int:
+        """Tokens to read to have `e` again without it: past the longest other kept session it extends."""
+        return len(e.np) - max((len(u.np) for u in e.under), default=0)
 
     def best(self, tokens, mark=None) -> Kept | None:
         """The longest kept session whose tokens are a prefix of `tokens`: of those written by the model as it is, or
@@ -273,17 +292,34 @@ class Shelf:
 
     def put(self, kind, tokens, session, logits, mark=None) -> None:
         key = (mark, tuple(tokens))
-        self.items.pop(key, None)
-        self.items[key] = Kept(kind, list(tokens), session, logits, session.nbytes(), mark)
+        if key in self.items:
+            self._remove(key)
+        new = Kept(kind, list(tokens), session, logits, session.nbytes(), mark)
+        for o in self.items.values():
+            if new.extends(o):
+                new.under.append(o)
+            elif o.extends(new):
+                o.under.append(new)
+        self.items[key] = new
         # the one just put stays even if it alone is over the limit (a conversation past ~500k tokens is, at 16 GB:
         # dropped, every turn of it would be read again from its start, minutes each); the memory limit still holds
         while len(self.items) > 1 and (len(self.items) > self.max_entries or self.nbytes() > self.max_bytes):
-            self.items.popitem(last=False)
+            self.evict_one(keep=new)
 
-    def evict_one(self) -> bool:
-        if not self.items:
+    def _remove(self, key) -> Kept:
+        e = self.items.pop(key)
+        for o in self.items.values():
+            if e in o.under:
+                o.under = [u for u in o.under if u is not e]
+        return e
+
+    def evict_one(self, keep: Kept | None = None) -> bool:
+        """Drop the least recently used cheap session, else the least recently used (never `keep`); False if there is none."""
+        cand = [(k, e) for k, e in self.items.items() if e is not keep]
+        if not cand:
             return False
-        self.items.popitem(last=False)
+        k = next((k for k, e in cand if self.rebuild(e) <= self.CHEAP), cand[0][0])
+        self._remove(k)
         return True
 
 
@@ -1367,7 +1403,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, {**base, "object": "chat.completion", "choices": [choice], "usage": usage, **extra})
                 drafts = f", {info['accepted']}/{info['drafted']} drafts kept" if info["drafted"] else ""
                 drafts += f", {info['batch']:.1f} lanes on average" if info["batch"] > 1.05 else ""
-                return app.log(f"{job.id[-6:]} prompt {usage['prompt_tokens']} tok ({info['cached_tokens']} cached, {info['cache']}) "
+                who = {True: "guest ", "pool": "pool "}.get(job.guest, "")  # which listener: kept sessions are per class
+                waited = f", waited {info['queue_seconds']:.1f}s" if info["queue_seconds"] >= 1 else ""
+                return app.log(f"{job.id[-6:]} {who}prompt {usage['prompt_tokens']} tok ({info['cached_tokens']} cached, {info['cache']}{waited}) "
                                f"{timings['prompt_ms'] / 1e3:.2f}s | generated {usage['completion_tokens']} tok at "
                                f"{timings['predicted_per_second'] or 0:.1f} tok/s{drafts} | {finish} ({info['stop']})")
 
@@ -1494,13 +1532,16 @@ def serve(args) -> None:
             idle = engine.run(idle_exit, idle_trim)
             asked = engine.asked
             app.engine = None
-            if not idle:
-                break
-            app.memory, app.state = memory(), "unloading"  # a request from here on waits in the inbox and loads the model again
+            if idle:
+                app.memory, app.state = memory(), "unloading"  # a request from here on waits in the inbox and loads the model again
             if engine.disk is not None and engine.disk_on_unload:
+                # also when stopped (SIGTERM, a restart): the kept sessions would be lost with the process. A file is
+                # written beside its name and renamed when done, so being killed part-way leaves no half file
                 t1 = time.perf_counter()
                 written, nbytes = engine.spill()
                 print(f"qwen4: wrote {written} kept sessions to the cache dir, {nbytes / 1e9:.1f} GB in {time.perf_counter() - t1:.1f}s", file=sys.stderr, flush=True)
+            if not idle:
+                break
             engine.close()
             del engine, stepper, model
             gc.collect()

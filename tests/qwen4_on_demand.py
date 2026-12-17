@@ -14,6 +14,7 @@ Checks, against `--idle-unload 0.1 --cache-dir-on-unload --cache-dir-min-tokens 
     prompt is never written
   * requests sent just before and just after the idle time runs out are all answered
   * SIGTERM while unloaded ends the server
+  * SIGTERM with the model loaded writes the kept sessions to the cache dir before the server exits
 And without --idle-unload: a request sent while the model is still loading waits and is answered.
 
     python tests/qwen4_on_demand.py [--keep-log]
@@ -44,7 +45,7 @@ class Srv:
         self.log_path = TMP / f"server-{self.port}.log"
         self.log = open(self.log_path, "w")
         env = dict(os.environ, QWEN4_SERVE_LIFELINE="1")
-        self.p = subprocess.Popen([sys.executable, "-I", "-m", "qwen4.cli", "serve", "--port", str(self.port), "--memory-gb", "60", *extra],
+        self.p = subprocess.Popen([sys.executable, "-P", "-m", "qwen4.cli", "serve", "--port", str(self.port), "--memory-gb", "60", *extra],
                                   stdin=subprocess.PIPE, stdout=self.log, stderr=subprocess.STDOUT, env=env, cwd=str(ROOT))
         t0 = time.time()
         while wait:
@@ -183,6 +184,19 @@ def main():
         line(h["state"] == "unloaded" and code == 0, "SIGTERM while unloaded", f"exit code {code} after {time.time() - t0:.1f}s")
     finally:
         srv.stop()
+
+    # --- SIGTERM with the model loaded: the kept sessions are written before the server exits ----------------
+    held = Srv("--idle-unload", "30", "--cache-dir", str(TMP / "cache2"), "--cache-dir-on-unload", "--cache-dir-min-tokens", "512")
+    try:
+        r = held.ask(prompt("harbour", 4))
+        h = held.health()[1]
+    finally:
+        t0 = time.time(); code = held.stop()
+    wrote = re.findall(r"wrote (\d+) kept sessions", held.log_path.read_text())
+    files = len(list((TMP / "cache2").glob("*.qwen4")))
+    line(r[0] == 200 and h.get("state") == "ready" and code == 0 and bool(wrote) and int(wrote[-1]) >= 1 and files >= 1,
+         "SIGTERM while loaded writes the kept sessions",
+         f"{h.get('state')!r} when stopped, exit code {code} after {time.time() - t0:.1f}s; wrote {wrote[-1] if wrote else 0} kept sessions, {files} files in the cache dir")
 
     # --- without --idle-unload, a request during the load waits ------------------------------------------
     eager = Srv(wait=False)
