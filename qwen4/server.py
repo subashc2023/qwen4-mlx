@@ -103,6 +103,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NamedTuple
 
 import mlx.core as mx
 import numpy as np
@@ -516,6 +517,13 @@ class DiskCache:
         return got
 
 
+class _SpecBatch(NamedTuple):
+    d_toks: mx.array        # [k] uint32
+    q_ds: mx.array          # [k] float32
+    q_ids: mx.array | None  # [k, Kq] uint32 or None (dense q_p)
+    q_p: mx.array           # [k, Kq] or [k, V_d] float32
+
+
 class Chooser:
     """A request's token picker: its sampling settings and its own random key. Kept apart from the Stream so the
     lane holding it does not hold the stream: that cycle (stream -> lane -> stream.choose -> stream) kept every
@@ -542,7 +550,7 @@ class Chooser:
         self._cnt: mx.array | None = None
         self._dirty_pen: list[int] = list(self.counts)
         self._dirty_cnt: list[int] = list(self.counts)
-        self._spec_q: list | None = None
+        self._spec_q: list | _SpecBatch | None = None
 
     def draft_reset(self) -> None:
         self._spec_q = []
@@ -554,7 +562,7 @@ class Chooser:
 
     def draft_record(self, d_tok: int, q_d: float, q_ids: np.ndarray, q_p: np.ndarray) -> None:
         """Record a pre-sampled sparse draft distribution `(d_tok, q(d_tok), q_ids, q_p)` for `_spec_verify`."""
-        if self._spec_q is None:
+        if not isinstance(self._spec_q, list):
             self._spec_q = []
         self._spec_q.append((
             mx.array(d_tok, dtype=mx.uint32),
@@ -563,9 +571,21 @@ class Chooser:
             mx.array(q_p, dtype=mx.float32),
         ))
 
+    def draft_record_batch(self, d_toks, q_ds, q_ids: np.ndarray, q_p: np.ndarray) -> None:
+        """Record all `k` pre-sampled sparse draft distributions in 4 packed arrays for vectorized `_spec_verify`."""
+        if len(d_toks) == 0:
+            self._spec_q = []
+            return
+        self._spec_q = _SpecBatch(
+            mx.array(d_toks, dtype=mx.uint32),
+            mx.array(q_ds, dtype=mx.float32),
+            mx.array(np.asarray(q_ids, dtype=np.uint32)),
+            mx.array(np.asarray(q_p, dtype=np.float32)),
+        )
+
     def draft_pick(self, logits_1d: mx.array) -> mx.array:
         """Sample a draft token from the drafter's filtered distribution and record (d, q(d), q) lazily."""
-        if self._spec_q is None:
+        if not isinstance(self._spec_q, list):
             self._spec_q = []
         ids, probs, mlg = _filtered_dist(logits_1d[None], self.sampling)
         self.key, sub = mx.random.split(self.key)
@@ -585,7 +605,15 @@ class Chooser:
         """Lazy draft distribution arrays to evaluate alongside the draft tokens (zero extra GPU syncs)."""
         if not self._spec_q:
             return []
+        if isinstance(self._spec_q, _SpecBatch):
+            return [a for a in self._spec_q if a is not None]
         return [a for tup in self._spec_q for a in tup if a is not None]
+
+    def pending_eval(self) -> tuple[mx.array, ...]:
+        """Lazy stats arrays (logprobs / entropy) to fold into `verify_many`'s `mx.eval` (eliminates extra sync)."""
+        if self.stats is None:
+            return ()
+        return tuple(a for a in self.stats if a is not None)
 
     def _fold(self) -> None:
         if self._last is not None:
@@ -619,49 +647,54 @@ class Chooser:
                 self._dirty_cnt.clear()
                 self._cnt[mx.array(ids, dtype=mx.int32)] = mx.array([self.counts[t] for t in ids], dtype=mx.float32)
 
-    def _spec_verify(self, lg: mx.array, spec: list) -> mx.array:
-        """Exact Leviathan speculative rejection sampling for k drafted rows + 1 bonus row.
+    def _spec_verify(self, lg: mx.array, spec: list | _SpecBatch) -> mx.array:
+        """Vectorized exact Leviathan speculative rejection sampling for k drafted rows + 1 bonus row.
         Exact even when drafter vocab V_d < V (tokens >= V_d have q(x) = 0, so residual keeps full p(x))."""
-        k = len(spec)
+        if isinstance(spec, _SpecBatch):
+            d_toks, q_ds, q_ids, q_p = spec
+        else:
+            d_toks = mx.stack([t[0] for t in spec])
+            q_ds = mx.stack([t[1] for t in spec])
+            q_ids = mx.stack([t[2] for t in spec]) if spec[0][2] is not None else None
+            q_p = mx.stack([t[3] for t in spec])
+        k = d_toks.shape[0]
         V = lg.shape[-1]
         p_ids, p_p, p_lg = _filtered_dist(lg, self.sampling)
-        out = []
-        for i, (d_i, q_d, q_ids, q_p) in enumerate(spec):
-            self.key, sub_u, sub_c = mx.random.split(self.key, 3)
-            self._keys.append(self.key)
-            if p_ids is not None:
-                pi_ids, pi_p = p_ids[i], p_p[i]
-                p_d = ((pi_ids == d_i).astype(mx.float32) * pi_p).sum()
-                if q_ids is not None:
-                    q_on_p = ((pi_ids[:, None] == q_ids[None, :]).astype(mx.float32) * q_p[None, :]).sum(axis=-1)
-                else:
-                    V_d = q_p.shape[0]
-                    q_on_p = mx.where(pi_ids < V_d, q_p[mx.minimum(pi_ids, V_d - 1)], 0.0)
-                res = mx.maximum(pi_p - q_on_p, 0.0)
-                z = res.sum()
-                dist = mx.where(z > 0, res, pi_p)
-                corr_idx = mx.random.categorical(mx.where(dist > 0, mx.log(mx.maximum(dist, 1e-38)), -mx.inf), key=sub_c)
-                corr = pi_ids[corr_idx].astype(mx.uint32)
+        k0 = self.key
+        self.key, sub_u, sub_c, sub_b = mx.random.split(k0, 4)
+        self._keys = [k0] + [self.key] * (k + 1)
+        p_p_k = p_p[:k]
+        if p_ids is not None:
+            p_ids_k = p_ids[:k]
+            p_d = ((p_ids_k == d_toks[:, None]).astype(mx.float32) * p_p_k).sum(axis=-1)
+            if q_ids is not None:
+                q_on_p = ((p_ids_k[:, :, None] == q_ids[:, None, :]).astype(mx.float32) * q_p[:, None, :]).sum(axis=-1)
             else:
-                pi_p = p_p[i]
-                p_d = pi_p[d_i]
-                if q_ids is not None:
-                    q_full = mx.put_along_axis(mx.zeros((V,), dtype=mx.float32), q_ids.astype(mx.int32), q_p, axis=-1)
-                    res = mx.maximum(pi_p - q_full, 0.0)
-                else:
-                    V_d = q_p.shape[0]
-                    res = mx.concatenate([mx.maximum(pi_p[:V_d] - q_p, 0.0), pi_p[V_d:]]) if V_d < V else mx.maximum(pi_p - q_p, 0.0)
-                z = res.sum()
-                dist = mx.where(z > 0, res, pi_p)
-                corr = mx.random.categorical(mx.where(dist > 0, mx.log(mx.maximum(dist, 1e-38)), -mx.inf), key=sub_c).astype(mx.uint32)
-            u_i = mx.random.uniform(shape=(), dtype=mx.float32, key=sub_u)
-            acc_i = (p_d > 0) & ((p_d >= q_d) | (u_i * q_d < p_d))
-            out.append(mx.where(acc_i, d_i, corr))
-        self.key, sub_b = mx.random.split(self.key)
-        self._keys.append(self.key)
+                V_d = q_p.shape[-1]
+                q_on_p = mx.where(p_ids_k < V_d, mx.take_along_axis(q_p, mx.minimum(p_ids_k, V_d - 1).astype(mx.int32), axis=-1), 0.0)
+            res = mx.maximum(p_p_k - q_on_p, 0.0)
+            z = res.sum(axis=-1, keepdims=True)
+            dist = mx.where(z > 0, res, p_p_k)
+            corr_idx = mx.random.categorical(mx.where(dist > 0, mx.log(mx.maximum(dist, 1e-38)), -mx.inf), axis=-1, key=sub_c)
+            corr = mx.take_along_axis(p_ids_k, corr_idx[:, None].astype(mx.int32), axis=-1)[:, 0].astype(mx.uint32)
+        else:
+            p_d = mx.take_along_axis(p_p_k, d_toks[:, None].astype(mx.int32), axis=-1)[:, 0]
+            if q_ids is not None:
+                rows = mx.arange(k, dtype=mx.int32)[:, None]
+                q_full = mx.zeros((k, V), dtype=mx.float32).at[rows, q_ids.astype(mx.int32)].add(q_p)
+                res = mx.maximum(p_p_k - q_full, 0.0)
+            else:
+                V_d = q_p.shape[-1]
+                res = mx.concatenate([mx.maximum(p_p_k[:, :V_d] - q_p, 0.0), p_p_k[:, V_d:]], axis=-1) if V_d < V else mx.maximum(p_p_k - q_p, 0.0)
+            z = res.sum(axis=-1, keepdims=True)
+            dist = mx.where(z > 0, res, p_p_k)
+            corr = mx.random.categorical(mx.where(dist > 0, mx.log(mx.maximum(dist, 1e-38)), -mx.inf), axis=-1, key=sub_c).astype(mx.uint32)
+        u = mx.random.uniform(shape=(k,), dtype=mx.float32, key=sub_u)
+        acc = (p_d > 0) & ((p_d >= q_ds) | (u * q_ds < p_d))
+        draft_out = mx.where(acc, d_toks, corr)
         b_pick = mx.random.categorical(p_lg[k], key=sub_b)
-        out.append(p_ids[k][b_pick].astype(mx.uint32) if p_ids is not None else b_pick.astype(mx.uint32))
-        return mx.stack(out)
+        bonus = (p_ids[k][b_pick].astype(mx.uint32) if p_ids is not None else b_pick.astype(mx.uint32))[None]
+        return mx.concatenate([draft_out, bonus], axis=0)
 
     def __call__(self, lg: mx.array) -> mx.array:
         """A token from each row of lg [n, vocab], each with its own key. With penalties, row j is penalized for the
@@ -669,7 +702,8 @@ class Chooser:
         tokens are the ones plain steps would have drawn."""
         spec, self._spec_q = self._spec_q, None
         picks, self._keys = [], [self.key]
-        if spec and len(spec) == lg.shape[0] - 1:
+        spec_k = spec.d_toks.shape[0] if isinstance(spec, _SpecBatch) else (len(spec) if spec else 0)
+        if spec_k and spec_k == lg.shape[0] - 1:
             picks = self._spec_verify(lg, spec)
         elif not self.penalized:
             subs = []
@@ -1892,8 +1926,9 @@ def serve(args) -> None:
             draft_note = (f"DFlash2 ({'Q8' if dflash_model.q8 else 'BF16'}) drafting, up to {min(args.draft, dflash_model.block - 1)} per pass "
                           f"(min_sure={stepper.dflash.min_sure:g}){vocab_note}" if dflash_model is not None and args.draft
                           else f"MTP drafting, {args.draft} per pass{vocab_note}" if args.mtp and args.draft else "")
+            kv_note = "8-bit attention cache" if args.kv == "q8" else "4-bit attention cache" if args.kv == "q4" else ""
             notes = [n for n in ("dense matrices at Q8_0" if args.q8 else "", "n-gram table BF16" if model.w.ple_form == "bf16" else "n-gram table NOT BF16 (the GGUF's own)",
-                                 "prompts read fast (float16 products, TF32)" if args.fast_read else "", "8-bit attention cache" if args.kv == "q8" else "", draft_note,
+                                 "prompts read fast (float16 products, TF32)" if args.fast_read else "", kv_note, draft_note,
                                  f"{engine.parallel} requests at once") if n]
             print(f"qwen4: loaded in {time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 2**30:.1f} GB"
                   f"{' (' + '; '.join(notes) + ')' if notes else ''}; {listening}", file=sys.stderr, flush=True)

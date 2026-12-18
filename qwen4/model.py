@@ -37,7 +37,7 @@ PROMPT_ATTN_F16 = False  # a chunk's attention in float16 through MLX's kernel (
 #   float16 keys and values as they are), and past 2,051 tokens through a mask of each token's selected blocks up to
 #   MASKED_ATTN_MAX of context (faster than attn_many up to ~32k): ~10% faster prompts, but answers move ~2.5x further
 #   from the step's (median KL 1.2e-5 against 4.5e-6, 2026-12-05), so off: float32, attn_many past 2,051
-MASKED_ATTN_MAX = 24576
+MASKED_ATTN_MAX = 12288  # past this length, tiled `attn_many(..., fast=True)` beats masked SDPA (~12.3 ms vs 16.8-25.5 ms)
 MOE_LHS = False  # the experts' input rows read through lhs_indices: ~3x slower (the old form)
 _x16 = False  # set while the graph of a chunk read with `x16` is built (`Qwen4.__call__`): the chunk's 8-bit products
 #   (the dense Q8_0 matrices and the experts) take float16 inputs. MLX then runs them on the GPU's matrix units
@@ -1287,9 +1287,9 @@ class Qwen4:
         q = rope(rms_norm(q, L["attn_q_norm"]), pos, c.rope_dims, c.rope_base)
         k = rope(rms_norm((L["attn_k"] @ x).reshape(T, Hkv, D), L["attn_k_norm"]), pos, c.rope_dims, c.rope_base)
         v = (L["attn_v"] @ x).reshape(T, Hkv, D)
-        q8 = st.kv.dtype == mx.int8
+        q8, q4 = st.kv.dtype == mx.int8, st.kv.dtype == mx.uint8
         kvn = mx.stack([k, v], axis=1)
-        st.kv[pos0 - pn : n - pn] = K.kv8(kvn) if q8 else kvn.astype(st.kv.dtype)
+        st.kv[pos0 - pn : n - pn] = K.kv8(kvn) if q8 else K.kv4(kvn) if q4 else kvn.astype(st.kv.dtype)
 
         # indexer keys: pool complete blocks from the prior tail + new raw keys; keep only the new unfinished block's tail
         r0, r1 = pos0 % kp, n % kp
@@ -1315,14 +1315,12 @@ class Qwen4:
             # to ~32k of context (at 12k, 13 ms a layer against attn_many's 28)
             mask = "causal" if n // kp <= budget else _visible(self._select(L, x, st, pos0, T, pos, pn), pos0, n, kp)[None, None]
             dt = mx.float16 if f16 else mx.float32
+            deq = (lambda a: K.kv8_floats(a, D, dt)) if q8 else (lambda a: K.kv4_floats(a, D, dt)) if q4 else (lambda a: a.astype(dt))
             if pn > 0:
                 suf = st.kv[: n - pn]
-                if q8:
-                    seen = mx.concatenate([K.kv8_floats(st.prefix_kv, D, dt), K.kv8_floats(suf, D, dt)], axis=0)
-                else:
-                    seen = mx.concatenate([st.prefix_kv.astype(dt), suf.astype(dt)], axis=0)
+                seen = mx.concatenate([deq(st.prefix_kv), deq(suf)], axis=0)
             else:
-                seen = K.kv8_floats(st.kv[:n], D, dt) if q8 else st.kv[:n].astype(dt)  # the cache as the decode step reads it
+                seen = deq(st.kv[:n])  # the cache as the decode step reads it
             kk = seen[:, 0].transpose(1, 0, 2)[None]
             vv = seen[:, 1].transpose(1, 0, 2)[None]
             o = mx.fast.scaled_dot_product_attention(q.astype(dt).transpose(1, 0, 2)[None], kk, vv, scale=D**-0.5, mask=mask)
@@ -1331,9 +1329,9 @@ class Qwen4:
             sel = self._select(L, x, st, pos0, T, pos, pn)
             if pn > 0:
                 o = K.attn_many(q, st.kv, mx.array([pos0], dtype=mx.uint32), qg.reshape(T, H * 2 * D), sel, H, Hkv, D, kp, budget,
-                                st.prefix_kv, mx.array([pn], dtype=mx.uint32))
+                                st.prefix_kv, mx.array([pn], dtype=mx.uint32), fast=f16)
             else:
-                o = K.attn_many(q, st.kv, mx.array([pos0], dtype=mx.uint32), qg.reshape(T, H * 2 * D), sel, H, Hkv, D, kp, budget)
+                o = K.attn_many(q, st.kv, mx.array([pos0], dtype=mx.uint32), qg.reshape(T, H * 2 * D), sel, H, Hkv, D, kp, budget, fast=f16)
         return L["attn_output"].mm(o.reshape(T, H * D)), new_tail
 
     def _select(self, L: dict, x: mx.array, st: AttnState, pos0: int, T: int, pos: mx.array, pn: int = 0) -> mx.array:

@@ -193,8 +193,7 @@ class DFlash2:
 
     @staticmethod
     def _apply_rope(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
-        h = x.shape[-1] // 2
-        a, b = x[..., :h], x[..., h:]
+        a, b = mx.split(x, 2, axis=-1)
         return mx.concatenate([a * cos - b * sin, b * cos + a * sin], axis=-1)
 
     def rope(self, x: mx.array, pos: mx.array) -> mx.array:
@@ -216,11 +215,10 @@ class DFlash2:
         dl = (self._qmm(C.proj, u2).astype(mx.float32) if self.q8 else K.matvec([C.proj], u2)).reshape(B, blk, 2, 2, d // self.group)
         return self._conv_batched(u, dl[:, :, 0], C.base[0]), dl[:, :, 1]
 
-    def _context_gnd(self, F: mx.array, pos0, dtype: mx.Dtype | None = None) -> list[mx.array]:
-        """Taps F [N, 5 * d] at positions pos0.. -> flat [k0, v0, ..., k_{L-1}, v_{L-1}], each [HKV, N, DH]."""
-        N, n = F.shape[0], self.HKV * self.DH
+    def _context_at(self, F: mx.array, pos: mx.array, dtype: mx.Dtype | None = None) -> list[mx.array]:
+        """Taps F [N, 5 * d] at positions pos [N] int32 -> flat [k0, v0, ..., k_{L-1}, v_{L-1}], each [HKV, N, DH]."""
+        n = self.HKV * self.DH
         out_dt = dtype if dtype is not None else (mx.float16 if self.q8 else mx.float32)
-        pos = pos0 + mx.arange(N, dtype=mx.int32)
         ang = pos.astype(mx.float32)[:, None] * self.inv_freq
         cos, sin = mx.cos(ang)[:, None, :], mx.sin(ang)[:, None, :]
         flat = []
@@ -229,13 +227,15 @@ class DFlash2:
             C16 = C.astype(mx.float16)
             for L in self.layers:
                 kv = self._qmm(L.kv, C16)
-                k = self._apply_rope(rms(kv[:, :n].astype(mx.float32).reshape(N, self.HKV, self.DH), L.k_norm), cos, sin)
-                v = kv[:, n:].reshape(N, self.HKV, self.DH)
+                k = self._apply_rope(rms(kv[:, :n].astype(mx.float32).reshape(-1, self.HKV, self.DH), L.k_norm), cos, sin)
+                v = kv[:, n:].reshape(-1, self.HKV, self.DH)
                 flat.append(k.astype(out_dt).transpose(1, 0, 2))
                 flat.append((v if v.dtype == out_dt else v.astype(out_dt)).transpose(1, 0, 2))
         else:
+            N = F.shape[0]
+            F32 = F if F.dtype == mx.float32 else F.astype(mx.float32)
             few = N <= 16  # a pass's new tokens: the kernels; a prompt: MLX's products
-            C = rms(K.matvec([self.fc], F) if few else F @ self.fc32.T, self.hidden_norm)
+            C = rms(K.matvec([self.fc], F32) if few else F32 @ self.fc32.T, self.hidden_norm)
             kv = K.matvec([x for L in self.layers for x in (L.k, L.v)], C) if few else mx.concatenate([C @ L.kv32.T for L in self.layers], axis=-1)
             for i, L in enumerate(self.layers):
                 k = self._apply_rope(rms(kv[:, 2 * i * n : (2 * i + 1) * n].reshape(N, self.HKV, self.DH), L.k_norm), cos, sin)
@@ -243,6 +243,10 @@ class DFlash2:
                 flat.append((k if k.dtype == out_dt else k.astype(out_dt)).transpose(1, 0, 2))
                 flat.append((v if v.dtype == out_dt else v.astype(out_dt)).transpose(1, 0, 2))
         return flat
+
+    def _context_gnd(self, F: mx.array, pos0, dtype: mx.Dtype | None = None) -> list[mx.array]:
+        """Taps F [N, 5 * d] at positions pos0.. -> flat [k0, v0, ..., k_{L-1}, v_{L-1}], each [HKV, N, DH]."""
+        return self._context_at(F, pos0 + mx.arange(F.shape[0], dtype=mx.int32), dtype)
 
     def context(self, F: mx.array, pos0: int) -> list:
         """The main model's taps F [N, 5 * d] of positions pos0.. as each layer's keys and values, (K, V) [N, HKV, DH]."""
@@ -406,6 +410,8 @@ class Drafting:
         selector's confidence in each."""
         t0 = time.perf_counter()
         D, st = self.D, self.state
+        if st.buf_n:
+            self.runner.extend_many([st], mode="lazy")
         ids = mx.array([[anchor] + [D.mask_id] * (D.block - 1)], dtype=mx.uint32)
         L_arr = mx.array([st.n], dtype=mx.int32)
         cand, score = self.runner._fn_for(1)(ids, L_arr, *st.ctx)
@@ -423,17 +429,24 @@ class Drafting:
 class DFlashState:
     """One conversation's sliding-window DFlash2 context: 2 * n_layers float16 ring buffers of shape [HKV, W, DH]
     (`W = window`, SDPA-native head-first layout). Copy-on-write via MLX refcount lets `Session.fork` / `snapshot`
-    share `ctx` zero-copy while sole owners update in place."""
+    share `ctx` zero-copy while sole owners update in place.
+
+    `n` is always the logical position (`cache.pos == ctx_n + buf_n`); accepted decode taps are buffered in `buf`
+    and batch-projected across lanes via `DFlashRunner.extend_many` right before drafting or at `BUF_FLUSH`."""
 
     ctx: tuple[mx.array, ...]
     n: int = 0
-    pending: int = 0  # lazy `extend` calls since last `mx.eval(ctx)`
+    pending: int = 0  # >0 when ctx has unevaluated or async_eval-scheduled updates
+    buf: tuple[mx.array, ...] = ()
+    buf_n: int = 0
 
 
 class DFlashRunner:
     """Shared compiled DFlash2 drafter owned by a `Stepper`, serving any number of sessions via `DFlashState`."""
 
-    LAZY_MAX = 4  # flush lazy `extend` graphs after this many non-drafting steps
+    LAZY_MAX = 4   # flush direct `extend()` calls after this many lazy steps
+    BUF_FLUSH = 16  # batch-flush buffered decode taps across lanes once any lane reaches this many tokens
+    BUF_MAX = 32   # standalone safety cap on un-flushed buffered tokens per session
 
     def __init__(self, D: DFlash2, stepper, min_sure: float = 0.5):
         assert all(stepper.cfg.recurrent[k + 1] for k in D.taps), "the step hands back a tap where the next layer's read is made: a recurrent layer"
@@ -441,6 +454,9 @@ class DFlashRunner:
         self.D = D
         self.W = D.window
         self.min_sure = float(min_sure)
+        self.tap_dtype = mx.float16 if D.q8 else mx.float32
+        self.buf_flush = min(self.BUF_FLUSH, max(1, self.W // 2))
+        self.buf_max = min(self.BUF_MAX, self.W)
         self._tok_embd = stepper.model.w.tok_embd
         self._out_m = stepper.model.w.output
         self._sw = stepper.sw
@@ -463,6 +479,7 @@ class DFlashRunner:
         self._head_fn = None
         self._fns: dict[int, object] = {}
         self._extend_fns: dict[int, object] = {}
+        self._proj_fns: dict[int, object] = {}
         self.set_vocab(stepper.draft_vocab)
 
     def set_vocab(self, n: int | None) -> None:
@@ -484,6 +501,18 @@ class DFlashRunner:
             self._head_fn = lambda hs, h=head: K.matvec([h], hs)
         self._fns.clear()
 
+    def _project(self, F: mx.array, pos: mx.array) -> tuple[mx.array, ...]:
+        """Project batched taps `F [N, 5*d]` at positions `pos [N]` into 2*L `[HKV, N, DH]` float16 arrays."""
+        N = F.shape[0]
+        if N <= 64:
+            fn = self._proj_fns.get(N)
+            if fn is None:
+                if len(self._proj_fns) >= 64:
+                    self._proj_fns.clear()
+                fn = self._proj_fns[N] = mx.compile(lambda x, p: tuple(self.D._context_at(x, p, mx.float16)))
+            return fn(F, pos)
+        return tuple(self.D._context_at(F, pos, mx.float16))
+
     def _extend_fn(self, N: int):
         fn = self._extend_fns.get(N)
         if fn is None:
@@ -503,9 +532,148 @@ class DFlashRunner:
     def new_state(self) -> DFlashState:
         return DFlashState(self._zero_ctx, 0, 0)
 
+    def buffer(self, state: DFlashState, F: mx.array) -> None:
+        """Buffer accepted raw taps `F [a, 5*d]` on `state` to be batch-projected across lanes in `extend_many`."""
+        n = F.shape[0]
+        if n == 0:
+            return
+        if F.dtype != self.tap_dtype:
+            F = F.astype(self.tap_dtype)
+        state.buf = state.buf + (F,)
+        state.buf_n += n
+        state.n += n
+        if state.buf_n >= self.buf_max:
+            self.extend_many([state], mode="async")
+
+    def extend_many(self, states: list[DFlashState], mode: str = "lazy") -> None:
+        """Batch-project buffered taps of all non-empty `states` in one weight read and scatter into each ring buffer.
+        `mode`: 'lazy' (caller evals, e.g. draft_many), 'async' (mx.async_eval, non-blocking), or 'sync' (mx.eval)."""
+        seen: set[int] = set()
+        act: list[DFlashState] = []
+        for st in states:
+            if st.buf_n > 0 and id(st) not in seen:
+                seen.add(id(st))
+                act.append(st)
+        if not act:
+            return
+        W = self.W
+        if len(act) == 1:
+            st = act[0]
+            F_i = st.buf[0] if len(st.buf) == 1 else mx.concatenate(st.buf, axis=0)
+            n_i = st.buf_n
+            ctx_n = st.n - n_i
+            if n_i > W:
+                trim = n_i - W
+                F_i = F_i[trim:]
+                ctx_n += trim
+                n_i = W
+            head = ctx_n % W
+            if n_i <= self.D.block and head + n_i <= W:
+                old = st.ctx
+                st.ctx = ()
+                new_ctx = self._extend_fn(n_i)(F_i, mx.array([ctx_n], dtype=mx.int32), mx.array([head], dtype=mx.uint32), *old)
+                del old
+                st.ctx = new_ctx
+                st.buf = ()
+                st.buf_n = 0
+                if mode == "sync":
+                    mx.eval(*st.ctx)
+                    st.pending = 0
+                elif mode == "async":
+                    mx.async_eval(*st.ctx)
+                    st.pending = 1
+                else:
+                    st.pending += 1
+                return
+        f_parts: list[mx.array] = []
+        pos_parts: list[np.ndarray] = []
+        spans: list[tuple[int, int, int]] = []  # (offset, n_i, ctx_n)
+        off = 0
+        for st in act:
+            F_i = st.buf[0] if len(st.buf) == 1 else mx.concatenate(st.buf, axis=0)
+            n_i = st.buf_n
+            ctx_n = st.n - n_i
+            if n_i > W:
+                trim = n_i - W
+                F_i = F_i[trim:]
+                ctx_n += trim
+                n_i = W
+            f_parts.append(F_i)
+            pos_parts.append(np.arange(ctx_n, ctx_n + n_i, dtype=np.int32))
+            spans.append((off, n_i, ctx_n))
+            off += n_i
+        F_all = f_parts[0] if len(f_parts) == 1 else mx.concatenate(f_parts, axis=0)
+        pos_all = mx.array(pos_parts[0] if len(pos_parts) == 1 else np.concatenate(pos_parts), dtype=mx.int32)
+        flat = self._project(F_all, pos_all)
+        z_arr = mx.array([0], dtype=mx.uint32)
+        single = len(act) == 1
+        for st, (o_i, n_i, ctx_n) in zip(act, spans):
+            head = ctx_n % W
+            old = st.ctx
+            st.ctx = ()  # drop extra owner so sole-owner `slice_update` mutates in place; shared snapshots CoW
+            if n_i == W:
+                if head == 0:
+                    new_ctx = tuple(a if single else mx.contiguous(a[:, o_i : o_i + n_i, :]) for a in flat)
+                else:
+                    split = W - head
+                    new_ctx = tuple(
+                        mx.concatenate([a[:, o_i + split : o_i + n_i, :], a[:, o_i : o_i + split, :]], axis=1) for a in flat
+                    )
+            elif head + n_i <= W:
+                h_arr = mx.array([head], dtype=mx.uint32)
+                if single:
+                    new_ctx = tuple(mx.slice_update(o, a, h_arr, axes=(1,)) for o, a in zip(old, flat))
+                else:
+                    new_ctx = tuple(mx.slice_update(o, a[:, o_i : o_i + n_i, :], h_arr, axes=(1,)) for o, a in zip(old, flat))
+            else:
+                n1 = W - head
+                h_arr = mx.array([head], dtype=mx.uint32)
+                if single:
+                    new_ctx = tuple(
+                        mx.slice_update(mx.slice_update(o, a[:, :n1, :], h_arr, axes=(1,)), a[:, n1:, :], z_arr, axes=(1,))
+                        for o, a in zip(old, flat)
+                    )
+                else:
+                    new_ctx = tuple(
+                        mx.slice_update(
+                            mx.slice_update(o, a[:, o_i : o_i + n1, :], h_arr, axes=(1,)),
+                            a[:, o_i + n1 : o_i + n_i, :],
+                            z_arr,
+                            axes=(1,),
+                        )
+                        for o, a in zip(old, flat)
+                    )
+            del old
+            st.ctx = new_ctx
+            st.buf = ()
+            st.buf_n = 0
+        if mode == "sync":
+            mx.eval(*(a for st in act for a in st.ctx))
+            for st in act:
+                st.pending = 0
+        elif mode == "async":
+            mx.async_eval(*(a for st in act for a in st.ctx))
+            for st in act:
+                st.pending = 1
+        else:
+            for st in act:
+                st.pending += 1
+
     def extend(self, state: DFlashState, F: mx.array, skipped: int = 0, lazy: bool = True) -> None:
         """Ingest taps `F [N, len(taps) * d]` at positions `state.n + skipped ..` into `state`'s ring buffer."""
         W = self.W
+        if state.buf_n > 0:
+            if F.shape[0] >= W:
+                state.buf = ()
+                state.buf_n = 0
+            elif skipped == 0:
+                F_cur = F if F.dtype == self.tap_dtype else F.astype(self.tap_dtype)
+                F = mx.concatenate([*state.buf, F_cur], axis=0)
+                state.n -= state.buf_n
+                state.buf = ()
+                state.buf_n = 0
+            else:
+                self.extend_many([state], mode="lazy")
         extra = max(0, F.shape[0] - W)
         if extra:
             F = F[extra:]
@@ -513,6 +681,9 @@ class DFlashRunner:
         N = F.shape[0]
         if N == 0:
             state.n += skipped
+            if not lazy and state.pending:
+                mx.eval(*state.ctx)
+                state.pending = 0
             return
         pos0 = state.n + skipped
         head = pos0 % W
@@ -549,7 +720,9 @@ class DFlashRunner:
             state.pending = 0
 
     def eval_state(self, state: DFlashState) -> None:
-        if state.pending:
+        if state.buf_n:
+            self.extend_many([state], mode="sync")
+        elif state.pending:
             mx.eval(*state.ctx)
             state.pending = 0
 
@@ -579,7 +752,7 @@ class DFlashRunner:
         drafts), so conditional on drafting slot `e`, `d_e ~ q_e` unconditionally and target marginals remain exact.
         """
         s = pick.sampling
-        out, p_idx, prod = [], 0, 1.0
+        out, q_ds, q_ids_list, q_p_list, p_idx, prod = [], [], [], [], 0, 1.0
         for e in range(width):
             raw = score[e, p_idx].astype(np.float64)
             # Pre-draw cutoff uses unscaled selector certainty (same scale as `DFlash2.walk`, independent of
@@ -614,9 +787,17 @@ class DFlashRunner:
             q_p = np.zeros(cand.shape[1], dtype=np.float32)
             q_p[order] = p32
             d_tok = int(cand[e, c_idx])
-            pick.draft_record(d_tok, float(q_p[c_idx]), cand[e], q_p)
             out.append(d_tok)
+            q_ds.append(float(q_p[c_idx]))
+            q_ids_list.append(cand[e])
+            q_p_list.append(q_p)
             p_idx = c_idx
+        if out:
+            if hasattr(pick, "draft_record_batch"):
+                pick.draft_record_batch(out, q_ds, np.stack(q_ids_list), np.stack(q_p_list))
+            else:
+                for d_tok, q_d, q_ids, q_p in zip(out, q_ds, q_ids_list, q_p_list):
+                    pick.draft_record(d_tok, q_d, q_ids, q_p)
         return out
 
     def draft_many(self, states: list[DFlashState], anchors: list[int], widths: list[int], picks: list | None = None) -> list[list[int]]:
@@ -631,6 +812,8 @@ class DFlashRunner:
         if not act:
             return [[] for _ in widths]
         t0 = time.perf_counter()
+        # Flush buffered decode taps for all active drafting lanes in ONE batched weight pass (folded into draft eval)
+        self.extend_many([states[i] for i in act], mode="lazy")
         B = len(act)
         ids = mx.array([[anchors[i]] + [D.mask_id] * (D.block - 1) for i in act], dtype=mx.uint32)
         L_arr = mx.array([states[i].n for i in act], dtype=mx.int32)
@@ -669,4 +852,5 @@ class DFlashRunner:
     def close(self) -> None:
         self._fns.clear()
         self._extend_fns.clear()
+        self._proj_fns.clear()
         self.D = self._head_fn = self._zero_ctx = self._tok_embd = self._out_m = self._sw = None

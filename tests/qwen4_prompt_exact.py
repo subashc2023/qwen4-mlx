@@ -35,6 +35,7 @@ import mlx.core as mx
 import numpy as np
 
 import qwen4.model as M
+from qwen4.cli import KV, kv_dtype
 from qwen4.step import Session, Stepper
 from qwen4.tokenizer import Qwen4Tokenizer
 
@@ -74,7 +75,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("gguf")
     ap.add_argument("--forms", nargs="+", default=["lhs", "rows"])
-    ap.add_argument("--kv", default="f16")
+    ap.add_argument("--kv", default="f16", choices=KV)
     ap.add_argument("--answer", type=int, default=96, help="tokens of each reference answer")
     ap.add_argument("--ref-nt", type=int, default=8, help="tokens a step while the reference reads a prompt")
     ap.add_argument("--no-speed", action="store_true")
@@ -84,7 +85,7 @@ def main():
     tok = Qwen4Tokenizer()
     cases = prompts(tok)
     model = M.Qwen4.from_gguf(args.gguf, dense_q8=args.q8)
-    stepper = Stepper(model, kv_dtype=mx.float16 if args.kv == "f16" else mx.float32)
+    stepper = Stepper(model, kv_dtype=kv_dtype(args.kv))
 
     refs = {}
     for name, ids in cases.items():

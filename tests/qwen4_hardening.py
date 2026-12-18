@@ -1258,6 +1258,413 @@ def test_wave4_dflash_v2_and_vision() -> None:
     check(eng_v.vision is None and len(eng_v.rows) == 0, "Engine.close() clears vision encoder and cached image rows")
 
 
+def test_wave5_high_roi() -> None:
+    """Wave-5 hardening: --kv q4, accelerated attn_many (coop-SRAM f32 & slim4sg), ONCE_ROWS NT=3..8,
+    vectorized Chooser._spec_verify + pending_eval(), and buffered/batched DFlashRunner.extend_many."""
+    from qwen4 import cli, dflash, kernels_step as K, model as M, step, store
+    from qwen4.server import Chooser, Sampling, _SpecBatch
+
+    # 1. --kv q4: kv_width, bit-identity K.kv4 == attn_prep(mx.uint8), Metal _kv_rows == kv4_floats, store round-trip & upgrade
+    check("q4" in cli.KV and cli.kv_dtype("q4") == mx.uint8, "cli exposes --kv q4 -> mx.uint8")
+    check(K.kv_width(256, mx.uint8) == 160 and K.kv_width(64, mx.uint8) == 40,
+          f"kv_width q4 layout sizes: DH=256->{K.kv_width(256, mx.uint8)}, DH=64->{K.kv_width(64, mx.uint8)}")
+
+    H_t, HKV_t, DH_t, IH_t, ID_t, KP_t = 4, 2, 64, 2, 32, 4
+    NT_t = 6
+    P_t = H_t * 2 * DH_t + 2 * HKV_t * DH_t + IH_t * ID_t + ID_t
+    rng = np.random.default_rng(501)
+    proj_np = rng.normal(scale=2.0, size=(NT_t, P_t)).astype(np.float32)
+    # Inject edge values into V region: zeros, constants, negatives, extreme >65504
+    vo = H_t * 2 * DH_t + HKV_t * DH_t
+    proj_np[0, vo : vo + DH_t] = 0.0
+    proj_np[1, vo : vo + DH_t] = -3.75
+    proj_np[2, vo : vo + 32] = np.linspace(-80000.0, 90000.0, 32, dtype=np.float32)
+    proj = mx.array(proj_np)
+    tail = mx.zeros((KP_t - 1, ID_t), dtype=mx.float32)
+    pos0 = mx.array([0], dtype=mx.uint32)
+    shift0 = mx.array([0], dtype=mx.uint32)
+    inv_f = 1e7 ** (-mx.arange(0, 64, 2, dtype=mx.float32) / 64.0)
+    qn, kn, iqn, ikn = mx.ones((DH_t,)), mx.ones((DH_t,)), mx.ones((ID_t,)), mx.ones((ID_t,))
+    q_f, kv_f, iq_f, _, _ = K.attn_prep(proj, tail, pos0, shift0, inv_f, qn, kn, iqn, ikn, H_t, HKV_t, DH_t, IH_t, ID_t, KP_t, mx.float32)
+    q_4, kv_4, iq_4, _, _ = K.attn_prep(proj, tail, pos0, shift0, inv_f, qn, kn, iqn, ikn, H_t, HKV_t, DH_t, IH_t, ID_t, KP_t, mx.uint8)
+    kv_4_ref = K.kv4(kv_f)
+    mx.eval(q_f, kv_f, kv_4, kv_4_ref)
+    check(np.array_equal(np.array(kv_4), np.array(kv_4_ref)),
+          f"K.attn_prep(mx.uint8) bit-identical to K.kv4 across random/zero/const/extreme (mismatches={int(np.sum(np.array(kv_4) != np.array(kv_4_ref)))})")
+
+    # Verify Metal _kv_rows(q4) matches K.kv4_floats through K.attn (single-seg & two-seg)
+    deq_f32 = K.kv4_floats(kv_4, DH_t, mx.float32)
+    o_q4 = K.attn(q_f[:2], kv_4, mx.array([4], dtype=mx.uint32), proj[:2], None, H_t, HKV_t, DH_t, KP_t, 4)
+    o_deq = K.attn(q_f[:2], deq_f32, mx.array([4], dtype=mx.uint32), proj[:2], None, H_t, HKV_t, DH_t, KP_t, 4)
+    o_q4_2seg = K.attn(q_f[:2], kv_4[2:], mx.array([4], dtype=mx.uint32), proj[:2], None, H_t, HKV_t, DH_t, KP_t, 4,
+                       kv_4[:2], mx.array([2], dtype=mx.uint32))
+    mx.eval(o_q4, o_deq, o_q4_2seg)
+    d_q4 = float(mx.max(mx.abs(o_q4 - o_deq)).item())
+    d_q4_2s = float(mx.max(mx.abs(o_q4 - o_q4_2seg)).item())
+    check(d_q4 == 0.0 and d_q4_2s == 0.0, f"Metal _kv_rows(q4) matches kv4_floats & two-seg bit-exact ({d_q4:.2e}, {d_q4_2s:.2e})")
+
+    # store round-trip for q4, f16/f32 -> q4 upgrade (incl. mtp_n==0), and q8 <-> q4 refusal
+    st_q4 = _tiny_stepper(mx.uint8, with_mtp=True)
+    st_f16 = _tiny_stepper(mx.float16, with_mtp=True)
+    st_q8 = _tiny_stepper(mx.int8, with_mtp=True)
+    with tempfile.TemporaryDirectory() as td:
+        for pos_s in (0, 7):
+            s4 = step.Session(st_q4)
+            if pos_s:
+                st_q4.model.ensure_room(s4.cache, pos_s)
+                s4.cache.pos = pos_s
+                s4.cache.tokens = list(range(pos_s))
+                for st_l in s4.cache.layers:
+                    if isinstance(st_l, M.AttnState):
+                        st_l.kv[:pos_s] = K.kv4(mx.array(rng.normal(size=(pos_s, 2, st_q4.cfg.n_kv_head, st_q4.cfg.head_dim)).astype(np.float32)))
+            pf = Path(td) / f"q4_{pos_s}.qwen4"
+            store.save(s4, pf)
+            ld4 = store.load(st_q4, pf)
+            ok4 = ld4.session.cache.pos == pos_s
+            for a_l, b_l in zip(s4.cache.layers, ld4.session.cache.layers):
+                if isinstance(a_l, M.AttnState) and pos_s:
+                    ok4 = ok4 and np.array_equal(np.array(a_l.kv[:pos_s]), np.array(b_l.kv[:pos_s]))
+            check(ok4, f"store.save/load q4 round-trip bit-identical at pos={pos_s}")
+        # f16 -> q4 upgrade with mtp_n == 0 (tests empty kv_form guard!)
+        sf = step.Session(st_f16)
+        st_f16.model.ensure_room(sf.cache, 6)
+        sf.cache.pos = 6
+        sf.cache.mtp_n = 0
+        sf.cache.tokens = list(range(6))
+        for st_l in sf.cache.layers:
+            if isinstance(st_l, M.AttnState):
+                st_l.kv[:6] = mx.array(rng.normal(size=(6, 2, st_f16.cfg.n_kv_head, st_f16.cfg.head_dim)).astype(np.float16))
+        pf16 = Path(td) / "f16_up.qwen4"
+        store.save(sf, pf16)
+        ld_up = store.load(st_q4, pf16)
+        ok_up = ld_up.session.cache.pos == 6 and ld_up.session.cache.mtp_n == 0
+        for a_l, b_l in zip(sf.cache.layers, ld_up.session.cache.layers):
+            if isinstance(a_l, M.AttnState):
+                ok_up = ok_up and b_l.kv.dtype == mx.uint8 and np.array_equal(np.array(K.kv4(a_l.kv[:6])), np.array(b_l.kv[:6]))
+        check(ok_up, "store.load upgrades f16 -> q4 cleanly (including empty mtp_n==0)")
+        # q8 <-> q4 refusal in both directions
+        refused_84 = refused_48 = False
+        try:
+            store.check(st_q8, {"model": store.fingerprint(st_q8.model), "dense": store._dense(st_q8.model), "kv_dtype": "uint8", "mtp": True})
+        except ValueError:
+            refused_84 = True
+        try:
+            store.check(st_q4, {"model": store.fingerprint(st_q4.model), "dense": store._dense(st_q4.model), "kv_dtype": "int8", "mtp": True})
+        except ValueError:
+            refused_48 = True
+        check(refused_84 and refused_48, "store.check refuses q8 <-> q4 cross-loading")
+
+    # 2. Accelerated attn_many: coop-SRAM f32 bit-exact + slim4sg (G=8, DH=256) accuracy, empty tiles, extreme values, two-seg, G=1 fallback
+    H_a, HKV_a, DH_a, KP_a, NSEL_a = 16, 2, 256, 4, 16  # 16 blocks = 64 selected keys
+    NT_a, N_a = 32, 160
+    P_a = H_a * 2 * DH_a
+    q_a = mx.array(rng.normal(scale=0.5, size=(NT_a, H_a, DH_a)).astype(np.float32))
+    gate_a = mx.array(rng.normal(scale=0.5, size=(NT_a, P_a)).astype(np.float32))
+    kv_raw = mx.array(rng.normal(scale=0.5, size=(N_a, 2, HKV_a, DH_a)).astype(np.float32))
+    kv_variants = {
+        "f32": kv_raw,
+        "f16": kv_raw.astype(mx.float16),
+        "q8": K.kv8(kv_raw),
+        "q4": K.kv4(kv_raw),
+    }
+    pos_a = mx.array([N_a - NT_a], dtype=mx.uint32)
+    nb_a = (N_a - NT_a) // KP_a
+    sel_a = mx.array(rng.integers(0, nb_a, size=(NT_a, NSEL_a), dtype=np.uint32))
+    # Inject some out-of-range block IDs (>= nvis) to exercise empty-valid-tile masking!
+    sel_sparse_empty = mx.array(
+        np.where(np.arange(NSEL_a)[None, :] < 4, nb_a + 100, np.array(sel_a)).astype(np.uint32)
+    )
+    pos_dense = mx.array([32], dtype=mx.uint32)  # K.attn dense requires r <= n_sel * KPOOL + KPOOL - 1 (= 67)
+    pn_a = 64
+    pn_arr = mx.array([pn_a], dtype=mx.uint32)
+    pn_dense = mx.array([16], dtype=mx.uint32)
+    coop_ok = slim_ok = twoseg_ok = True
+    max_slim_rel = 0.0
+    for tag, kv_v in kv_variants.items():
+        for sparse_flag, sel_v, p_use, pn_i, pn_u in (
+            (True, sel_a, pos_a, pn_a, pn_arr),
+            (True, sel_sparse_empty, pos_a, pn_a, pn_arr),
+            (False, None, pos_dense, 16, pn_dense),
+        ):
+            o_coop = K.attn_many(q_a, kv_v, p_use, gate_a, sel_v, H_a, HKV_a, DH_a, KP_a, NSEL_a, fast=False)
+            o_coop_2 = K.attn_many(q_a, kv_v[pn_i:], p_use, gate_a, sel_v, H_a, HKV_a, DH_a, KP_a, NSEL_a,
+                                   kv_v[:pn_i], pn_u, fast=False)
+            # Compare against K.attn single-token kernel on token 0
+            o_ref0 = K.attn(q_a[:1], kv_v, p_use, gate_a[:1], sel_v[:1] if sparse_flag else None, H_a, HKV_a, DH_a, KP_a, NSEL_a)
+            mx.eval(o_coop, o_coop_2, o_ref0)
+            if float(mx.max(mx.abs(o_coop - o_coop_2)).item()) != 0.0:
+                twoseg_ok = False
+            if float(mx.max(mx.abs(o_coop[:1] - o_ref0)).item()) > 1e-5:
+                coop_ok = False
+            if tag != "f32":
+                o_sg = K.attn_many(q_a, kv_v, p_use, gate_a, sel_v, H_a, HKV_a, DH_a, KP_a, NSEL_a, fast=True)
+                o_sg_2 = K.attn_many(q_a, kv_v[pn_i:], p_use, gate_a, sel_v, H_a, HKV_a, DH_a, KP_a, NSEL_a,
+                                     kv_v[:pn_i], pn_u, fast=True)
+                mx.eval(o_sg, o_sg_2)
+                if not bool(mx.isfinite(o_sg).all().item()):
+                    slim_ok = False
+                if float(mx.max(mx.abs(o_sg - o_sg_2)).item()) != 0.0:
+                    twoseg_ok = False
+                rel = float((mx.sqrt(mx.sum((o_sg - o_coop) ** 2)) / mx.maximum(mx.sqrt(mx.sum(o_coop ** 2)), 1e-12)).item())
+                max_slim_rel = max(max_slim_rel, rel)
+                if rel >= 1e-3:
+                    slim_ok = False
+    # Early-token empty-tile check (pos0=0, sparse sel all >= nvis -> only tail tokens valid!) + extreme Q8 values
+    sel_all_oob = mx.full((8, NSEL_a), 9999, dtype=mx.uint32)
+    o_early = K.attn_many(q_a[:8], kv_variants["q8"], mx.array([0], dtype=mx.uint32), gate_a[:8], sel_all_oob, H_a, HKV_a, DH_a, KP_a, NSEL_a, fast=True)
+    kv_big = K.kv8(mx.full((N_a, 2, HKV_a, DH_a), 70000.0, dtype=mx.float32))
+    o_big = K.attn_many(q_a[:4], kv_big, pos_a, gate_a[:4], sel_a[:4], H_a, HKV_a, DH_a, KP_a, NSEL_a, fast=True)
+    # G=1 fallback check
+    o_g1 = K.attn_many(q_a[:2, :2, :64], kv_raw[:, :, :, :64], pos_a, gate_a[:2, :256], sel_a[:2], 2, 2, 64, KP_a, NSEL_a, fast=False)
+    mx.eval(o_early, o_big, o_g1)
+    check(coop_ok and twoseg_ok, "attn_many coop-SRAM f32 matches K.attn & two-seg bit-identical across f32/f16/q8/q4")
+    check(slim_ok and bool(mx.isfinite(o_early).all().item()) and bool(mx.isfinite(o_big).all().item()) and bool(mx.isfinite(o_g1).all().item()),
+          f"attn_many slim4sg exactness (max_rel={max_slim_rel:.2e} < 1e-3), empty-tile, extreme-clamp & G=1 fallback ok")
+
+    # 3. Single-lane ONCE_ROWS_SINGLE & ONCE_DOWN_ROWS bit-exactness at NT=3, 6, 7, 8 (bf16 & q8 shared experts)
+    E_e, F_e, D_e, kk_e = 32, 512, 512, 8
+    wg = mx.quantize(mx.array(rng.normal(scale=0.05, size=(E_e, F_e, D_e)).astype(np.float16)), group_size=32, bits=8)
+    wu = mx.quantize(mx.array(rng.normal(scale=0.05, size=(E_e, F_e, D_e)).astype(np.float16)), group_size=32, bits=8)
+    wd = mx.quantize(mx.array(rng.normal(scale=0.05, size=(E_e, D_e, F_e)).astype(np.float16)), group_size=32, bits=8)
+    wg_m, wu_m, wd_m = K.Q8M(wg[0], wg[1]), K.Q8M(wu[0], wu[1]), K.Q8M(wd[0], wd[1])
+    sh_bf_g = K.BF(mx.array(rng.normal(scale=0.05, size=(F_e, D_e)).astype(np.float32)).astype(mx.bfloat16).view(mx.uint16))
+    sh_bf_u = K.BF(mx.array(rng.normal(scale=0.05, size=(F_e, D_e)).astype(np.float32)).astype(mx.bfloat16).view(mx.uint16))
+    sh_bf_d = K.BF(mx.array(rng.normal(scale=0.05, size=(D_e, F_e)).astype(np.float32)).astype(mx.bfloat16).view(mx.uint16))
+    sh_q8_g = K.Q8M(*mx.quantize(mx.array(rng.normal(scale=0.05, size=(F_e, D_e)).astype(np.float16)), group_size=32, bits=8)[:2])
+    sh_q8_u = K.Q8M(*mx.quantize(mx.array(rng.normal(scale=0.05, size=(F_e, D_e)).astype(np.float16)), group_size=32, bits=8)[:2])
+    sh_q8_d = K.Q8M(*mx.quantize(mx.array(rng.normal(scale=0.05, size=(D_e, F_e)).astype(np.float16)), group_size=32, bits=8)[:2])
+    once_ok = True
+    for sh_tag, (sg, su, sd) in (("bf16", (sh_bf_g, sh_bf_u, sh_bf_d)), ("q8", (sh_q8_g, sh_q8_u, sh_q8_d))):
+        for nt_e in (3, 6, 7, 8):
+            xe = mx.array(rng.normal(size=(nt_e, D_e)).astype(np.float32))
+            Re = mx.array(rng.normal(size=(nt_e, 4, D_e)).astype(np.float32))
+            loe = mx.array(rng.normal(size=(nt_e, 68)).astype(np.float32))
+            shge = mx.full((nt_e,), 0.5, dtype=mx.float32)
+            # High expert overlap across rows
+            base_ids = rng.choice(E_e, size=kk_e, replace=False)
+            id_rows = [base_ids if r % 2 == 0 else rng.choice(E_e, size=kk_e, replace=False) for r in range(nt_e)]
+            eids = mx.array(np.stack(id_rows), dtype=mx.uint32)
+            ewts = mx.full((nt_e, kk_e), 1.0 / kk_e, dtype=mx.float32)
+            h_a = K.experts_gate_up(xe, eids, wg_m, wu_m, sg, su)
+            h_b = K.experts_gate_up_once(xe, eids, wg_m, wu_m, sg, su)
+            y_a = K.experts_down_combine(h_a, eids, ewts, shge, wd_m, sd, Re, loe, 64)
+            y_b = K.experts_down_combine_once(h_b, eids, ewts, shge, wd_m, sd, Re, loe, 64)
+            mx.eval(h_a, h_b, y_a, y_b)
+            if not (np.array_equal(np.array(h_a), np.array(h_b)) and np.array_equal(np.array(y_a), np.array(y_b))):
+                once_ok = False
+    check(once_ok and list(K.ONCE_ROWS_SINGLE) == list(range(3, 9)) and list(K.ONCE_DOWN_ROWS) == list(range(3, 9)),
+          "experts_*_once bit-identical for NT in {3,6,7,8} across bf16 and q8 shared experts")
+
+    # 4. Vectorized Chooser._spec_verify + draft_record_batch + pending_eval()
+    ch_b = Chooser(Sampling(0.8, 0.95, 16, 0.0), seed=None, top=4)
+    # 4a. p == q -> 100% acceptance across k=7 slots via draft_record_batch
+    V_s = 64
+    lg_rows = mx.array(rng.normal(scale=1.5, size=(8, V_s)).astype(np.float32))
+    from qwen4.server import _filtered_dist
+    p_ids, p_p, _ = _filtered_dist(lg_rows, ch_b.sampling)
+    mx.eval(p_ids, p_p)
+    p_ids_np, p_p_np = np.array(p_ids[:7]), np.array(p_p[:7])
+    d_toks = [int(p_ids_np[i, 0]) for i in range(7)]
+    q_ds = [float(p_p_np[i, 0]) for i in range(7)]
+    ch_b.draft_reset()
+    ch_b.draft_record_batch(d_toks, q_ds, p_ids_np, p_p_np)
+    check(isinstance(ch_b._spec_q, _SpecBatch) and len(ch_b.draft_arrays()) == 4,
+          "draft_record_batch stores packed 4-array _SpecBatch")
+    picks_b = ch_b(lg_rows)
+    pend = ch_b.pending_eval()
+    check(len(pend) == 4, f"Chooser.pending_eval() exposes 4 lazy stats arrays when top=4 (got {len(pend)})")
+    mx.eval(picks_b, *pend)
+    check(picks_b.tolist()[:7] == d_toks and len(ch_b._keys) == 9,
+          f"vectorized _spec_verify accepts 7/7 when p==q & keeps len(_keys)==k+2 ({len(ch_b._keys)})")
+    rows_stats = ch_b.rows(3)
+    check(rows_stats is not None and len(rows_stats) == 3 and len(rows_stats[0][2]) == 4,
+          "Chooser.rows() returns pre-evaluated logprobs cleanly")
+    # 4b. Edge cases: dense p (top_k=0), V_d < V, p_d==0, q_d==0, duplicate q_ids, k=0 fallback
+    ch_edge = Chooser(Sampling(1.0, 1.0, 0, 0.0), seed=None, top=0)
+    ch_edge.draft_reset()
+    dup_ids = np.array([[5, 5, 6, 7], [1, 2, 3, 4], [10, 11, 12, 13]], dtype=np.uint32)
+    dup_p = np.array([[0.3, 0.3, 0.2, 0.2], [0.0, 0.5, 0.25, 0.25], [0.4, 0.3, 0.2, 0.1]], dtype=np.float32)
+    ch_edge.draft_record_batch([5, 1, 60], [0.6, 0.0, 0.0], dup_ids, dup_p)
+    lg_edge = mx.array(rng.normal(size=(4, V_s)).astype(np.float32))
+    # Force token 60 to have p=0 via -inf logit
+    lg_edge_np = np.array(lg_edge)
+    lg_edge_np[2, 60] = -1e9
+    p_edge = ch_edge(mx.array(lg_edge_np))
+    pend0 = ch_edge.pending_eval()
+    mx.eval(p_edge, *pend0)
+    check(len(pend0) == 2 and int(p_edge[2]) != 60 and ch_edge.rows(2) is not None,
+          f"vectorized _spec_verify handles dense-p, duplicate q_ids, q_d=0, p_d=0, top=0 (p_edge[2]={int(p_edge[2])})")
+    # k=0 fallback
+    ch_edge.draft_reset()
+    ch_edge.draft_record_batch([], [], np.zeros((0, 4), np.uint32), np.zeros((0, 4), np.float32))
+    p_k0 = ch_edge(lg_edge[:1])
+    mx.eval(p_k0)
+    check(p_k0.shape == (1,), "draft_record_batch(k=0) falls through to normal sampling")
+
+    # 5. Buffered & Batched DFlashRunner (buffer + extend_many across q8=True & q8=False, wrap, CoW, store, advance)
+    W = 16
+    for q8_flag in (True, False):
+        D_t, runner_t, rng_t = _tiny_dflash_and_runner(window=W, q8=q8_flag, vocab=128)
+        F_seq = mx.array(rng_t.normal(scale=0.5, size=(W + 13, D_t.d)).astype(np.float32))
+        # Direct extend reference vs step-by-step buffer + batched extend_many (with mixed lengths [1, 5, 0, W+7] + wrap!)
+        lens = [1, 5, 0, W + 7]
+        ref_sts = [runner_t.new_state() for _ in lens]
+        buf_sts = [runner_t.new_state() for _ in lens]
+        for rs, bs, n_tok in zip(ref_sts, buf_sts, lens):
+            if n_tok:
+                runner_t.extend(rs, F_seq[:n_tok], lazy=False)
+                # Buffer in irregular chunks (1, 2, 3...) to exercise concatenation, wrap, and buf_max
+                c_pos = 0
+                step_sz = 1
+                while c_pos < n_tok:
+                    take = min(step_sz, n_tok - c_pos)
+                    runner_t.buffer(bs, F_seq[c_pos : c_pos + take])
+                    c_pos += take
+                    step_sz = (step_sz % 3) + 1
+        # Include duplicate reference in extend_many to test deduplication
+        runner_t.extend_many([buf_sts[0], buf_sts[1], buf_sts[0], buf_sts[2], buf_sts[3]], mode="sync")
+        max_ctx_diff = max(
+            float(mx.max(mx.abs(a.astype(mx.float32) - b.astype(mx.float32))).item())
+            for bs, rs in zip(buf_sts, ref_sts)
+            for a, b in zip(bs.ctx, rs.ctx)
+        )
+        tol = 1e-4 if q8_flag else 0.0  # MLX Q8 switches QMV (M=1) -> QMM (batched): ~1 ULP in f16 (~2e-6)
+        match_all = (
+            max_ctx_diff <= tol
+            and all(bs.n == rs.n and bs.buf_n == 0 and bs.pending == 0 for bs, rs in zip(buf_sts, ref_sts))
+        )
+        # Also verify draft_many auto-flushes buffered taps identically
+        _ = runner_t.draft_many([ref_sts[0], ref_sts[1], ref_sts[3]], [4, 7, 11], [3, 2, 3])
+        # Buffer 2 more tokens onto buf_sts and ref_sts
+        for idx_l in (0, 1, 3):
+            runner_t.extend(ref_sts[idx_l], F_seq[lens[idx_l] : lens[idx_l] + 2], lazy=False)
+            runner_t.buffer(buf_sts[idx_l], F_seq[lens[idx_l] : lens[idx_l] + 2])
+        d_ref2 = runner_t.draft_many([ref_sts[0], ref_sts[1], ref_sts[3]], [4, 7, 11], [3, 2, 3])
+        d_buf2 = runner_t.draft_many([buf_sts[0], buf_sts[1], buf_sts[3]], [4, 7, 11], [3, 2, 3])
+        check(match_all and d_ref2 == d_buf2,
+              f"DFlashRunner buffer + extend_many(B=4, wrap, dedup) exact for q8={q8_flag} (max_diff={max_ctx_diff:.2e})")
+
+        # CoW fork protection + store.save on buffered state + extend() after buffer() (skipped=0 and skipped>0)
+        if q8_flag:
+            base_s = runner_t.new_state()
+            runner_t.buffer(base_s, F_seq[:6])
+            runner_t.eval_state(base_s)
+            snap_ctx = base_s.ctx
+            snap_before = [np.array(a).copy() for a in snap_ctx]
+            fork_s = dflash.DFlashState(base_s.ctx, base_s.n, 0)
+            runner_t.buffer(fork_s, F_seq[6:10])
+            runner_t.extend_many([fork_s], mode="async")
+            runner_t.eval_state(fork_s)
+            cow_ok = all(np.array_equal(np.array(a), b) for a, b in zip(snap_ctx, snap_before))
+            check(cow_ok and fork_s.n == 10, "extend_many(mode='async') preserves CoW snapshot immutability")
+
+            # Sole-owner memory flatness across 40 buffered + flushed cycles (warm N=4 compile first)
+            solo = runner_t.new_state()
+            runner_t.buffer(solo, F_seq[:4])
+            runner_t.extend_many([solo], mode="sync")
+            mx.clear_cache()
+            mem0 = mx.get_active_memory()
+            for it in range(40):
+                runner_t.buffer(solo, F_seq[(it % W) : (it % W) + 1])
+                if (it + 1) % 4 == 0:
+                    runner_t.extend_many([solo], mode="sync")
+            mx.clear_cache()
+            mem1 = mx.get_active_memory()
+            check(mem1 <= mem0 + 4096, f"extend_many sole-owner memory flat over 40 cycles ({mem0} -> {mem1})")
+
+            # store.save flushes un-flushed buf cleanly via eval_state
+            st_df = _tiny_stepper(mx.float16, with_mtp=False)
+            st_df.dflash = runner_t
+            s_buf = step.Session(st_df)
+            st_df.model.ensure_room(s_buf.cache, 9)
+            s_buf.cache.pos = 9
+            s_buf.cache.tokens = list(range(9))
+            s_buf.dflash = runner_t.new_state()
+            runner_t.buffer(s_buf.dflash, F_seq[:9])
+            check(s_buf.nbytes() > 0 and s_buf.dflash.buf_n == 9, "Session.nbytes counts buffered taps")
+            with tempfile.TemporaryDirectory() as td:
+                p_b = Path(td) / "buffered.qwen4"
+                store.save(s_buf, p_b)
+                ld_b = store.load(st_df, p_b)
+                check(s_buf.dflash.buf_n == 0 and ld_b.session.dflash.n == 9
+                      and all(np.array_equal(np.array(a), np.array(b)) for a, b in zip(ld_b.session.dflash.ctx, s_buf.dflash.ctx)),
+                      "store.save flushes buffered DFlashState and round-trips bit-identically")
+
+            # extend() after buffer() with skipped==0 and skipped>0
+            s_ex0, s_ex1 = runner_t.new_state(), runner_t.new_state()
+            runner_t.buffer(s_ex0, F_seq[:4])
+            runner_t.extend(s_ex0, F_seq[4:9], skipped=0, lazy=False)
+            runner_t.extend(s_ex1, F_seq[:9], skipped=0, lazy=False)
+            s_sk0, s_sk1 = runner_t.new_state(), runner_t.new_state()
+            runner_t.buffer(s_sk0, F_seq[:4])
+            runner_t.extend(s_sk0, F_seq[7:11], skipped=3, lazy=False)
+            runner_t.extend(s_sk1, F_seq[:4], lazy=False)
+            runner_t.extend(s_sk1, F_seq[7:11], skipped=3, lazy=False)
+            check(s_ex0.n == 9 and s_ex0.buf_n == 0
+                  and all(np.array_equal(np.array(a), np.array(b)) for a, b in zip(s_ex0.ctx, s_ex1.ctx))
+                  and s_sk0.n == 11 and s_sk0.buf_n == 0
+                  and all(np.array_equal(np.array(a), np.array(b)) for a, b in zip(s_sk0.ctx, s_sk1.ctx)),
+                  "extend() after buffer() matches reference for skipped==0 and skipped>0")
+
+            # step.advance() async-flushes when B=4 (draft=False) hits buf_flush
+            flush_calls = []
+            orig_em = runner_t.extend_many
+            orig_vm = step.verify_many
+            try:
+                def spy_em(states, mode="lazy"):
+                    flush_calls.append((len(states), mode))
+                    return orig_em(states, mode=mode)
+
+                runner_t.extend_many = spy_em
+                step.verify_many = lambda sessions, tokens, choose: (None, [1] * sum(len(t) for t in tokens))
+                fake_m = SimpleNamespace(ple_rows_after=lambda toks, add: [], ple_hint=lambda rows: None)
+                lanes4 = []
+                for _ in range(4):
+                    df_st = runner_t.new_state()
+                    fs = SimpleNamespace(
+                        model=fake_m,
+                        cache=SimpleNamespace(tokens=[]),
+                        stepper=SimpleNamespace(dflash=runner_t),
+                        dflash=df_st,
+                        accept=lambda a, st=df_st: runner_t.buffer(st, F_seq[:a]),
+                    )
+                    ln = step.Lane(fs, lambda lg: None, n_draft=7)
+                    ln.t = 3
+                    lanes4.append(ln)
+                for _ in range(runner_t.buf_flush):
+                    step.advance(lanes4, draft=False)
+                check(flush_calls == [(4, "async")] and all(ln.sess.dflash.buf_n == 0 for ln in lanes4),
+                      f"step.advance(B=4, draft=False) defers then batch-flushes via async_eval at buf_flush ({flush_calls})")
+            finally:
+                runner_t.extend_many = orig_em
+                step.verify_many = orig_vm
+
+            # Critic regressions:
+            # 1. kv4_floats(dtype=mx.float16) stays finite when block span (hi - lo) > 65504 (e.g. [-40000, +40000])
+            wide_vec = mx.array(np.linspace(-40000.0, 40000.0, 256, dtype=np.float32).reshape(1, 1, 256))
+            wide_q4 = K.kv4(wide_vec)
+            wide_f16 = K.kv4_floats(wide_q4, 256, dtype=mx.float16)
+            mx.eval(wide_f16)
+            check(bool(mx.isfinite(wide_f16).all().item()), "kv4_floats(mx.float16) stays finite when block span > 65504")
+
+            # 2. attn_many compiles and runs when sel.nbytes <= 64 (MLX constant address space) across all 3 tiers
+            sel_tiny = mx.array([[0, 1, 2, 3]], dtype=mx.uint32)  # 16 bytes <= 64
+            o_tiny_sg = K.attn_many(q_a[:1], kv_variants["q8"], pos_a, gate_a[:1], sel_tiny, H_a, HKV_a, DH_a, KP_a, 4, fast=True)
+            o_tiny_cp = K.attn_many(q_a[:1], kv_variants["q8"], pos_a, gate_a[:1], sel_tiny, H_a, HKV_a, DH_a, KP_a, 4, fast=False)
+            o_tiny_g1 = K.attn_many(q_a[:1, :2, :64], kv_raw[:, :, :, :64], pos_a, gate_a[:1, :256], sel_tiny, 2, 2, 64, KP_a, 4, fast=False)
+            mx.eval(o_tiny_sg, o_tiny_cp, o_tiny_g1)
+            check(bool(mx.isfinite(o_tiny_sg).all().item()) and bool(mx.isfinite(o_tiny_cp).all().item()) and bool(mx.isfinite(o_tiny_g1).all().item()),
+                  "attn_many compiles & runs cleanly when sel.nbytes <= 64 across slim4sg, coop-SRAM, and G=1 fallback")
+
+            # 3. extend(..., lazy=False) with buf_n > 0, F.shape[0] == 0, skipped > 0 evaluates state & clears pending
+            s_empty = runner_t.new_state()
+            runner_t.buffer(s_empty, F_seq[:3])
+            runner_t.extend(s_empty, mx.zeros((0, D_t.d), dtype=mx.float32), skipped=2, lazy=False)
+            check(s_empty.n == 5 and s_empty.buf_n == 0 and s_empty.pending == 0,
+                  f"extend(F=[], skipped>0, lazy=False) after buffer() flushes & clears pending (n={s_empty.n}, pending={s_empty.pending})")
+        runner_t.close()
+
+
 def main() -> None:
     test_read_only_head()
     test_attn_prep_all_offsets()
@@ -1268,6 +1675,7 @@ def main() -> None:
     test_wave2_critic_regressions()
     test_wave3_gguf_and_dflash()
     test_wave4_dflash_v2_and_vision()
+    test_wave5_high_roi()
     print("FAILED: " + ", ".join(FAILS) if FAILS else "all ok")
     sys.exit(1 if FAILS else 0)
 

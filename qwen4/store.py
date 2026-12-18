@@ -37,9 +37,9 @@ from .model import AttnState, LinState, empty
 
 FORMAT = "qwen4-session"
 VERSION = 1
-_DT = {mx.float32: ("F32", np.float32), mx.float16: ("F16", np.float16), mx.uint32: ("U32", np.uint32), mx.int32: ("I32", np.int32), mx.int8: ("I8", np.int8)}
+_DT = {mx.float32: ("F32", np.float32), mx.float16: ("F16", np.float16), mx.uint32: ("U32", np.uint32), mx.int32: ("I32", np.int32), mx.int8: ("I8", np.int8), mx.uint8: ("U8", np.uint8)}
 _MX = {name: dt for dt, (name, _) in _DT.items()}
-_KV = {"float16": mx.float16, "float32": mx.float32, "int8": mx.int8}
+_KV = {"float16": mx.float16, "float32": mx.float32, "int8": mx.int8, "uint8": mx.uint8}
 CHUNK = 64 << 20  # bytes per read in `load`, several at once: ~2.8x one buffered read where the file is cached
 
 
@@ -236,7 +236,8 @@ def check(stepper, info: dict) -> None:
         raise ValueError("saved from another model")
     if info.get("dense", "bf16") != _dense(model):  # files from before this key: every server held BF16 matrices then
         raise ValueError(f"saved with {info.get('dense', 'bf16')} dense matrices")
-    if _KV[info["kv_dtype"]] != stepper.kv_dtype and stepper.kv_dtype != mx.int8:  # the 8-bit cache takes a float one in (`load`)
+    file_kv = _KV.get(info["kv_dtype"])
+    if file_kv is None or (file_kv != stepper.kv_dtype and not (file_kv in (mx.float16, mx.float32) and stepper.kv_dtype in (mx.int8, mx.uint8))):
         raise ValueError(f"saved with a {info['kv_dtype']} key/value cache")
     df = getattr(stepper, "dflash", None)
     want_mtp = model.mtp is not None and df is None
@@ -275,8 +276,11 @@ def load(stepper, path) -> Loaded:
             _fill(f.fileno(), pending)
             pending.clear()
 
-        def kv_form(a):  # a float cache's rows into this stepper's 8-bit form, a part at a time
-            parts = [K.kv8(a[s : s + 65536]) for s in range(0, a.shape[0], 65536)]
+        def kv_form(a):  # a float cache's rows into this stepper's 8-bit or 4-bit form, a part at a time
+            fn = K.kv4 if stepper.kv_dtype == mx.uint8 else K.kv8
+            if a.shape[0] == 0:
+                return mx.zeros((0, *a.shape[1:-1], K.kv_width(a.shape[-1], stepper.kv_dtype)), dtype=stepper.kv_dtype)
+            parts = [fn(a[s : s + 65536]) for s in range(0, a.shape[0], 65536)]
             mx.eval(parts)
             return parts[0] if len(parts) == 1 else mx.concatenate(parts)
 

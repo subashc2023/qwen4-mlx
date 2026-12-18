@@ -196,14 +196,15 @@ class Stepper:
         o = K.attn(q, kv, pos, proj, sel, c.n_head, c.n_kv_head, c.head_dim, c.kpool, self.n_sel, pref_kv, pref_n)
         return o, [kv, tail_out, pooled]
 
-    def _ffn(self, L, R, rb=None):
+    def _ffn(self, L, R, rb=None, single: bool = False):
         c = self.cfg
         y, lo = self._mix(R, L["hc_ffn"])
         lg = K.matvec(L["router"], y)
         eid, wts, shg = K.route(lg if rb is None else lg + rb, c.n_expert_used)
-        once = y.shape[0] in K.ONCE_ROWS  # rows that pick the same expert read it once (bit-identical)
-        h = (K.experts_gate_up_once if once else K.experts_gate_up)(y, eid, L["gate"], L["up"], L["sh_gate"], L["sh_up"])
-        return (K.experts_down_combine_once if once else K.experts_down_combine)(h, eid, wts, shg, L["down"], L["sh_down"], R, lo, c.hc_rank)
+        once_gu = y.shape[0] in (K.ONCE_ROWS_SINGLE if single else K.ONCE_ROWS)  # bit-identical expert deduplication
+        once_dn = y.shape[0] in K.ONCE_DOWN_ROWS
+        h = (K.experts_gate_up_once if once_gu else K.experts_gate_up)(y, eid, L["gate"], L["up"], L["sh_gate"], L["sh_up"])
+        return (K.experts_down_combine_once if once_dn else K.experts_down_combine)(h, eid, wts, shg, L["down"], L["sh_down"], R, lo, c.hc_rank)
 
     def set_draft_vocab(self, n: int | None) -> None:
         """Let the MTP drafter guess only among token ids below n (None or 0: all of them; default DRAFT_VOCAB). Its
@@ -273,7 +274,7 @@ class Stepper:
                 for b in range(B):
                     att[b][ai] = new[b]
                 ai += 1
-            R = self._ffn(L, R, None if rb is None else rb[i])
+            R = self._ffn(L, R, None if rb is None else rb[i], single=(B == 1))
             if sv is not None:
                 R = R + sv[i]
         return self._head(R, self.sw.out_hc), R, [[ple[b], lin[b], att[b]] for b in range(B)], [mx.concatenate(tapped, axis=-1)] if tapped else []
@@ -293,7 +294,7 @@ class Stepper:
         R = K.matvec([M["eh_proj"]], inp).reshape(N, c.hc, c.d)
         R, sts = self._attn(M, R, sts, pos, shift, pref_n, nts, sparse, rope_off=1)
         sts = [[kv, tail_out[-1], pooled] for kv, tail_out, pooled in sts]
-        R = self._ffn(M, R)
+        R = self._ffn(M, R, single=(len(nts) == 1))
         if len(nts) == 1:
             last = R[-1:]
         else:
@@ -421,7 +422,7 @@ class Session:
         """Bytes of the arrays this session holds (shared ones counted in full)."""
         arrs = [self.cache.ple_hist, self.cache.mtp_kidx_tail] + list(self.cache.kidx_tail) + list(self.cache.mtp_hs)
         if self.dflash is not None:
-            arrs += list(self.dflash.ctx)
+            arrs += list(self.dflash.ctx) + list(self.dflash.buf)
         for st in self.cache.layers + ([self.cache.mtp] if self.cache.mtp is not None else []):
             arrs += [a for a in vars(st).values() if isinstance(a, mx.array)]
         seen, n = set(), 0
@@ -511,6 +512,8 @@ class Session:
                     if df_before is not None:
                         self.dflash.ctx, self.dflash.n = df_before
                         self.dflash.pending = 0
+                        self.dflash.buf = ()
+                        self.dflash.buf_n = 0
                     self.stepper.x16_overflows += 1
                     tap_at = {k + 1: None for k in self.stepper.taps} if self.dflash is not None else None
                     logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows, tap_at=tap_at)
@@ -587,7 +590,7 @@ class Session:
         if self.cache.mtp is not None:
             self.cache.mtp_hs.append(self.last_residual[:a])
         if self.dflash is not None and self.last_taps is not None:
-            self.stepper.dflash.extend(self.dflash, self.last_taps[:a], lazy=True)
+            self.stepper.dflash.buffer(self.dflash, self.last_taps[:a])
             self.last_taps = None
 
     def step(self, tokens: list[int]) -> mx.array:
@@ -710,11 +713,16 @@ def verify_many(sessions: list[Session], tokens: list[list[int]], choose: list |
     out = [None] * B
     for k_i, b in enumerate(order):
         out[b] = s_out[k_i]
-    picks = None
+    picks, extra_eval = None, []
     if choose is not None:
         ps = [ch(lg) for ch, lg in zip(choose, out)]
         picks = ps[0] if len(ps) == 1 else mx.concatenate(ps)
-    mx.eval(logits, R, new, F, *([picks] if picks is not None else []))
+        for ch in choose:
+            if hasattr(ch, "pending_eval"):
+                extra_eval.extend(ch.pending_eval())
+    if F and stepper.dflash is not None and stepper.dflash.D.q8:
+        F = [F[0].astype(mx.float16)]
+    mx.eval(logits, R, new, F, *([picks] if picks is not None else []), *extra_eval)
     for s, span, nw in zip(s_sessions, spans, new):
         att = iter(nw[2])  # the attention buffers go back at once: other sessions may stand on them
         tails = []
@@ -795,7 +803,11 @@ class Lane:
 
     def start(self, logits: mx.array) -> int:
         """Choose the first token from the logits [vocab] after the prompt."""
-        self.t = int(self.choose(logits[None]).tolist()[0])
+        p = self.choose(logits[None])
+        extra = self.choose.pending_eval() if hasattr(self.choose, "pending_eval") else ()
+        if extra:
+            mx.eval(p, *extra)
+        self.t = int(p.tolist()[0])
         return self.t
 
 
@@ -858,6 +870,10 @@ def advance(lanes: list[Lane], stop_ids=(), draft: bool = True) -> list[list[int
         ln.passes += 1
         ln.t = ys[a]
         out.append(d[:a] + [ys[a]])
+    if lanes and lanes[0].sess.dflash is not None:
+        runner = lanes[0].sess.stepper.dflash
+        if hasattr(runner, "extend_many") and any(getattr(ln.sess.dflash, "buf_n", 0) >= runner.buf_flush for ln in lanes):
+            runner.extend_many([ln.sess.dflash for ln in lanes], mode="async")
     return out
 
 

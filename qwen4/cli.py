@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 DEFAULT_GGUF_DIR = Path.home() / "models" / "qwen4" / "gguf" / "UD-Q8_K_XL"
-KV = ("f16", "f32", "q8")  # --kv
+KV = ("f16", "f32", "q8", "q4")  # --kv
 DEFAULT_MTP_DIR = Path.home() / "models" / "qwen4" / "gguf" / "MTP"
 DEFAULT_MMPROJ_DIR = Path.home() / "models" / "qwen4" / "gguf" / "mmproj"
 
@@ -21,7 +21,7 @@ def kv_dtype(name: str):
     """The key/value cache's dtype for a --kv name (`Stepper(kv_dtype=)`)."""
     import mlx.core as mx
 
-    return {"f16": mx.float16, "f32": mx.float32, "q8": mx.int8}[name]
+    return {"f16": mx.float16, "f32": mx.float32, "q8": mx.int8, "q4": mx.uint8}[name]
 
 
 def engram_arg(args):
@@ -54,10 +54,10 @@ def _common(p: argparse.ArgumentParser) -> None:
                         "--no-q8 for the checkpoint's own BF16")
     p.add_argument("--fast-read", action=argparse.BooleanOptionalAction, default=False,
                    help="read prompts with reduced-precision matrix products (float16 inputs to the 8-bit ones, TF32 for the rest, "
-                        "and float16 attention up to 24k of context): about 2.3x faster reading, the same generation speed, answers "
+                        "and tiled float16 attention): about 2.5-3x faster reading, the same generation speed, answers "
                         "slightly further from the exact pass (KL mean 3-4e-3 against 2e-3; Q8_0 itself costs ~1e-2)")
-    p.add_argument("--kv", choices=KV, default="f16", help="the attention key/value cache: f16 (default, as llama.cpp), f32 (exact) or "
-                   "q8 (8 bits an element: about half of f16's memory, for long conversations and more kept sessions)")
+    p.add_argument("--kv", choices=KV, default="f16", help="the attention key/value cache: f16 (default, as llama.cpp), f32 (exact), "
+                   "q8 (8 bits an element: about half of f16's memory), or q4 (4-bit affine: ~41%% less memory than q8 for long contexts)")
     p.add_argument("--engram", default="auto",
                    help="the file of the n-gram table (default: the BF16 table in the engram/ folder beside the GGUF's, "
                         "*engram-BF16*.gguf*, read from disk like the GGUF's own, so at no cost in memory or speed; "

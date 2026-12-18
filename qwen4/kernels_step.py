@@ -35,27 +35,34 @@ inline float sigm(float x) { return 1.0f / (1.0f + metal::exp(-x)); }
 inline float4 ld4(const device float* p) { return *(const device float4*)p; }
 """
 
+_SG_HEADER = "#include <metal_simdgroup_matrix>\n" + _HEADER
+
 _F32 = mx.float32
 _KERNELS: dict = {}
 
 
-def _kernel(key, inputs, outputs, source):
+def _kernel(key, inputs, outputs, source, header: str = _HEADER):
     k = _KERNELS.get(key)
     if k is None:
         name = re.sub(r"\W+", "_", "qwen4_" + "_".join(str(p) for p in key)).strip("_")
-        k = _KERNELS[key] = mx.fast.metal_kernel(name=name, input_names=inputs, output_names=outputs, source=source, header=_HEADER)
+        k = _KERNELS[key] = mx.fast.metal_kernel(name=name, input_names=inputs, output_names=outputs, source=source, header=header)
     return k
 
 
-# --------------------------------------------------------------------------- the 8-bit key/value cache
+# --------------------------------------------------------------------------- the 8-bit and 4-bit key/value caches
 
 KV8_BLOCK = 32  # elements under one scale (GGML's Q8_0 block); the kernels' lanes rely on 32
+KV4_BLOCK = 32  # elements under one (scale, min) pair (affine 4-bit unsigned)
 
 
 def kv_width(DH: int, kv_dtype) -> int:
-    """The last axis of a key/value buffer: DH floats, or (int8) DH codes followed by the float16 scale of each
-    KV8_BLOCK of them, two bytes a scale."""
-    return DH + 2 * (DH // KV8_BLOCK) if kv_dtype == mx.int8 else DH
+    """The last axis of a key/value buffer: DH floats, (int8) DH codes + f16 scale per 32, or (uint8) DH/2
+    packed 4-bit nibbles + f16 scale and f16 min per 32."""
+    if kv_dtype == mx.int8:
+        return DH + 2 * (DH // KV8_BLOCK)
+    if kv_dtype == mx.uint8:
+        return DH // 2 + 4 * (DH // KV4_BLOCK)
+    return DH
 
 
 def kv8(x: mx.array) -> mx.array:
@@ -75,6 +82,38 @@ def kv8_floats(q: mx.array, DH: int, dtype=mx.float32) -> mx.array:
     lead = q.shape[:-1]
     s = mx.contiguous(q[..., DH:]).view(mx.float16).astype(dtype)
     return (q[..., :DH].astype(dtype).reshape(*lead, DH // KV8_BLOCK, KV8_BLOCK) * s[..., None]).reshape(*lead, DH)
+
+
+def kv4(x: mx.array) -> mx.array:
+    """Vectors [..., DH] in the 4-bit affine form [..., kv_width] (uint8): per block of 32, byte 16*m+i holds
+    q(32*m+i) | (q(32*m+i+16) << 4), followed by DH//32 f16 scales and DH//32 f16 mins (`attn_prep` bit-exact)."""
+    *lead, DH = x.shape
+    md = DH // KV4_BLOCK
+    b = x.astype(mx.float32).reshape(*lead, md, KV4_BLOCK)
+    lo = b.min(axis=-1, keepdims=True)
+    hi = b.max(axis=-1, keepdims=True)
+    hm = mx.clip(lo, -65504.0, 65504.0).astype(mx.float16)
+    hs = mx.minimum(mx.maximum(hi - lo, 0.0) / 15.0, 65504.0).astype(mx.float16)
+    mf, sf = hm.astype(mx.float32), hs.astype(mx.float32)
+    inv = mx.where(sf > 0, 1.0 / mx.maximum(sf, 1e-30), 0.0)
+    codes = mx.clip(mx.round((b - mf) * inv), 0, 15).astype(mx.uint8)
+    packed = (codes[..., :16] | (codes[..., 16:] << 4)).reshape(*lead, DH // 2)
+    s_bytes = mx.contiguous(hs.reshape(*lead, md)).view(mx.uint8)
+    m_bytes = mx.contiguous(hm.reshape(*lead, md)).view(mx.uint8)
+    return mx.concatenate([packed, s_bytes, m_bytes], axis=-1)
+
+
+def kv4_floats(q: mx.array, DH: int, dtype=mx.float32) -> mx.array:
+    """The vectors [..., DH] a 4-bit buffer [..., kv_width] (uint8) holds."""
+    lead = q.shape[:-1]
+    md = DH // KV4_BLOCK
+    half_d = DH // 2
+    packed = q[..., :half_d].reshape(*lead, md, 16)
+    vals = mx.concatenate([(packed & 0x0F).astype(mx.float32), (packed >> 4).astype(mx.float32)], axis=-1)
+    s = mx.contiguous(q[..., half_d : half_d + 2 * md]).view(mx.float16).astype(mx.float32)
+    m = mx.contiguous(q[..., half_d + 2 * md :]).view(mx.float16).astype(mx.float32)
+    out = (vals * s[..., None] + m[..., None]).reshape(*lead, DH)
+    return mx.clip(out, -65504.0, 65504.0).astype(mx.float16) if dtype == mx.float16 else out.astype(dtype)
 
 
 def _kv_rows(kv: mx.array, HKV: int, DH: int, two_seg: bool = False) -> tuple[str, str, str, str]:
@@ -97,6 +136,30 @@ def _kv_rows(kv: mx.array, HKV: int, DH: int, two_seg: bool = False) -> tuple[st
             const device half* ks = (const device half*)(kr + {DH});
             const device half* vs = (const device half*)(vr + {DH});"""
         return "q8", decl, "float(ks[m]) * float(kr[lane + 32 * m])", "float(vs[m]) * float(vr[lane + 32 * m])"
+    if kv.dtype == mx.uint8:
+        VS = kv_width(DH, mx.uint8)
+        HD = DH // 2
+        MS = 2 * (DH // KV4_BLOCK)
+        if two_seg:
+            decl = f"""bool in_p = row < pn;
+            size_t ridx = in_p ? size_t(row) : size_t(row - pn);
+            const device uchar* base_kv = (const device uchar*)(in_p ? pref_kv : kv);
+            const device uchar* kr = base_kv + ((ridx * 2 + 0) * {HKV} + g) * {VS};
+            const device uchar* vr = base_kv + ((ridx * 2 + 1) * {HKV} + g) * {VS};
+            const device half* ks = (const device half*)(kr + {HD});
+            const device half* km = (const device half*)(kr + {HD + MS});
+            const device half* vs = (const device half*)(vr + {HD});
+            const device half* vm = (const device half*)(vr + {HD + MS});"""
+        else:
+            decl = f"""const device uchar* kr = (const device uchar*)kv + ((size_t(row) * 2 + 0) * {HKV} + g) * {VS};
+            const device uchar* vr = (const device uchar*)kv + ((size_t(row) * 2 + 1) * {HKV} + g) * {VS};
+            const device half* ks = (const device half*)(kr + {HD});
+            const device half* km = (const device half*)(kr + {HD + MS});
+            const device half* vs = (const device half*)(vr + {HD});
+            const device half* vm = (const device half*)(vr + {HD + MS});"""
+        k_expr = "float(ks[m]) * float((lane < 16u) ? (kr[16 * m + lane] & 0x0Fu) : (kr[16 * m + (lane - 16u)] >> 4u)) + float(km[m])"
+        v_expr = "float(vs[m]) * float((lane < 16u) ? (vr[16 * m + lane] & 0x0Fu) : (vr[16 * m + (lane - 16u)] >> 4u)) + float(vm[m])"
+        return "q4", decl, k_expr, v_expr
     t = "half" if kv.dtype == mx.float16 else "float"
     if two_seg:
         decl = f"""bool in_p = row < pn;
@@ -636,7 +699,9 @@ def experts_down_combine(h: mx.array, ids: mx.array, wts: mx.array, shg: mx.arra
                 output_shapes=[R.shape], output_dtypes=[_F32])[0]
 
 
-ONCE_ROWS = range(3, 6)  # rows a pass for which _once beats the plain expert kernels (measured: slower at 1, 2 and 9)
+ONCE_ROWS = range(3, 6)  # multi-lane gate_up_once (regresses at 6..8 due to ~88% unique experts across lanes)
+ONCE_ROWS_SINGLE = range(3, 9)  # single-lane gate_up_once (3..8: consecutive drafts share ~30-45% experts, saves ~1.8-2.4 ms)
+ONCE_DOWN_ROWS = range(3, 9)  # down_combine_once (3..8: L2 adjacency wins for both single- and multi-lane)
 
 
 def experts_gate_up_once(x: mx.array, ids: mx.array, gate: Q8M, up: Q8M, sh_gate: BF, sh_up: BF) -> mx.array:
@@ -815,9 +880,8 @@ def attn_prep(proj: mx.array, tail: mx.array, pos: mx.array, shift: mx.array, in
 
     def store(part: int) -> str:  # v[m] (element lane + 32 * m of the vector) into the new rows
         at = f"((k * 2 + {part}) * {HKV} + g) * {VS}"
-        if kv_dtype != mx.int8:
-            return f"for (uint m = 0; m < {MD}; ++m) kv[{at} + lane + 32 * m] = v[m];"
-        return f"""device char* dst = (device char*)kv + {at};
+        if kv_dtype == mx.int8:
+            return f"""device char* dst = (device char*)kv + {at};
             for (uint m = 0; m < {MD}; ++m) {{
                 half hs = half(metal::min(simd_max(metal::abs(v[m])) / 127.0f, 65504.0f));
                 float s = float(hs);
@@ -825,6 +889,26 @@ def attn_prep(proj: mx.array, tail: mx.array, pos: mx.array, shift: mx.array, in
                 dst[lane + 32 * m] = char(metal::clamp(int(metal::rint(v[m] * inv)), -127, 127));
                 if (lane == 0) *((device half*)(dst + {DH} + 2 * m)) = hs;
             }}"""
+        if kv_dtype == mx.uint8:
+            HD = DH // 2
+            MS = 2 * MD
+            return f"""device uchar* dst = (device uchar*)kv + {at};
+            for (uint m = 0; m < {MD}; ++m) {{
+                float lo = simd_min(v[m]);
+                float hi = simd_max(v[m]);
+                half hm = half(metal::clamp(lo, -65504.0f, 65504.0f));
+                half hs = half(metal::min(metal::max(hi - lo, 0.0f) / 15.0f, 65504.0f));
+                float mf = float(hm), sf = float(hs);
+                float inv = sf > 0.0f ? 1.0f / sf : 0.0f;
+                uint q4 = uint(metal::clamp(int(metal::rint((v[m] - mf) * inv)), 0, 15));
+                uint hi4 = simd_shuffle_down(q4, 16);
+                if (lane < 16) dst[16 * m + lane] = uchar(q4 | (hi4 << 4));
+                if (lane == 0) {{
+                    *((device half*)(dst + {HD} + 2 * m)) = hs;
+                    *((device half*)(dst + {HD + MS} + 2 * m)) = hm;
+                }}
+            }}"""
+        return f"for (uint m = 0; m < {MD}; ++m) kv[{at} + lane + 32 * m] = v[m];"
     src = f"""
     uint lane = thread_position_in_grid.x;
     uint vi = thread_position_in_grid.y;
@@ -1036,11 +1120,14 @@ def attn(q: mx.array, kv: mx.array, pos: mx.array, proj: mx.array, sel: mx.array
 
 
 def attn_many(q: mx.array, kv: mx.array, pos: mx.array, gate_src: mx.array, sel: mx.array | None, H: int, HKV: int, DH: int, KPOOL: int,
-              n_sel: int, pref_kv: mx.array | None = None, pref_n: mx.array | None = None) -> mx.array:
+              n_sel: int, pref_kv: mx.array | None = None, pref_n: mx.array | None = None, fast: bool = False) -> mx.array:
     """`attn` for many tokens (a prompt chunk): one pass per (token, head), no partial results to merge.
 
     gate_src [NT, P]: the gate of head h at columns h*2*DH + DH .. (the q|gate projection, or `proj`).
     The selection, visibility, and optional two-segment prefix rules are `attn`'s.
+    With `fast=True` (for `--fast-read` on non-f32 KV with G=8, DH=256), runs a 4-simdgroup `simdgroup_half8x8`
+    tiled FlashAttention kernel (~14.5 KB SRAM, ~2.9x baseline, rel ~4e-4). Otherwise uses cooperative
+    threadgroup-SRAM float32 tiling (~1.46x, bit-identical) when G >= 2 and SRAM <= 24 KB, else the baseline loop.
     """
     NT = q.shape[0]
     P = gate_src.shape[1]
@@ -1056,11 +1143,252 @@ def attn_many(q: mx.array, kv: mx.array, pos: mx.array, gate_src: mx.array, sel:
         assert pref_n is not None and pref_kv.dtype == kv.dtype
     kv_t, kv_decl, kv_k, kv_v = _kv_rows(kv, HKV, DH, two_seg)
     pn_decl = "    uint pn = pref_n[0];\n" if two_seg else ""
+    names = ["q", "kv", "pos", "gate_src"] + (["sel"] if sparse else []) + (["pref_kv", "pref_n"] if two_seg else [])
+    inputs = [q, kv, pos, gate_src] + ([sel] if sparse else []) + ([pref_kv, pref_n] if two_seg else [])
+
+    # Fast tier: 4-simdgroup simdgroup_half8x8 tiled FlashAttention (~14.5 KB SRAM, 2.89x faster)
+    if fast and kv.dtype != mx.float32 and G == 8 and DH == 256:
+        if sparse:
+            setup = f"""
+    uint nvis = (r + 1) / {KPOOL};
+    uint tail0 = r + 1 - (r + 1) % {KPOOL};
+    uint ntail = r + 1 - tail0;
+    uint total = {n_sel * KPOOL} + ntail;
+"""
+            cand_row = f"""
+        if (lane < 16u) {{
+            uint idx = base + lane;
+            if (idx < {n_sel * KPOOL}u) {{
+                uint b = sel[k * {n_sel}u + idx / {KPOOL}u];
+                if (b < nvis) {{ row_j = b * {KPOOL}u + (idx % {KPOOL}u); ok_j = true; }}
+            }} else if (idx < total) {{
+                row_j = tail0 + (idx - {n_sel * KPOOL}u);
+                ok_j = true;
+            }}
+        }}"""
+        else:
+            setup = """
+    uint total = r + 1;
+"""
+            cand_row = """
+        if (lane < 16u) {
+            uint idx = base + lane;
+            if (idx < total) { row_j = idx; ok_j = true; }
+        }"""
+        src = f"""
+    uint lane = thread_index_in_simdgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint tid = sg * 32 + lane;
+    uint g = threadgroup_position_in_grid.y;
+    uint k = threadgroup_position_in_grid.z;
+    uint r = pos[0] + k;
+{pn_decl}{setup}
+    threadgroup half sq[8][256];
+    threadgroup half skv[16][256];
+    threadgroup float stmp[4][8][8];
+    threadgroup float sscores[8][16];
+    threadgroup float sscores2[8][16];
+    threadgroup half sp[8][16];
+    threadgroup float sm_prev[8];
+    threadgroup float sl_acc[8];
+    threadgroup float scorr[8];
+
+    for (uint i = tid; i < 8u * 256u; i += 128u) {{
+        uint hq = i >> 8;
+        uint d = i & 255u;
+        float qval = q[(k * {H} + g * 8 + hq) * 256 + d] * {scale}f;
+        sq[hq][d] = half(metal::clamp(qval, -65504.0f, 65504.0f));
+    }}
+    if (tid < 8u) {{ sm_prev[tid] = -INFINITY; sl_acc[tid] = 0.0f; }}
+
+    uint my_hq = lane >> 2;
+    uint my_c2 = (lane & 3u) << 1;
+    float o[16];
+    for (uint i = 0; i < 16u; ++i) o[i] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint base = 0; base < total; base += 16u) {{
+        bool ok_j = false;
+        uint row_j = 0u;
+{cand_row}
+        uint mask_valid = uint(uint64_t(simd_ballot(lane < 16u && ok_j)));
+        if (mask_valid == 0u) continue;
+
+        for (uint tr = 0; tr < 4u; ++tr) {{
+            uint row_slot = sg * 4u + tr;
+            uint row = simd_shuffle(row_j, row_slot);
+            if (((mask_valid >> row_slot) & 1u) != 0u) {{
+                {kv_decl}
+                for (uint m = 0; m < 8u; ++m) {{
+                    uint e = lane + 32u * m;
+                    skv[row_slot][e] = half(metal::clamp({kv_k}, -65504.0f, 65504.0f));
+                }}
+            }} else {{
+                for (uint m = 0; m < 8u; ++m) skv[row_slot][lane + 32u * m] = half(0.0h);
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint c0 = (sg & 1u) * 8u;
+        uint d_start = (sg >> 1) * 128u;
+        simdgroup_float8x8 s = simdgroup_float8x8(0.0f);
+        for (uint d = d_start; d < d_start + 128u; d += 8u) {{
+            simdgroup_half8x8 mq, mk;
+            simdgroup_load(mq, &sq[0][d], 256);
+            simdgroup_load(mk, &skv[c0][d], 256, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(s, mq, mk, s);
+        }}
+        if (sg < 2u) simdgroup_store(s, &sscores[0][c0], 16);
+        else simdgroup_store(s, &sscores2[0][c0], 16);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Parallel 4-SG online softmax (2 heads per SG) + V load into skv (disjoint SRAM!)
+        for (uint hh = 0; hh < 2u; ++hh) {{
+            uint hq = sg * 2u + hh;
+            bool vld = (lane < 16u) && (((mask_valid >> lane) & 1u) != 0u);
+            float val = vld ? (sscores[hq][lane] + sscores2[hq][lane]) : -INFINITY;
+            float tile_max = simd_max(val);
+            float m_old = sm_prev[hq];
+            float m_new = metal::max(m_old, tile_max);
+            float corr = (m_old == -INFINITY) ? 0.0f : metal::exp(m_old - m_new);
+            float p = vld ? metal::exp(val - m_new) : 0.0f;
+            float p_sum = simd_sum(p);
+            if (lane < 16u) sp[hq][lane] = half(p);
+            if (lane == 0u) {{
+                sm_prev[hq] = m_new;
+                sl_acc[hq] = sl_acc[hq] * corr + p_sum;
+                scorr[hq] = corr;
+            }}
+        }}
+        for (uint tr = 0; tr < 4u; ++tr) {{
+            uint row_slot = sg * 4u + tr;
+            uint row = simd_shuffle(row_j, row_slot);
+            if (((mask_valid >> row_slot) & 1u) != 0u) {{
+                {kv_decl}
+                for (uint m = 0; m < 8u; ++m) {{
+                    uint e = lane + 32u * m;
+                    skv[row_slot][e] = half(metal::clamp({kv_v}, -65504.0f, 65504.0f));
+                }}
+            }} else {{
+                for (uint m = 0; m < 8u; ++m) skv[row_slot][lane + 32u * m] = half(0.0h);
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float c = scorr[my_hq];
+        simdgroup_half8x8 mp0, mp1;
+        simdgroup_load(mp0, &sp[0][0], 16);
+        simdgroup_load(mp1, &sp[0][8], 16);
+        for (uint j = 0; j < 8u; ++j) {{
+            uint d0 = sg * 64u + j * 8u;
+            simdgroup_float8x8 pv = simdgroup_float8x8(0.0f);
+            simdgroup_half8x8 mv0, mv1;
+            simdgroup_load(mv0, &skv[0][d0], 256);
+            simdgroup_load(mv1, &skv[8][d0], 256);
+            simdgroup_multiply_accumulate(pv, mp0, mv0, pv);
+            simdgroup_multiply_accumulate(pv, mp1, mv1, pv);
+            simdgroup_store(pv, &stmp[sg][0][0], 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            o[2u * j]      = o[2u * j]      * c + stmp[sg][my_hq][my_c2];
+            o[2u * j + 1u] = o[2u * j + 1u] * c + stmp[sg][my_hq][my_c2 + 1u];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+
+    float l_val = sl_acc[my_hq];
+    float inv_l = l_val > 0.0f ? (1.0f / l_val) : 0.0f;
+    const device float* gate = gate_src + k * {P} + (g * 8 + my_hq) * {2 * DH} + {DH};
+    for (uint j = 0; j < 8u; ++j) {{
+        uint e0 = sg * 64u + j * 8u + my_c2;
+        out[(k * {H} + g * 8 + my_hq) * 256 + e0]      = o[2u * j]      * inv_l * sigm(gate[e0]);
+        out[(k * {H} + g * 8 + my_hq) * 256 + e0 + 1u] = o[2u * j + 1u] * inv_l * sigm(gate[e0 + 1u]);
+    }}
+"""
+        kern = _kernel(("attnmany_sg", H, HKV, DH, KPOOL, n_sel, sparse, kv_t, P, two_seg), names, ["out"], src, header=_SG_HEADER)
+        return kern(inputs=inputs, grid=(128, HKV, NT), threadgroup=(128, 1, 1), output_shapes=[(NT, H * DH)], output_dtypes=[_F32])[0]
+
+    # Exact cooperative SRAM float32 tier: G simdgroups cooperatively load G K/V rows (1.46x, bit-identical)
+    if G >= 2 and 2 * G * DH * 4 <= 24576:
+        if sparse:
+            setup = f"""
+    uint nvis = (r + 1) / {KPOOL};
+    uint tail0 = r + 1 - (r + 1) % {KPOOL};
+    uint ntail = r + 1 - tail0;
+    uint total = {n_sel * KPOOL} + ntail;
+"""
+            resolve_row = f"""
+        if (idx < {n_sel * KPOOL}u) {{
+            uint b = sel[k * {n_sel}u + idx / {KPOOL}u];
+            if (b < nvis) {{ row = b * {KPOOL}u + (idx % {KPOOL}u); ok = true; }}
+        }} else if (idx < total) {{
+            row = tail0 + (idx - {n_sel * KPOOL}u);
+            ok = true;
+        }}"""
+        else:
+            setup = """
+    uint total = r + 1;
+"""
+            resolve_row = """
+        if (idx < total) { row = idx; ok = true; }"""
+        src = f"""
+    uint lane = thread_index_in_simdgroup;
+    uint hq = simdgroup_index_in_threadgroup;
+    uint g = threadgroup_position_in_grid.y;
+    uint k = threadgroup_position_in_grid.z;
+    uint head = g * {G} + hq;
+    uint r = pos[0] + k;
+{pn_decl}{setup}
+    threadgroup float sk[{G}][{DH}];
+    threadgroup float sv[{G}][{DH}];
+    threadgroup uint svalid[{G}];
+
+    float qv[{MD}], o[{MD}];
+    for (uint m = 0; m < {MD}; ++m) {{ qv[m] = q[(k * {H} + head) * {DH} + lane + 32 * m] * {scale}; o[m] = 0.0f; }}
+    float mx = -INFINITY, l = 0.0f;
+
+    for (uint base = 0; base < total; base += {G}u) {{
+        uint idx = base + hq;
+        bool ok = false;
+        uint row = 0u;
+{resolve_row}
+        if (lane == 0u) svalid[hq] = ok ? 1u : 0u;
+        if (ok) {{
+            {kv_decl}
+            for (uint m = 0; m < {MD}; ++m) {{
+                uint e = lane + 32u * m;
+                sk[hq][e] = ({kv_k});
+                sv[hq][e] = ({kv_v});
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint t = 0; t < {G}u; ++t) {{
+            if (!svalid[t]) continue;
+            float sc = 0.0f;
+            for (uint m = 0; m < {MD}; ++m) sc += qv[m] * sk[t][lane + 32u * m];
+            sc = simd_sum(sc);
+            float mn = metal::max(mx, sc);
+            float corr = metal::exp(mx - mn), e = metal::exp(sc - mn);
+            l = l * corr + e;
+            for (uint m = 0; m < {MD}; ++m) o[m] = o[m] * corr + e * sv[t][lane + 32u * m];
+            mx = mn;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+    const device float* gate = gate_src + k * {P} + head * {2 * DH} + {DH};
+    for (uint m = 0; m < {MD}; ++m) {{
+        uint e = lane + 32 * m;
+        out[(k * {H} + head) * {DH} + e] = o[m] / l * sigm(gate[e]);
+    }}
+"""
+        kern = _kernel(("attnmany_coop", H, HKV, DH, KPOOL, n_sel, sparse, kv_t, P, two_seg), names, ["out"], src)
+        return kern(inputs=inputs, grid=(32 * G, HKV, NT), threadgroup=(32 * G, 1, 1), output_shapes=[(NT, H * DH)], output_dtypes=[_F32])[0]
+
+    # Generic fallback (G == 1 or SRAM > 24 KB)
     if sparse:
         setup = f"""
     uint nvis = (r + 1) / {KPOOL};
     uint tail0 = r + 1 - (r + 1) % {KPOOL};
-    const device uint* sl = sel + k * {n_sel};
 """
         loop = f"""
     for (uint c = 0; c < {NCH}; ++c) {{
@@ -1070,7 +1398,7 @@ def attn_many(q: mx.array, kv: mx.array, pos: mx.array, gate_src: mx.array, sel:
             uint row;
             if (tail) row = tail0 + j;
             else {{
-                uint b = sl[c * {BPC} + j / {KPOOL}];
+                uint b = sel[k * {n_sel}u + c * {BPC}u + j / {KPOOL}u];
                 if (b >= nvis) continue;
                 row = b * {KPOOL} + j % {KPOOL};
             }}
@@ -1112,8 +1440,6 @@ def attn_many(q: mx.array, kv: mx.array, pos: mx.array, gate_src: mx.array, sel:
         out[(k * {H} + head) * {DH} + e] = o[m] / l * sigm(gate[e]);
     }}
 """
-    names = ["q", "kv", "pos", "gate_src"] + (["sel"] if sparse else []) + (["pref_kv", "pref_n"] if two_seg else [])
-    inputs = [q, kv, pos, gate_src] + ([sel] if sparse else []) + ([pref_kv, pref_n] if two_seg else [])
     kern = _kernel(("attnmany", H, HKV, DH, KPOOL, n_sel, sparse, kv_t, P, two_seg), names, ["out"], src)
     return kern(inputs=inputs, grid=(32 * G, HKV, NT), threadgroup=(32 * G, 1, 1), output_shapes=[(NT, H * DH)], output_dtypes=[_F32])[0]
 
