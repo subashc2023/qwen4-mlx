@@ -86,7 +86,7 @@ class Stepper:
 
     DRAFT_VOCAB = 98_304  # the MTP drafter guesses among ids below this (`set_draft_vocab`)
 
-    def __init__(self, model: Qwen4, kv_dtype=mx.float16, fast_read: bool = False):
+    def __init__(self, model: Qwen4, kv_dtype=mx.float16, fast_read: bool = False, dflash=None, dflash_sure: float = 0.5):
         self.model = model
         # prompts read with MLX's products in TF32 (their float32 inputs cut to 10 mantissa bits), up to 24k of
         # context attention in float16, and the 8-bit products on float16 inputs (`read_x16`, model._x16; without it
@@ -98,6 +98,7 @@ class Stepper:
         self.cfg = c = model.cfg
         self.sw = StepWeights(model)
         self.draft_vocab = None
+        self.dflash = None
         self.kv_dtype = kv_dtype
         self.n_sel = c.idx_top_k // c.kpool
         half = c.rope_dims // 2
@@ -111,12 +112,18 @@ class Stepper:
         self._fns = {}
         self.compile = True
         self.set_draft_vocab(self.DRAFT_VOCAB)
-        self.taps: tuple = ()  # layers k for which the step also returns what layer k + 1 reads of the residual streams (`dflash.tap_of`)
+        if dflash is not None:
+            from .dflash import DFlashRunner
+
+            self.taps: tuple = dflash.taps
+            self.dflash = DFlashRunner(dflash, self, min_sure=dflash_sure)
+        else:
+            self.taps: tuple = ()  # layers k for which the step also returns what layer k + 1 reads of the residual streams (`dflash.tap_of`)
 
     def fn(self, nts: tuple, sparse: tuple, surgery: bool = False):
         """The step for len(nts) sessions feeding nts[b] tokens each (sparse[b]: past the dense length). With
         `surgery` it takes three more inputs (`surgery.rows_of`); without, it is the graph it always was."""
-        key = (nts, sparse, surgery) if surgery else (nts, sparse)
+        key = (nts, sparse, surgery, self.taps) if (surgery or self.taps) else (nts, sparse)
         if key not in self._fns:
             def step(ids, e, pos, shift, pref_n, states, rb=None, sv=None, bb=None, nts=nts, sparse=sparse):
                 return self.forward(ids, e, pos, shift, pref_n, states, nts, sparse, rb, sv, bb)
@@ -209,6 +216,8 @@ class Stepper:
         self.draft_vocab = n
         self.sw.draft_output = out if n == out.shape[0] else type(out)(*[a[:n] for a in out.arrays()])
         self._fns = {k: f for k, f in self._fns.items() if k[0] != "mtp"}
+        if self.dflash is not None:
+            self.dflash.set_vocab(self.draft_vocab)
 
     def _head(self, R, P, out=None):
         h, _ = self._mix(R, P)
@@ -305,6 +314,9 @@ class Session:
         self.cfg = stepper.cfg
         self.prefill_chunk = prefill_chunk
         self.cache = self.model.new_cache(kv_dtype=stepper.kv_dtype)
+        self.dflash = stepper.dflash.new_state() if getattr(stepper, "dflash", None) is not None else None
+        if self.dflash is not None:
+            self.cache.mtp = self.cache.mtp_kidx_tail = None
         self.last_residual = None
         self.last_taps = None  # with `Stepper.taps`: the last verify's taps [NT, len(taps) * D]
         self.surgery = None  # a `surgery.Surgery`: what this session's decode steps do differently (forks take it along)
@@ -349,12 +361,19 @@ class Session:
                         _lin_sliced=c._lin_sliced)
         if not keep and not sh.read_only and sh.writer is not None and sh.writer() is c:
             sh.writer = weakref.ref(s.cache)
+        if self.dflash is not None:
+            from .dflash import DFlashState
+
+            self.stepper.dflash.eval_state(self.dflash)
+            s.dflash = DFlashState(self.dflash.ctx, self.dflash.n)
         s.surgery = self.surgery
         return s
 
     def compact_states(self) -> None:
         """Detach sliced small states (`accept` with NT > 1 leaves `LinState.S` as a view into `[NT, HV, D, D]`,
         pinning `(NT - 1) * 60 MB` of dead speculative state per kept session) into owned arrays before keeping."""
+        if self.dflash is not None:
+            self.stepper.dflash.eval_state(self.dflash)
         c = self.cache
         if not c._lin_sliced:
             return
@@ -401,6 +420,8 @@ class Session:
     def nbytes(self) -> int:
         """Bytes of the arrays this session holds (shared ones counted in full)."""
         arrs = [self.cache.ple_hist, self.cache.mtp_kidx_tail] + list(self.cache.kidx_tail) + list(self.cache.mtp_hs)
+        if self.dflash is not None:
+            arrs += list(self.dflash.ctx)
         for st in self.cache.layers + ([self.cache.mtp] if self.cache.mtp is not None else []):
             arrs += [a for a in vars(st).values() if isinstance(a, mx.array)]
         seen, n = set(), 0
@@ -462,21 +483,47 @@ class Session:
                 x16 = self.stepper.read_x16
                 # what the chunk replaces (the attention rows it writes are only written again)
                 before = (cache.pos, len(cache.tokens), cache.ple_hist, list(cache.kidx_tail), [(st.conv, st.S) for st in lin],
-                          cache.mtp_n, list(cache.mtp_hs), cache.mtp_kidx_tail) if x16 else None
-                logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows, x16=x16)  # runs the chunk (with the MTP block, inside)
+                          cache.mtp_n, list(cache.mtp_hs), cache.mtp_kidx_tail,
+                          (self.dflash.ctx, self.dflash.n) if self.dflash is not None else None) if x16 else None
+                tap_at = {k + 1: None for k in self.stepper.taps} if self.dflash is not None else None
+                logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows, x16=x16, tap_at=tap_at)  # runs the chunk (with the MTP block, inside)
+                if tap_at is not None:
+                    W = self.stepper.dflash.D.window - 1
+                    skip = max(0, len(ch) - W)
+                    F = mx.concatenate([tap_at[k + 1][skip:] for k in self.stepper.taps], axis=-1)
+                    tap_at = None
+                    self.stepper.dflash.extend(self.dflash, F, skipped=skip, lazy=True)
+                    del F
                 tails = list(cache.kidx_tail) + ([cache.mtp_kidx_tail] if cache.mtp_kidx_tail is not None else [])
-                mx.eval(logits, cache.ple_hist, tails, [(st.conv, st.S) for st in lin], cache.finite)  # the states too: unevaluated, they keep the chunk's activations alive
+                df_ctx = self.dflash.ctx if self.dflash is not None else ()
+                mx.eval(logits, cache.ple_hist, tails, [(st.conv, st.S) for st in lin], cache.finite, *df_ctx)  # the states too: unevaluated, they keep the chunk's activations alive
+                if self.dflash is not None:
+                    self.dflash.pending = 0
                 if cache.finite is not None and not cache.finite.item():
                     # a float16 product left float16's range (never seen: the largest values are 30 times inside it):
                     # the chunk again, from where it began, with float32 products
-                    cache.pos, n_tok, cache.ple_hist, cache.kidx_tail, states, cache.mtp_n, cache.mtp_hs, cache.mtp_kidx_tail = before
+                    cache.pos, n_tok, cache.ple_hist, cache.kidx_tail, states, cache.mtp_n, cache.mtp_hs, cache.mtp_kidx_tail, df_before = before
                     del cache.tokens[n_tok:]
                     for st, (conv, S) in zip(lin, states):
                         st.conv, st.S = conv, S
+                    if df_before is not None:
+                        self.dflash.ctx, self.dflash.n = df_before
+                        self.dflash.pending = 0
                     self.stepper.x16_overflows += 1
-                    logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows)
+                    tap_at = {k + 1: None for k in self.stepper.taps} if self.dflash is not None else None
+                    logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows, tap_at=tap_at)
+                    if tap_at is not None:
+                        W = self.stepper.dflash.D.window - 1
+                        skip = max(0, len(ch) - W)
+                        F = mx.concatenate([tap_at[k + 1][skip:] for k in self.stepper.taps], axis=-1)
+                        tap_at = None
+                        self.stepper.dflash.extend(self.dflash, F, skipped=skip, lazy=True)
+                        del F
                     tails = list(cache.kidx_tail) + ([cache.mtp_kidx_tail] if cache.mtp_kidx_tail is not None else [])
-                    mx.eval(logits, cache.ple_hist, tails, [(st.conv, st.S) for st in lin])
+                    df_ctx = self.dflash.ctx if self.dflash is not None else ()
+                    mx.eval(logits, cache.ple_hist, tails, [(st.conv, st.S) for st in lin], *df_ctx)
+                    if self.dflash is not None:
+                        self.dflash.pending = 0
                 before = cache.finite = None
                 cache._lin_sliced = False
             if nxt:
@@ -537,6 +584,9 @@ class Session:
         del self.cache.tokens[self.cache.pos :]
         if self.cache.mtp is not None:
             self.cache.mtp_hs.append(self.last_residual[:a])
+        if self.dflash is not None and self.last_taps is not None:
+            self.stepper.dflash.extend(self.dflash, self.last_taps[:a], lazy=True)
+            self.last_taps = None
 
     def step(self, tokens: list[int]) -> mx.array:
         """Feed a few tokens through the compiled step and keep them all; returns their logits [NT, vocab]."""
@@ -566,13 +616,16 @@ class Session:
         return toks, H, mx.array([row0], dtype=mx.uint32), st, sparse
 
     def draft(self, token: int, k: int, pick=None) -> list[int]:
-        """k tokens the MTP block guesses will follow `token` (the next token, not yet fed to the session).
+        """k tokens the MTP block (or DFlash2 runner) guesses will follow `token` (the next token, not yet fed to the session).
 
         The block first reads the pairs it is owed, which also gives the first guess (`draft_many`); then each
         further guess reads the block's own output with the previous guess. Only the block's rows change; the
         guessed pairs' rows (past mtp_n) are rewritten by the next call with the main model's residuals.
-        pick: optional speculative picker providing `draft_pick(logits_1d)` and `draft_arrays()`.
+        pick: optional speculative picker providing `draft_pick(logits_1d)` and `draft_arrays()` (MTP) or
+        `draft_uniforms(n)` and `draft_record(...)` (DFlash2).
         """
+        if self.dflash is not None:
+            return self.stepper.dflash.draft(self.dflash, token, k, pick=pick)
         first, R = _draft_first([self], [token], k, lazy=k > 1, picks=[pick] if pick is not None else None)
         if k == 1:
             return first
@@ -729,7 +782,12 @@ class Lane:
 
     def __init__(self, sess: Session, choose, n_draft: int = 1):
         self.sess, self.choose = sess, choose
-        self.n_draft = n_draft if sess.cache.mtp is not None else 0
+        if sess.dflash is not None:
+            self.n_draft = min(n_draft, sess.stepper.dflash.D.block - 1)
+        elif sess.cache.mtp is not None:
+            self.n_draft = n_draft
+        else:
+            self.n_draft = 0
         self.t: int | None = None
         self.drafted = self.accepted = self.passes = 0
 
@@ -755,7 +813,7 @@ def advance(lanes: list[Lane], stop_ids=(), draft: bool = True) -> list[list[int
         m.ple_hint(m.ple_rows_after(c.tokens, [ln.t]))
         ln.sess._hinted = (len(c.tokens), 1)  # verify does not ask for them again
     drafts: dict[int, list[int]] = {}
-    drafting = [ln for ln in lanes if draft and ln.n_draft > 0]
+    drafting = [ln for ln in lanes if draft and ln.n_draft > 0 and (len(lanes) == 1 or ln.sess.dflash is None)]
     spec = lambda ln: ln.choose if getattr(ln.choose, "speculative", False) else None
     for ln in drafting:
         p = spec(ln)

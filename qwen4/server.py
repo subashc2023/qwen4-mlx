@@ -546,6 +546,22 @@ class Chooser:
     def draft_reset(self) -> None:
         self._spec_q = []
 
+    def draft_uniforms(self, n: int) -> mx.array:
+        """Draw `n` uniform samples on [0, 1) from this chooser's key for lattice-based speculative drafting."""
+        self.key, sub = mx.random.split(self.key)
+        return mx.random.uniform(shape=(n,), dtype=mx.float32, key=sub)
+
+    def draft_record(self, d_tok: int, q_d: float, q_ids: np.ndarray, q_p: np.ndarray) -> None:
+        """Record a pre-sampled sparse draft distribution `(d_tok, q(d_tok), q_ids, q_p)` for `_spec_verify`."""
+        if self._spec_q is None:
+            self._spec_q = []
+        self._spec_q.append((
+            mx.array(d_tok, dtype=mx.uint32),
+            mx.array(q_d, dtype=mx.float32),
+            mx.array(q_ids, dtype=mx.uint32),
+            mx.array(q_p, dtype=mx.float32),
+        ))
+
     def draft_pick(self, logits_1d: mx.array) -> mx.array:
         """Sample a draft token from the drafter's filtered distribution and record (d, q(d), q) lazily."""
         if self._spec_q is None:
@@ -826,6 +842,15 @@ class Engine:
         lane.start(logits)
         for _ in range(3):
             step.advance([lane])
+        if getattr(self.stepper, "dflash", None) is not None and self.n_draft > 0:
+            # trace remaining single-lane verify widths so the first request sees zero cold compiles
+            tok0 = self.tok.encode("!")[0]
+            max_nt = min(self.n_draft, self.stepper.dflash.D.block - 1) + 1
+            w = s.fork()
+            for nt in range(2, max_nt + 1):
+                if (nt,) not in {k[0] for k in self.stepper._fns}:
+                    w.verify([tok0] * nt)
+                    w.accept(1)
         s.step([self.tok.im_end] + self.nl)
         mx.eval(s.step([self.tok.encode("!")[0]]))
         self._publish_health()
@@ -926,6 +951,9 @@ class Engine:
         self.streams, self.waiting = [], []
         if self.stepper is not None:
             self.stepper._fns.clear()  # its traced steps hold it (and so the model) through their closures
+            if getattr(self.stepper, "dflash", None) is not None:
+                self.stepper.dflash.close()
+                self.stepper.dflash = None
         self.disk = self.stepper = None
 
     def _collect(self, block: bool) -> None:
@@ -1111,10 +1139,11 @@ class Engine:
                 live.append(st)
         if not live:
             return
-        for st in live:  # never draft past max_tokens (keeps resumable partial snapshots aligned and saves wasted work)
-            st.lane.n_draft = min(st.lane.n_draft, max(0, st.job.max_tokens - len(st.generated) - 1))
+        for st in live:  # never draft past max_tokens or MAX_CONTEXT (keeps resumable partial snapshots aligned and saves wasted work)
+            st.lane.n_draft = min(st.lane.n_draft, max(0, st.job.max_tokens - len(st.generated) - 1), max(0, MAX_CONTEXT - st.sess.n_tokens - 3))
+        use_draft = (len(live) == 1) if getattr(self.stepper, "dflash", None) is not None else (len(live) <= self.DRAFT_LANES)
         try:
-            got = self.step.advance([st.lane for st in live], self.tok.stop_ids, draft=len(live) <= self.DRAFT_LANES)
+            got = self.step.advance([st.lane for st in live], self.tok.stop_ids, draft=use_draft)
         except Exception as e:  # noqa: BLE001  (the sessions of a failed pass are not usable)
             self.log("".join(traceback.format_exception(e)).rstrip())
             for st in live:
@@ -1126,8 +1155,9 @@ class Engine:
             st.lanes_seen += len(live)
             st.row = len(toks) - 1
             rows = st.choose.rows(len(toks)) or [None] * len(toks)
-            for t, row in zip(toks, rows):
-                if self._emit(st, t, row):
+            n_toks = len(toks)
+            for idx, (t, row) in enumerate(zip(toks, rows)):
+                if self._emit(st, t, row, rem=n_toks - 1 - idx):
                     break
 
     def _entry(self, t: int | None, row: tuple, top: int) -> dict:
@@ -1140,8 +1170,9 @@ class Engine:
         lp, ent, alts = row
         return {**(one(t, lp) if t is not None else {}), "entropy": round(ent, 4), "top_logprobs": [one(i, v) for i, v in alts[:top]]}
 
-    def _emit(self, st: Stream, t: int, row: tuple | None = None) -> bool:
-        """Pass one token to the request; True when that ended it. `row`: the token's `Chooser.rows` entry, if any."""
+    def _emit(self, st: Stream, t: int, row: tuple | None = None, rem: int = 0) -> bool:
+        """Pass one token to the request; True when that ended it. `row`: the token's `Chooser.rows` entry, if any.
+        `rem`: tokens still to emit in this speculative pass after `t`, so `"context"` fires only on the boundary token."""
         job = st.job
         if (row is not None and job.pause_entropy is not None and row[1] >= job.pause_entropy and len(st.generated) >= job.pause_after
                 and st.parser.state != "tool"):
@@ -1157,7 +1188,7 @@ class Engine:
             self._finish(st, "stop string")
             return True
         stop = ("stop" if t in self.tok.stop_ids else "max tokens" if len(st.generated) >= job.max_tokens else "cancelled" if job.cancel.is_set()
-                else "context" if st.sess.n_tokens + 2 + st.lane.n_draft >= MAX_CONTEXT else None)
+                else "context" if st.sess.n_tokens - rem + 2 >= MAX_CONTEXT else None)
         if stop is None:
             return False
         self._finish(st, stop)
@@ -1802,15 +1833,22 @@ def serve(args) -> None:
                 break
             app.memory, app.state = memory(), "loading"
             t0 = time.perf_counter()
-            model = stepper = engine = None
+            model = stepper = engine = dflash_model = None
             try:
                 from .cli import engram_arg, kv_dtype, load_lora
 
                 model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None, lora=load_lora(args),
                                         engram=engram_arg(args))
-                stepper = Stepper(model, kv_dtype=kv_dtype(args.kv), fast_read=args.fast_read)
+                dflash_path = getattr(args, "dflash", None)
+                if dflash_path is not None:
+                    from .dflash import DFlash2
+
+                    dflash_model = DFlash2(dflash_path, q8=getattr(args, "dflash_q8", True))
+                stepper = Stepper(model, kv_dtype=kv_dtype(args.kv), fast_read=args.fast_read,
+                                  dflash=dflash_model, dflash_sure=getattr(args, "dflash_sure", 0.5))
                 stepper.set_draft_vocab(getattr(args, "draft_vocab", Stepper.DRAFT_VOCAB))
-                engine = Engine(stepper, tok, app.inbox, args.cache_entries, args.cache_gb, log, n_draft=args.draft if args.mtp else 0,
+                n_draft = args.draft if (args.mtp or dflash_model is not None) else 0
+                engine = Engine(stepper, tok, app.inbox, args.cache_entries, args.cache_gb, log, n_draft=n_draft,
                                 parallel=args.parallel, memory_gb=args.memory_gb, guest_parallel=args.guest_parallel if args.guest_port is not None else None,
                                 pool_parallel=args.pool_parallel if getattr(args, "pool_port", None) is not None else None,
                                 guest_cache_gb=args.guest_cache_gb, pool_cache_gb=getattr(args, "pool_cache_gb", None),
@@ -1821,20 +1859,37 @@ def serve(args) -> None:
                 if not lazy:
                     raise
                 log("".join(traceback.format_exception(e)).rstrip())
-                model = stepper = engine = None
+                err_msg = f"the model could not be loaded: {type(e).__name__}: {e}"
+                if engine is not None:
+                    engine.close()
+                elif stepper is not None:
+                    stepper._fns.clear()
+                    if getattr(stepper, "dflash", None) is not None:
+                        stepper.dflash.close()
+                        stepper.dflash = None
+                if model is not None:
+                    model.close()
+                model = stepper = engine = dflash_model = None
+                if e.__traceback__ is not None:
+                    traceback.clear_frames(e.__traceback__)
+                    e.__traceback__ = None
                 failed = [first]
                 while not app.inbox.empty():
                     failed.append(app.inbox.get_nowait())
                 for job in failed:
-                    job.out.put(("error", 503, f"the model could not be loaded: {type(e).__name__}: {e}"))
+                    job.out.put(("error", 503, err_msg))
                 gc.collect()
                 mx.clear_cache()
                 app.memory, app.state = memory(), "unloaded"
                 continue
             if first is not None:
                 engine.waiting.append(first)
+            vocab_note = f" among the first {stepper.draft_vocab:,} ids" if stepper.draft_vocab < model.cfg.n_vocab else ""
+            draft_note = (f"DFlash2 ({'Q8' if dflash_model.q8 else 'BF16'}) drafting, up to {min(args.draft, dflash_model.block - 1)} per pass "
+                          f"(min_sure={stepper.dflash.min_sure:g}){vocab_note}" if dflash_model is not None and args.draft
+                          else f"MTP drafting, {args.draft} per pass{vocab_note}" if args.mtp and args.draft else "")
             notes = [n for n in ("dense matrices at Q8_0" if args.q8 else "", "n-gram table BF16" if model.w.ple_form == "bf16" else "n-gram table NOT BF16 (the GGUF's own)",
-                                 "prompts read fast (float16 products, TF32)" if args.fast_read else "", "8-bit attention cache" if args.kv == "q8" else "", f"MTP drafting, {args.draft} per pass" + (f" among the first {stepper.draft_vocab:,} ids" if stepper.draft_vocab < model.cfg.n_vocab else "") if args.mtp and args.draft else "",
+                                 "prompts read fast (float16 products, TF32)" if args.fast_read else "", "8-bit attention cache" if args.kv == "q8" else "", draft_note,
                                  f"{engine.parallel} requests at once") if n]
             print(f"qwen4: loaded in {time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 2**30:.1f} GB"
                   f"{' (' + '; '.join(notes) + ')' if notes else ''}; {listening}", file=sys.stderr, flush=True)
@@ -1866,7 +1921,8 @@ def serve(args) -> None:
             if not idle:
                 break
             engine.close()
-            del engine, stepper, model
+            model.close()
+            del engine, stepper, model, dflash_model
             gc.collect()
             mx.clear_cache()
             app.memory, app.state = memory(), "unloaded"  # in this order, so "unloaded" never shows the memory of before

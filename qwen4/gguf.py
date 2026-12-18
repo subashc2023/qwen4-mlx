@@ -118,24 +118,40 @@ class _File:
     def __init__(self, path: Path, skip: tuple[str, ...]):
         self.path = path
         self._f = open(path, "rb")
-        self.mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
-        self._pos = 0
-        self.metadata: dict[str, object] = {}
-        self.tensors: list[TensorInfo] = []
-        self._parse(set(skip))
-
-    def close(self) -> None:
-        for t in self.tensors:
-            t.file = None
-        if getattr(self, "mm", None) is not None:
-            self.mm.close()
-            self.mm = None
-        if getattr(self, "_f", None) is not None:
+        self.mm = None
+        try:
+            self.mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
+        except BaseException:
             self._f.close()
             self._f = None
+            raise
+        self._pos = 0
+        self.metadata: dict[str, object] = {}
+
+    def close(self) -> None:
+        try:
+            if getattr(self, "mm", None) is not None:
+                self.mm.close()
+                self.mm = None
+        finally:
+            if getattr(self, "_f", None) is not None:
+                self._f.close()
+                self._f = None
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            mm = getattr(self, "mm", None)
+            self.mm = None
+            if mm is not None:
+                try:
+                    mm.close()
+                except BufferError:
+                    pass  # a NumPy view still holds an exported pointer; mmap_dealloc unmaps when it drops
+        finally:
+            f = getattr(self, "_f", None)
+            self._f = None
+            if f is not None:
+                f.close()
 
     def read_into(self, out: np.ndarray, offset: int) -> None:
         """Fill the uint8 array `out` with the file's bytes from `offset`, READ_CHUNK at a time (several reads at
@@ -187,7 +203,7 @@ class _File:
             return [self._value(etype, keep) for _ in range(n)]
         raise ValueError(f"unsupported GGUF value type {vtype}")
 
-    def _parse(self, skip: set[str]):
+    def _parse(self, skip: set[str]) -> list[TensorInfo]:
         if self.mm[:4] != b"GGUF":
             raise ValueError(f"{self.path} is not a GGUF file")
         self._pos = 4
@@ -208,8 +224,7 @@ class _File:
             raw.append((name, tuple(reversed(dims)), self._unpack("I"), self._unpack("Q")))
         align = int(self.metadata.get("general.alignment", 32))
         start = (self._pos + align - 1) // align * align
-        for name, shape, t, off in raw:
-            self.tensors.append(TensorInfo(name, shape, t, start + off, tensor_nbytes(name, shape, t), self))
+        return [TensorInfo(name, shape, t, start + off, tensor_nbytes(name, shape, t), self) for name, shape, t, off in raw]
 
 
 def _dequant_q4_k(r: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
@@ -294,18 +309,37 @@ class GGUF:
         missing = [str(p) for p in paths if not p.exists()]
         if missing:
             raise FileNotFoundError(f"missing GGUF parts: {missing}")
-        self.files = [_File(p, skip_keys) for p in paths]
+        skip_set = set(skip_keys)
+        self.files: list[_File] = []
+        self.tensors: dict[str, TensorInfo] = {}
+        parsed: list[list[TensorInfo]] = []
+        try:
+            for p in paths:
+                f = _File(p, skip_keys)
+                self.files.append(f)
+                parsed.append(f._parse(skip_set))
+        except BaseException:
+            self.close()
+            raise
         self.metadata: dict[str, object] = {}
         for f in reversed(self.files):
             self.metadata.update(f.metadata)
-        self.tensors: dict[str, TensorInfo] = {}
-        for f in self.files:
-            for t in f.tensors:
+        for ts in parsed:
+            for t in ts:
                 self.tensors.setdefault(t.name, t)
 
     def close(self) -> None:
+        for t in self.tensors.values():
+            t.file = None
+        self.tensors.clear()
+        err = None
         for f in self.files:
-            f.close()
+            try:
+                f.close()
+            except BufferError as e:
+                err = err or e
+        if err is not None:
+            raise err
 
     def __enter__(self) -> "GGUF":
         return self

@@ -639,6 +639,297 @@ def test_wave2_critic_regressions() -> None:
         srv.server_close()
 
 
+def test_wave3_gguf_and_dflash() -> None:
+    """Verify Wave-3: GGUF/Safetensors safe teardown, DFlashRunner._walk_spec exact Leviathan sampling,
+    small-vocab lattice fallback, CLI --dflash resolution, and store.check DFlash2 compatibility."""
+    import contextlib
+    import gc
+    import importlib.util
+    import io
+    import json
+    import os
+    import struct
+    from pathlib import Path
+
+    from qwen4 import cli, dflash, store
+    from qwen4.gguf import F32, GGUF
+
+    # 1. GGUF (and Safetensors when in monorepo) safe teardown with active raw() views
+    def write_tiny_gguf(p: Path) -> None:
+        name = b"w"
+        buf = bytearray(b"GGUF")
+        buf += struct.pack("<IQQ", 3, 1, 0)  # version=3, n_tensors=1, n_kv=0
+        buf += struct.pack("<Q", len(name)) + name
+        buf += struct.pack("<IQ", 1, 8)  # ndim=1, dim0=8
+        buf += struct.pack("<IQ", F32, 0)  # type=F32, offset=0
+        pad = (-len(buf)) % 32
+        buf += b"\x00" * pad
+        buf += np.arange(8, dtype=np.float32).tobytes()
+        p.write_bytes(buf)
+
+    with tempfile.TemporaryDirectory() as td:
+        gp = Path(td) / "tiny.gguf"
+        write_tiny_gguf(gp)
+        # explicit close() with live raw view raises BufferError honestly AND closes _f
+        g = GGUF(gp)
+        view = g.raw("w")
+        f_obj = g.files[0]
+        raised = False
+        try:
+            g.close()
+        except BufferError:
+            raised = True
+        check(raised and f_obj._f is None, "GGUF.close() raises BufferError with live view while still closing _f")
+        check(np.array_equal(view, np.arange(8, dtype=np.float32)), "GGUF raw view stays readable after _f closed")
+        del view, f_obj, g
+        gc.collect()
+
+        # implicit __del__ with live raw view emits zero stderr warnings and closes _f
+        stderr_buf = io.StringIO()
+        g2 = GGUF(gp)
+        view2 = g2.raw("w")
+        f2 = g2.files[0]
+        with contextlib.redirect_stderr(stderr_buf):
+            del g2
+            gc.collect()
+            # drop f2 ref too so _File.__del__ runs while view2 still holds exported pointer
+            f2_ref = f2._f
+            del f2
+            gc.collect()
+        check(stderr_buf.getvalue() == "" and f2_ref.closed and np.array_equal(view2, np.arange(8, dtype=np.float32)),
+              "GGUF _File.__del__ with live raw view emits zero stderr BufferError and closes _f",
+              f"stderr={stderr_buf.getvalue()!r}, closed={f2_ref.closed}")
+        del view2, f2_ref
+        gc.collect()
+
+        # empty / malformed file closes FDs immediately in __init__ (even while traceback is live)
+        empty_p = Path(td) / "empty.gguf"
+        empty_p.write_bytes(b"")
+        bad_p = Path(td) / "bad.gguf"
+        bad_p.write_bytes(b"NOTG" + b"\x00" * 64)
+        open_before = len(os.listdir("/dev/fd"))
+        try:
+            GGUF(empty_p)
+        except ValueError:
+            open_empty = len(os.listdir("/dev/fd"))
+        try:
+            GGUF(gp, extra=[bad_p])
+        except ValueError:
+            open_multi = len(os.listdir("/dev/fd"))
+        check(open_empty <= open_before and open_multi <= open_before,
+              "GGUF.__init__ releases FDs immediately on empty mmap / multi-shard parse errors",
+              f"before={open_before}, empty={open_empty}, multi={open_multi}")
+
+        if importlib.util.find_spec("mlx_core") is not None and importlib.util.find_spec("mlx_core.safetensors") is not None:
+            from mlx_core.safetensors import Safetensors
+
+            sp = Path(td) / "tiny.safetensors"
+            arr = np.arange(8, dtype=np.float32)
+            hdr = json.dumps({"w": {"dtype": "F32", "shape": [8], "data_offsets": [0, arr.nbytes]}}).encode()
+            sp.write_bytes(struct.pack("<Q", len(hdr)) + hdr + arr.tobytes())
+            sf = Safetensors(sp)
+            sview = sf.raw("w")
+            shard = sf.shards[0]
+            s_raised = False
+            try:
+                sf.close()
+            except BufferError:
+                s_raised = True
+            check(s_raised and shard._f is None, "Safetensors.close() raises BufferError with live view while closing _f")
+            del sview, shard, sf
+            gc.collect()
+
+            stderr_buf2 = io.StringIO()
+            sf2 = Safetensors(sp)
+            sview2 = sf2.raw("w")
+            sf2_f = sf2.shards[0]._f
+            with contextlib.redirect_stderr(stderr_buf2):
+                del sf2
+                gc.collect()
+            check(stderr_buf2.getvalue() == "" and sf2_f.closed and np.array_equal(sview2, arr),
+                  "Safetensors _SafeFile.__del__ with live view emits zero stderr BufferError and closes _f",
+                  f"stderr={stderr_buf2.getvalue()!r}, closed={sf2_f.closed}")
+            del sview2, sf2_f
+            gc.collect()
+
+    # 2. DFlash2.lattice small-vocab guard (n <= k * 512)
+    dummy_d = object.__new__(dflash.DFlash2)
+    dummy_d.top_k = 16
+    rng = np.random.default_rng(7)
+    dummy_d.hp = mx.array(rng.normal(scale=0.1, size=(8, 12)).astype(np.float32))
+    dummy_d.A = mx.array(rng.normal(scale=0.1, size=(64, 8)).astype(np.float32)).astype(mx.bfloat16)
+    dummy_d.B = mx.array(rng.normal(scale=0.1, size=(64, 8)).astype(np.float32)).astype(mx.bfloat16)
+    h_in = mx.array(rng.normal(size=(4, 12)).astype(np.float32))
+    U_small = mx.array(rng.normal(size=(3, 64)).astype(np.float32))
+    cand_s, score_s = dummy_d.lattice(h_in, mx.array([5], dtype=mx.uint32), lambda hs: U_small)
+    mx.eval(cand_s, score_s)
+    cand_np = np.array(cand_s)
+    expected_top = np.argsort(-np.array(U_small), axis=-1)[:, :16]
+    check(cand_np.shape == (3, 16) and score_s.shape == (3, 16, 16) and np.array_equal(cand_np, expected_top),
+          "DFlash2.lattice handles small draft_vocab <= top_k * 512 exactly")
+
+    # 3. DFlashRunner._walk_spec + Chooser._spec_verify exact Leviathan sampling
+    runner = object.__new__(dflash.DFlashRunner)
+    runner.min_sure = 0.0
+    # 3a. p == q inside top-16 -> 100% acceptance across 200 chained 2-slot draws
+    V = 64
+    cand_eq = np.broadcast_to(np.arange(16, dtype=np.uint32)[None, :], (2, 16)).copy()
+    slot_lg = np.array([2.2, 1.8, 1.4, 1.0, 0.5, 0.2, -0.1, -0.4, -0.8, -1.0, -1.2, -1.5, -1.8, -2.0, -2.2, -2.5], dtype=np.float32)
+    score_eq = np.broadcast_to(slot_lg[None, None, :], (2, 16, 16)).copy()
+    tgt_eq = mx.array(np.concatenate([slot_lg, np.full((V - 16,), -1e9, dtype=np.float32)]))
+    lg_eq = mx.stack([tgt_eq, tgt_eq, tgt_eq])
+    ch_eq = Chooser(Sampling(0.9, 0.9, 20, 0.0), seed=None)
+    eq_acc = 0
+    for _ in range(100):
+        ch_eq.draft_reset()
+        u = np.array(ch_eq.draft_uniforms(2))
+        ds = runner._walk_spec(cand_eq, score_eq, 2, ch_eq, u)
+        ys = ch_eq(lg_eq).tolist()
+        for a_i in range(2):
+            if ys[a_i] == ds[a_i]:
+                eq_acc += 1
+            else:
+                break
+    check(eq_acc == 200, f"DFlash _walk_spec Leviathan accepts 100% when p == q (200/200): got {eq_acc}/200")
+
+    # 3b. Target marginal exactness with mismatched q, support size 16 < V_d=32 < V=64, sparse & dense, with pre-draw min_sure
+    for label, samp, min_sure, expect_partial in [
+        ("sparse top_k=20 top_p=0.9 min_p=0.05 sure=0.0", Sampling(0.85, 0.9, 20, 0.05), 0.0, False),
+        ("sparse top_k=20 top_p=0.9 min_p=0.05 sure=0.4 (partial k)", Sampling(0.85, 0.9, 20, 0.05), 0.4, True),
+        ("dense top_k=0 V_d<V sure=0.0", Sampling(0.9, 1.0, 0, 0.0), 0.0, False),
+    ]:
+        runner.min_sure = min_sure
+        rng_m = np.random.default_rng(123)
+        p_lg = mx.array(rng_m.normal(scale=1.3, size=(V,)).astype(np.float32))
+        p_ids, p_p, _ = _filtered_dist(p_lg[None], samp)
+        mx.eval(p_p)
+        if p_ids is not None:
+            mx.eval(p_ids)
+            p_true = np.zeros(V, dtype=np.float64)
+            p_true[np.array(p_ids[0])] = np.array(p_p[0])
+        else:
+            p_true = np.array(p_p[0], dtype=np.float64)
+        # deliberately pick 16 candidates only in [0, 32) (missing half of V!) with different logits from p_lg
+        cand_m = np.broadcast_to(rng_m.choice(32, size=16, replace=False).astype(np.uint32)[None, :], (2, 16)).copy()
+        q_row = rng_m.normal(scale=1.1, size=(16,)).astype(np.float32)
+        if expect_partial:
+            # slot 0 has ~0.55 top certainty (> 0.4 -> always drafted); slot 1 alternates sharp (~0.85) vs flat (~0.25) by p_idx
+            q0 = np.array([2.6, 1.3, 0.9, 0.2] + [-1.5] * 12, dtype=np.float32)
+            score_m = np.zeros((2, 16, 16), dtype=np.float32)
+            score_m[0, :, :] = q0
+            for p_i in range(16):
+                score_m[1, p_i, :] = (np.array([4.0] + [-1.0] * 15, dtype=np.float32) if p_i % 2 == 0
+                                      else np.zeros(16, dtype=np.float32))
+        else:
+            score_m = np.broadcast_to(q_row[None, None, :], (2, 16, 16)).copy()
+        ch_m = Chooser(samp, seed=None)
+        N_draws = 8_000
+        counts = np.zeros(V, dtype=np.int64)
+        lg2 = mx.stack([p_lg, p_lg])
+        lg3 = mx.stack([p_lg, p_lg, p_lg])
+        lg1 = p_lg[None]
+        drafted_n = 0
+        for _ in range(N_draws):
+            ch_m.draft_reset()
+            u = np.array(ch_m.draft_uniforms(2))
+            ds = runner._walk_spec(cand_m, score_m, 2, ch_m, u)
+            drafted_n += len(ds)
+            lg_in = lg1 if len(ds) == 0 else (lg2 if len(ds) == 1 else lg3)
+            y0 = int(ch_m(lg_in).tolist()[0])
+            counts[y0] += 1
+        emp = counts / N_draws
+        max_err = float(np.max(np.abs(emp - p_true)))
+        mean_k = drafted_n / N_draws
+        k_ok = (1.1 < mean_k < 1.9) if expect_partial else True
+        check(max_err < 0.015 and k_ok, f"DFlash _walk_spec marginal exact ({label}): max|emp-p|={max_err:.4f}, mean_k={mean_k:.2f}")
+
+    # 3c. High min_sure (0.999) stops at slot 0 cleanly -> draft=[], _spec_q=[], Chooser falls through to sample_rows
+    runner.min_sure = 0.999
+    ch_hi = Chooser(Sampling(1.0, 0.95, 20, 0.0), seed=None)
+    ch_hi.draft_reset()
+    ds_hi = runner._walk_spec(cand_eq, score_eq, 2, ch_hi, np.array(ch_hi.draft_uniforms(2)))
+    y_hi = ch_hi(tgt_eq[None]).tolist()
+    check(ds_hi == [] and len(y_hi) == 1 and 0 <= y_hi[0] < 16, "DFlash _walk_spec slot-0 cutoff returns [] and Chooser samples normally")
+
+    # 4. CLI _resolve tests (default MTP preserved, --dflash disables MTP & sets draft=7, conflicts rejected)
+    with tempfile.TemporaryDirectory() as td:
+        df_dir = Path(td) / "df"
+        df_dir.mkdir()
+        (df_dir / "model.safetensors").write_bytes(b"")
+        gg = Path(td) / "m.gguf"
+        gg.write_bytes(b"")
+
+        # default: no --dflash -> draft=2
+        a_def = SimpleNamespace(gguf=gg, mtp=None, no_mtp=True, dflash=None, dflash_q8=True, dflash_sure=0.5, draft=None)
+        cli._resolve(a_def)
+        check(a_def.mtp is None and a_def.draft == 2, f"cli._resolve default without --dflash keeps draft=2: {a_def.draft}")
+
+        # --dflash PATH -> mtp=None, draft=7
+        a_df = SimpleNamespace(gguf=gg, mtp=None, no_mtp=False, dflash=str(df_dir), dflash_q8=True, dflash_sure=0.5, draft=None)
+        cli._resolve(a_df)
+        check(a_df.mtp is None and a_df.draft == 7 and a_df.dflash == df_dir, "cli._resolve --dflash disables MTP and defaults draft=7")
+
+        # --dflash + explicit --mtp -> SystemExit
+        a_bad = SimpleNamespace(gguf=gg, mtp=gg, no_mtp=False, dflash=str(df_dir), dflash_q8=True, dflash_sure=0.5, draft=None)
+        conflict = False
+        try:
+            cli._resolve(a_bad)
+        except SystemExit:
+            conflict = True
+        check(conflict, "cli._resolve rejects --dflash combined with explicit --mtp")
+
+        # invalid --dflash-sure -> SystemExit
+        a_bad_s = SimpleNamespace(gguf=gg, mtp=None, no_mtp=False, dflash=str(df_dir), dflash_q8=True, dflash_sure=1.5, draft=None)
+        bad_sure = False
+        try:
+            cli._resolve(a_bad_s)
+        except SystemExit:
+            bad_sure = True
+        check(bad_sure, "cli._resolve rejects --dflash-sure outside [0, 1]")
+
+    # 5. store.check DFlash2 compatibility
+    m_tiny = _tiny_model(with_mtp=False)
+    fp = store.fingerprint(m_tiny)
+    info_base = {"model": fp, "dense": store._dense(m_tiny), "kv_dtype": "float16", "mtp": False}
+    df_fp = {"taps": [19], "block": 8, "window": 2048, "q8": True, "weights": "abc"}
+    st_df = SimpleNamespace(model=m_tiny, kv_dtype=mx.float16, dflash=SimpleNamespace(fingerprint=df_fp))
+    st_plain = SimpleNamespace(model=m_tiny, kv_dtype=mx.float16, dflash=None)
+    # plain server can still load a session saved with dflash metadata
+    store.check(st_plain, {**info_base, "dflash": df_fp})
+    # dflash server accepts matching fingerprint and refuses missing/mismatched
+    store.check(st_df, {**info_base, "dflash": df_fp})
+    refused = True
+    for bad_info in (info_base, {**info_base, "dflash": {**df_fp, "q8": False}}):
+        try:
+            store.check(st_df, bad_info)
+            refused = False
+        except ValueError:
+            pass
+    check(refused, "store.check enforces DFlash2 fingerprint when active and allows plain trunk load when inactive")
+
+    # 6. MAX_CONTEXT multi-token speculative pass emits all accepted drafts before firing "context"
+    from qwen4.server import MAX_CONTEXT, Engine, Job, Stream
+
+    eng_ctx = object.__new__(Engine)
+    eng_ctx.tok = SimpleNamespace(stop_ids=set(), token_bytes=lambda t: b"a")
+    finished_reasons = []
+    emitted_toks = []
+    eng_ctx._finish = lambda st, reason: finished_reasons.append((reason, list(st.generated)))
+    eng_ctx._events = lambda st, evs: False
+    job_ctx = Job([1], Sampling(0.0, 1.0, 0, 0.0), max_tokens=100, seed=None, thinking=False, use_cache=False)
+    st_ctx = Stream(job_ctx, SimpleNamespace(n_tokens=MAX_CONTEXT - 2), 1, "none", [], None)
+    st_ctx.parser = SimpleNamespace(state="content", feed=lambda t: [])
+    # 4 accepted tokens in one pass ending right at MAX_CONTEXT - 2 -> all 4 emitted, "context" fires only on idx=3 (rem=0)
+    toks_ctx = [10, 11, 12, 13]
+    for idx, t in enumerate(toks_ctx):
+        emitted_toks.append(t)
+        if eng_ctx._emit(st_ctx, t, None, rem=len(toks_ctx) - 1 - idx):
+            break
+    check(emitted_toks == [10, 11, 12, 13] and finished_reasons == [("context", [10, 11, 12, 13])],
+          "MAX_CONTEXT multi-token speculative pass emits all accepted drafts before stopping",
+          f"emitted={emitted_toks}, finished={finished_reasons}")
+
+
 def main() -> None:
     test_read_only_head()
     test_attn_prep_all_offsets()
@@ -647,6 +938,7 @@ def main() -> None:
     test_leviathan_speculative()
     test_server_hardening()
     test_wave2_critic_regressions()
+    test_wave3_gguf_and_dflash()
     print("FAILED: " + ", ".join(FAILS) if FAILS else "all ok")
     sys.exit(1 if FAILS else 0)
 

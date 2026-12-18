@@ -64,10 +64,16 @@ def _common(p: argparse.ArgumentParser) -> None:
                         "`own` for the table the GGUF comes with)")
     p.add_argument("--mtp", type=Path, default=None, help=f"the MTP drafter GGUF (default: the one in {DEFAULT_MTP_DIR}, if any)")
     p.add_argument("--no-mtp", action="store_true", help="decode without drafting")
+    p.add_argument("--dflash", nargs="?", const="auto", default=None, metavar="PATH",
+                   help="use DFlash2 block drafting instead of MTP (default directory: ~/models/qwen4/dflash2)")
+    p.add_argument("--dflash-q8", action=argparse.BooleanOptionalAction, default=True,
+                   help="hold DFlash2 projections as Q8_0 (~0.5 GB, ~2.5 ms/block; --no-dflash-q8 for BF16)")
+    p.add_argument("--dflash-sure", type=float, default=0.5, metavar="P",
+                   help="DFlash2 cumulative confidence cutoff in [0, 1] (default 0.5; 0 drafts all --draft slots)")
     p.add_argument("--lora", type=Path, default=None,
                    help="a LoRA adapter on the attention projections (PEFT's adapter_model.safetensors, or its directory), merged in as the model loads (qwen4/lora.py)")
     p.add_argument("--lora-scale", type=float, default=1.0, help="times the adapter's own scale (default 1; 0: the base model)")
-    p.add_argument("--draft", type=int, default=2, help="tokens the MTP block drafts per pass while one conversation is decoding (default 2; several together draft one each)")
+    p.add_argument("--draft", type=int, default=None, help="tokens drafted per pass while one conversation is decoding (default 2 for MTP, 7 for DFlash2)")
     p.add_argument("--draft-vocab", type=int, default=98_304,
                    help="the MTP block guesses only among token ids below this (default 98304: 99.7%% of the model's own answers; "
                         "its head reads 40%% of the output matrix); 0 for all ids. Output is the same either way")
@@ -84,7 +90,29 @@ def load_lora(args):
 
 def _resolve(args) -> None:
     args.gguf = args.gguf or find_gguf()
-    args.mtp = None if args.no_mtp else (args.mtp or find_mtp())
+    if getattr(args, "dflash", None) is not None:
+        from .dflash import DEFAULT_DIR, find as find_dflash
+
+        if args.mtp is not None:
+            raise SystemExit("qwen4: pass either --dflash or --mtp, not both")
+        if not (0.0 <= args.dflash_sure <= 1.0):
+            raise SystemExit(f"qwen4: --dflash-sure must be in [0, 1], got {args.dflash_sure}")
+        if args.dflash == "auto":
+            p = find_dflash()
+            if p is None:
+                raise SystemExit(f"qwen4: no DFlash2 weights found at {DEFAULT_DIR}")
+            args.dflash = p
+        else:
+            args.dflash = Path(args.dflash)
+            if not (args.dflash / "model.safetensors").exists():
+                raise SystemExit(f"qwen4: no model.safetensors in {args.dflash}")
+        args.mtp = None
+        if args.draft is None:
+            args.draft = 7
+    else:
+        args.mtp = None if args.no_mtp else (args.mtp or find_mtp())
+        if args.draft is None:
+            args.draft = 2
     if hasattr(args, "mmproj"):
         args.mmproj = None if args.no_vision else (args.mmproj or find_mmproj())
 
@@ -102,7 +130,12 @@ def chat(args) -> None:
     effort = normalize_effort(args.effort)
     t0 = time.perf_counter()
     model = Qwen4.from_gguf(str(args.gguf), dense_q8=args.q8, mtp_path=str(args.mtp) if args.mtp else None, lora=load_lora(args), engram=engram_arg(args))
-    stepper = Stepper(model, kv_dtype=kv_dtype(args.kv), fast_read=args.fast_read)
+    dflash_model = None
+    if args.dflash is not None:
+        from .dflash import DFlash2
+
+        dflash_model = DFlash2(args.dflash, q8=args.dflash_q8)
+    stepper = Stepper(model, kv_dtype=kv_dtype(args.kv), fast_read=args.fast_read, dflash=dflash_model, dflash_sure=args.dflash_sure)
     stepper.set_draft_vocab(args.draft_vocab)
     print(f"loaded in {time.perf_counter() - t0:.1f}s; effort {effort}. Empty line to quit.", file=sys.stderr)
     messages = [{"role": "system", "content": args.system}] if args.system else []
@@ -135,7 +168,7 @@ def chat(args) -> None:
                 picks.append(sample(lg[row], sampling, sub))
             return mx.stack(picks)
 
-        dec = Decoder(sess, choose, args.draft if args.mtp else 0, tok.stop_ids)
+        dec = Decoder(sess, choose, args.draft if (args.mtp or dflash_model is not None) else 0, tok.stop_ids)
         for t in dec.tokens(logits):
             n += 1
             for kind, val in parser.feed(t):

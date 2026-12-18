@@ -16,7 +16,9 @@ is. `tests/qwen4_dflash.py taps` measures the candidates; `TAP` is the one that 
 
 from __future__ import annotations
 
+import hashlib
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -266,11 +268,15 @@ class DFlash2:
         k = self.top_k
         # the k likeliest of the vocabulary: they lie in the k chunks with the largest maxima, so only those are sorted
         E, n, ch = U.shape[0], U.shape[1], 512
-        Up = (mx.concatenate([U, mx.full((E, -n % ch), -mx.inf)], axis=1) if n % ch else U).reshape(E, -1, ch)
-        top = mx.argpartition(-Up.max(axis=-1), k - 1, axis=-1)[:, :k]
-        sub = mx.take_along_axis(Up, top[:, :, None], axis=1).reshape(E, k * ch)
-        j = mx.argpartition(-sub, k - 1, axis=-1)[:, :k]
-        cand, unary = mx.take_along_axis(top, j // ch, axis=-1) * ch + j % ch, mx.take_along_axis(sub, j, axis=-1)
+        if n <= k * ch:
+            j = mx.argpartition(-U, k - 1, axis=-1)[:, :k]
+            cand, unary = j, mx.take_along_axis(U, j, axis=-1)
+        else:
+            Up = (mx.concatenate([U, mx.full((E, -n % ch), -mx.inf)], axis=1) if n % ch else U).reshape(E, -1, ch)
+            top = mx.argpartition(-Up.max(axis=-1), k - 1, axis=-1)[:, :k]
+            sub = mx.take_along_axis(Up, top[:, :, None], axis=1).reshape(E, k * ch)
+            j = mx.argpartition(-sub, k - 1, axis=-1)[:, :k]
+            cand, unary = mx.take_along_axis(top, j // ch, axis=-1) * ch + j % ch, mx.take_along_axis(sub, j, axis=-1)
         order = mx.argsort(-unary, axis=-1)
         cand, unary = mx.take_along_axis(cand, order, axis=-1), mx.take_along_axis(unary, order, axis=-1)
         pred = mx.concatenate([mx.broadcast_to(anchor.reshape(1, 1).astype(cand.dtype), (1, k)), cand[:-1]])
@@ -356,3 +362,184 @@ class Drafting:
         out = D.walk(np.array(cand), np.array(score))
         self.seconds += time.perf_counter() - t0
         return out
+
+
+@dataclass
+class DFlashState:
+    """One conversation's sliding-window DFlash2 context: 2 * n_layers immutable arrays of shape [W, HKV, DH]
+    (`W = window - 1`). Immutability lets `Session.fork` / `snapshot` share `ctx` zero-copy."""
+
+    ctx: tuple[mx.array, ...]
+    n: int = 0
+    pending: int = 0  # lazy `extend` calls since last `mx.eval(ctx)`
+
+
+class DFlashRunner:
+    """Shared compiled DFlash2 drafter owned by a `Stepper`, serving any number of sessions via `DFlashState`."""
+
+    LAZY_MAX = 4  # flush lazy `extend` graphs after this many non-drafting steps
+
+    def __init__(self, D: DFlash2, stepper, min_sure: float = 0.5):
+        assert all(stepper.cfg.recurrent[k + 1] for k in D.taps), "the step hands back a tap where the next layer's read is made: a recurrent layer"
+        assert all(k + 1 != stepper.cfg.ple_layer for k in D.taps), "tapped layers cannot collide with ple_layer"
+        self.D = D
+        self.min_sure = float(min_sure)
+        self._tok_embd = stepper.model.w.tok_embd
+        self._out_m = stepper.model.w.output
+        self._sw = stepper.sw
+        W = D.window - 1
+        self._zero_ctx = tuple(mx.zeros((W, D.HKV, D.DH), dtype=mx.float32) for _ in range(2 * len(D.layers)))
+        mx.eval(self._zero_ctx)
+        h = hashlib.sha256()
+        for a in (D.hidden_norm, D.norm, D.hp):
+            h.update(np.asarray(a, dtype=np.float32).tobytes())
+        self.fingerprint = {
+            "taps": list(D.taps),
+            "block": D.block,
+            "window": D.window,
+            "q8": bool(D.q8),
+            "weights": h.hexdigest()[:16],
+        }
+        self.seconds = 0.0
+        self.vocab = 0
+        self._head_fn = None
+        self._fn = None
+        self.set_vocab(stepper.draft_vocab)
+
+    def set_vocab(self, n: int | None) -> None:
+        """Restrict the drafter's head to the first `n` token ids (None or 0: full vocabulary)."""
+        from .model import Q8
+
+        out_rows = self._sw.output.shape[0]
+        n = out_rows if not n else max(self.D.top_k, min(int(n), out_rows))
+        if n == self.vocab and self._fn is not None:
+            return
+        self.vocab = n
+        if isinstance(self._out_m, Q8):
+            w, s, b = self._out_m.w[:n], self._out_m.scales[:n], self._out_m.biases[:n]
+            self._head_fn = lambda hs, w=w, s=s, b=b: mx.quantized_matmul(hs, w, s, b, transpose=True, group_size=32, bits=8)
+        else:
+            out = self._sw.output
+            head = out if n == out_rows else type(out)(*[a[:n] for a in out.arrays()])
+            self._head_fn = lambda hs, h=head: K.matvec([h], hs)
+        self._fn = mx.compile(self._block)
+
+    def new_state(self) -> DFlashState:
+        return DFlashState(self._zero_ctx, 0, 0)
+
+    def extend(self, state: DFlashState, F: mx.array, skipped: int = 0, lazy: bool = True) -> None:
+        """Ingest taps `F [N, len(taps) * d]` at positions `state.n + skipped ..` into `state`."""
+        W = self.D.window - 1
+        extra = max(0, F.shape[0] - W)
+        if extra:
+            F = F[extra:]
+            skipped += extra
+        N = F.shape[0]
+        if N == 0:
+            state.n += skipped
+            return
+        new = self.D.context(F, state.n + skipped)
+        flat = [a for kv in new for a in kv]
+        state.ctx = tuple(a if N >= W else mx.concatenate([old[N:], a]) for old, a in zip(state.ctx, flat))
+        state.n += skipped + N
+        state.pending += 1
+        if not lazy or state.pending >= self.LAZY_MAX:
+            mx.eval(state.ctx)
+            state.pending = 0
+
+    def eval_state(self, state: DFlashState) -> None:
+        if state.pending:
+            mx.eval(state.ctx)
+            state.pending = 0
+
+    def _block(self, ids: mx.array, L_arr: mx.array, *ctx):
+        D = self.D
+        B, W = D.block, D.window - 1
+        pos = L_arr + mx.arange(B, dtype=mx.int32)
+        k = mx.concatenate([L_arr + mx.arange(-W, 0, dtype=mx.int32), pos])[None, :]
+        q = pos[:, None]
+        ok = (k <= q) & ((q - k) < D.window) & (k >= 0)
+        mask = mx.where(ok, mx.array(0.0, dtype=mx.float32), mx.array(-mx.inf, dtype=mx.float32))
+        x = self._tok_embd.rows(ids).astype(mx.float32)
+        h = D.hidden(x, pos, [(ctx[2 * i], ctx[2 * i + 1]) for i in range(len(D.layers))], mask)
+        return D.lattice(h, ids[:1], self._head_fn)
+
+    def _walk_spec(self, cand: np.ndarray, score: np.ndarray, width: int, pick, uniforms: np.ndarray) -> list[int]:
+        """Sample drafts from the 16-candidate lattice for exact Leviathan rejection sampling (`Chooser._spec_verify`).
+
+        The cumulative confidence cutoff is evaluated *before* drawing slot `e` (using only `max(q_e)` from prior
+        drafts), so conditional on drafting slot `e`, `d_e ~ q_e` unconditionally and target marginals remain exact.
+        """
+        s = pick.sampling
+        out, p_idx, prod = [], 0, 1.0
+        for e in range(width):
+            raw = score[e, p_idx].astype(np.float64)
+            # Pre-draw cutoff uses unscaled selector certainty (same scale as `DFlash2.walk`, independent of
+            # request temperature) and depends only on prior drafts d_0..d_{e-1}, preserving exact target marginals.
+            raw_ex = np.exp(raw - raw.max())
+            c_e = float(raw_ex.max() / raw_ex.sum())
+            if prod * c_e < self.min_sure:
+                break
+            prod *= c_e
+            lg = raw / s.temperature
+            order = np.argsort(-lg, kind="stable")
+            lg_s = lg[order]
+            if 0 < s.top_k < len(lg_s):
+                order = order[: s.top_k]
+                lg_s = lg_s[: s.top_k]
+            ex = np.exp(lg_s - lg_s[0])
+            p = ex / ex.sum()
+            if s.top_p < 1.0 or s.min_p > 0.0:
+                keep = (np.cumsum(p) - p) < s.top_p
+                if s.min_p > 0.0:
+                    keep = keep & (p >= s.min_p * p[0])
+                keep[0] = True
+                p = np.where(keep, p, 0.0)
+                p /= p.sum()
+            p32 = p.astype(np.float32)
+            p32 /= p32.sum()
+            nz = np.flatnonzero(p32 > 0.0)
+            cdf = np.cumsum(p32[nz], dtype=np.float64)
+            cdf /= cdf[-1]
+            j = int(nz[min(int(np.searchsorted(cdf, float(uniforms[e]), side="right")), len(nz) - 1)])
+            c_idx = int(order[j])
+            q_p = np.zeros(cand.shape[1], dtype=np.float32)
+            q_p[order] = p32
+            d_tok = int(cand[e, c_idx])
+            pick.draft_record(d_tok, float(q_p[c_idx]), cand[e], q_p)
+            out.append(d_tok)
+            p_idx = c_idx
+        return out
+
+    def draft(self, state: DFlashState, anchor: int, width: int, pick=None) -> list[int]:
+        """Up to `width` guesses following `anchor`, stopping once cumulative confidence drops below `min_sure`."""
+        if pick is not None:
+            pick.draft_reset()
+        D = self.D
+        width = min(int(width), D.block - 1)
+        if width <= 0:
+            return []
+        t0 = time.perf_counter()
+        ids = mx.array([anchor] + [D.mask_id] * (D.block - 1), dtype=mx.uint32)
+        L_arr = mx.array([state.n], dtype=mx.int32)
+        cand, score = self._fn(ids, L_arr, *state.ctx)
+        if pick is not None:
+            u = pick.draft_uniforms(width)
+            mx.eval(cand, score, u, state.ctx)
+            state.pending = 0
+            out = self._walk_spec(np.array(cand), np.array(score), width, pick, np.array(u))
+        else:
+            mx.eval(cand, score, state.ctx)
+            state.pending = 0
+            ds, sure = D.walk(np.array(cand), np.array(score))
+            out, prod = [], 1.0
+            for k in range(width):
+                prod *= sure[k]
+                if prod < self.min_sure:
+                    break
+                out.append(ds[k])
+        self.seconds += time.perf_counter() - t0
+        return out
+
+    def close(self) -> None:
+        self.D = self._fn = self._head_fn = self._zero_ctx = self._tok_embd = self._out_m = self._sw = None

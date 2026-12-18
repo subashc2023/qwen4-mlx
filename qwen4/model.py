@@ -385,11 +385,23 @@ class Weights:
         # where its bytes are in the mapped file, for `Qwen4.ple_hint`
         self.ple_map, self.ple_off, self.ple_row_bytes = t.file.mm, t.offset, self.ple_table[0].nbytes
         self.ple_form = "bf16" if t.ggml_type == BF16 else "q8"
+        self._ple_file = t.file  # keeps the shard mapped (even when `engram is None`); assigned after `ple_table` so teardown drops the view first
         self.engram = engram  # keeps its file mapped
         if lora is not None:
             lora.check()
         if verbose:
             print(f"\r  loaded in {time.time() - t0:.1f} s, {mx.get_active_memory() / 2**30:.1f} GB")
+
+    def close(self) -> None:
+        """Release the n-gram table's mapped view and close its underlying file(s)."""
+        self.ple_table = None
+        self.ple_map = None
+        engram, self.engram = self.engram, None
+        ple_file, self._ple_file = self._ple_file, None
+        if engram is not None:
+            engram.close()
+        elif ple_file is not None:
+            ple_file.close()
 
 
 def load_mtp(path: str, cfg: Config, dense_q8: bool = False) -> dict:
@@ -774,6 +786,12 @@ class Qwen4:
         self._hc_shape = mx.zeros((self.cfg.hc,))
         self._ple_cond = threading.Condition()
         self._ple_active = 0
+
+    def close(self) -> None:
+        """Wait for any in-flight n-gram prefetch and close mapped weight files cleanly."""
+        self.ple_drain()
+        if hasattr(self.w, "close"):
+            self.w.close()
 
     @classmethod
     def from_gguf(cls, path: str, verbose: bool = False, dense_q8: bool = False, mtp_path: str | None = None, lora=None,
@@ -1403,16 +1421,17 @@ class Qwen4:
     # --- whole model --------------------------------------------------------
 
     def __call__(self, tokens: list[int], cache: Cache, last_only: bool = True, e: mx.array | None = None, f16_attn: bool = False,
-                 rows: list | None = None, x16: bool = False) -> mx.array:
+                 rows: list | None = None, x16: bool = False, tap_at: dict | None = None) -> mx.array:
         """Run tokens after what cache holds. Returns logits [T, vocab] (or [1, vocab]). e: their n-gram rows, if
         already fetched (`ple_fetch`). f16_attn: the trunk's attention in float16 where that is faster.
         rows: [(i, array [n, d])], the vision encoder's rows for tokens i .. i + n - 1, which are image rows (their
         images already in `cache.images`). x16: a chunk's 8-bit products on float16 inputs (see `_x16`; the head's
-        stay float32), and `cache.finite` set for the caller to check."""
+        stay float32), and `cache.finite` set for the caller to check. tap_at: optional dict `{layer_idx: None}`
+        populated with each requested layer's attention-input `hc_mix` `[T, d]` in float32 (zero extra compute)."""
         global _x16
         was, _x16 = _x16, x16 and len(tokens) >= 64  # a prompt chunk, not a few tokens
         try:
-            R = self._trunk(tokens, cache, e, f16_attn, rows)
+            R = self._trunk(tokens, cache, e, f16_attn, rows, tap_at)
             cache.finite = mx.isfinite(R).all() if _x16 else None
         finally:
             _x16 = was
@@ -1421,7 +1440,8 @@ class Qwen4:
         h, _ = self.hc_mix(R, self.w.out_hc)
         return self.w.output @ h
 
-    def _trunk(self, tokens: list[int], cache: Cache, e: mx.array | None, f16_attn: bool, rows: list | None) -> mx.array:
+    def _trunk(self, tokens: list[int], cache: Cache, e: mx.array | None, f16_attn: bool, rows: list | None,
+               tap_at: dict | None = None) -> mx.array:
         """The layers over tokens (and the MTP block over the pairs they complete); the residual streams [T, hc, d]."""
         c = self.cfg
         T = len(tokens)
@@ -1444,6 +1464,8 @@ class Qwen4:
                     e = self.ple_embed(self.ple_rows(cache, T))
                 R = self.ple(L, R, e, cache)
             y, inj = self.hc_mix(R, L["hc_attn"])
+            if tap_at is not None and i in tap_at:
+                tap_at[i] = y.astype(mx.float32)
             st = cache.layers[i]
             if c.recurrent[i]:
                 y = self.linear_attn(L, y, st)

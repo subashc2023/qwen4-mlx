@@ -143,6 +143,14 @@ def _arrays(session) -> dict:
         hs = cache.mtp_pending()
         if hs is not None:
             out["mtp.hs"] = hs
+    if getattr(session, "dflash", None) is not None:
+        runner = session.stepper.dflash
+        runner.eval_state(session.dflash)
+        W = runner.D.window - 1
+        valid = min(cache.pos, W)
+        for i in range(len(runner.D.layers)):
+            out[f"dflash.L{i}.k"] = session.dflash.ctx[2 * i][W - valid :]
+            out[f"dflash.L{i}.v"] = session.dflash.ctx[2 * i + 1][W - valid :]
     return out
 
 
@@ -161,10 +169,15 @@ def save(session, path, meta: dict | None = None, logits: mx.array | None = None
         n = a.nbytes
         header[name] = {"dtype": _DT[a.dtype][0], "shape": list(a.shape), "data_offsets": [offset, offset + n]}
         offset += n
-    header["__metadata__"] = {"format": FORMAT, "version": str(VERSION), "info": json.dumps({
+    info_d = {
         "model": fingerprint(session.model), "dense": _dense(session.model), "pos": cache.pos, "cap": cache.cap,
         "kv_dtype": next(name for name, dt in _KV.items() if dt == cache.kv_dtype),
-        "mtp": cache.mtp is not None, "mtp_n": cache.mtp_n, "tokens": list(map(int, cache.tokens)), "images": [list(map(int, im)) for im in cache.images], "meta": meta or {}})}
+        "mtp": cache.mtp is not None, "mtp_n": cache.mtp_n, "tokens": list(map(int, cache.tokens)),
+        "images": [list(map(int, im)) for im in cache.images], "meta": meta or {},
+    }
+    if getattr(session, "dflash", None) is not None:
+        info_d["dflash"] = session.stepper.dflash.fingerprint
+    header["__metadata__"] = {"format": FORMAT, "version": str(VERSION), "info": json.dumps(info_d)}
     head = json.dumps(header, separators=(",", ":")).encode()
     head += b" " * (-len(head) % 8)
     tmp = f"{path}.tmp{os.getpid()}"
@@ -224,8 +237,12 @@ def check(stepper, info: dict) -> None:
         raise ValueError(f"saved with {info.get('dense', 'bf16')} dense matrices")
     if _KV[info["kv_dtype"]] != stepper.kv_dtype and stepper.kv_dtype != mx.int8:  # the 8-bit cache takes a float one in (`load`)
         raise ValueError(f"saved with a {info['kv_dtype']} key/value cache")
-    if info["mtp"] != (model.mtp is not None):
+    df = getattr(stepper, "dflash", None)
+    want_mtp = model.mtp is not None and df is None
+    if info["mtp"] != want_mtp:
         raise ValueError("saved with" + ("" if info["mtp"] else "out") + " the MTP block")
+    if df is not None and info.get("dflash") != df.fingerprint:
+        raise ValueError("saved without matching DFlash2 state")
 
 
 def load(stepper, path) -> Loaded:
@@ -326,8 +343,37 @@ def load(stepper, path) -> Loaded:
             cache.mtp_kidx_tail = read_tail("mtp.kidx", cache.mtp_n)
             cache.mtp.pooled = grown("mtp.pooled", cache.cap // c.kpool)
         cache.mtp_hs = [read("mtp.hs")] if "mtp.hs" in entries else []
+        df = getattr(stepper, "dflash", None)
+        df_raw = None
+        if df is not None:
+            W = df.D.window - 1
+            valid = min(cache.pos, W)
+            df_raw = []
+            for i in range(len(df.D.layers)):
+                for suffix in ("k", "v"):
+                    name = f"dflash.L{i}.{suffix}"
+                    if name not in entries:
+                        raise ValueError(f"{name}: missing DFlash2 tensor")
+                    e = entries[name]
+                    if e["shape"] != [valid, df.D.HKV, df.D.DH] or e["dtype"] != "F32":
+                        raise ValueError(f"{name}: unexpected shape/dtype {e['shape']}/{e['dtype']} for pos {cache.pos}")
+                    df_raw.append(read(name))
         logits = read("logits") if "logits" in entries else None
         fill()
+        if df is not None:
+            from .dflash import DFlashState
+
+            W = df.D.window - 1
+            valid = min(cache.pos, W)
+            if valid == 0:
+                sess.dflash = df.new_state()
+            elif valid < W:
+                pad = mx.zeros((W - valid, df.D.HKV, df.D.DH), dtype=mx.float32)
+                ctx = tuple(mx.concatenate([pad, a]) for a in df_raw)
+                mx.eval(ctx)
+                sess.dflash = DFlashState(ctx, cache.pos, 0)
+            else:
+                sess.dflash = DFlashState(tuple(df_raw), cache.pos, 0)
     if len(cache.tokens) != cache.pos:
         raise ValueError("the token ids do not match the context")
     return Loaded(sess, info["tokens"], info["meta"], logits)
