@@ -185,43 +185,69 @@ class DFlash2:
 
     # --- pieces -------------------------------------------------------------
 
-    def rope(self, x: mx.array, pos: mx.array) -> mx.array:
-        """x [n, heads, DH] turned to positions pos [n]: every pair (i, i + DH/2), the whole head."""
-        ang = pos.astype(mx.float32)[:, None] * self.inv_freq
-        cos, sin = mx.cos(ang)[:, None, :], mx.sin(ang)[:, None, :]
-        h = self.DH // 2
+    @staticmethod
+    def _qmm(mat, x: mx.array) -> mx.array:
+        """Q8_0 matrix-vector/matrix product on float16 inputs (Apple Silicon matrix-unit path)."""
+        xh = x if x.dtype == mx.float16 else x.astype(mx.float16)
+        return mx.quantized_matmul(xh, mat.w, mat.scales, mat.biases, transpose=True, group_size=32, bits=8)
+
+    @staticmethod
+    def _apply_rope(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
+        h = x.shape[-1] // 2
         a, b = x[..., :h], x[..., h:]
         return mx.concatenate([a * cos - b * sin, b * cos + a * sin], axis=-1)
 
-    def _conv(self, x: mx.array, delta: mx.array, base: mx.array) -> mx.array:
-        """y_t = k_t0 * x_t + k_t1 * x_(t-1) within the block (its first row has no row before it).
-        x [B, d]; delta [B, tap, groups]; base [tap, d]."""
-        coef = base[None] + mx.repeat(delta, self.group, axis=-1)
-        prev = mx.concatenate([mx.zeros_like(x[:1]), x[:-1]])
-        return coef[:, 0] * x + coef[:, 1] * prev
+    def rope(self, x: mx.array, pos: mx.array) -> mx.array:
+        """x [n, heads, DH] turned to positions pos [n]: every pair (i, i + DH/2), the whole head."""
+        ang = pos.astype(mx.float32)[:, None] * self.inv_freq
+        return self._apply_rope(x, mx.cos(ang)[:, None, :], mx.sin(ang)[:, None, :])
 
-    def _conv_in(self, C: _Conv, u: mx.array):
-        """The convolution before a sublayer, and the kernel for the one after it (both from the sublayer's normed input)."""
-        dl = (C.proj @ u if self.q8 else K.matvec([C.proj], u)).reshape(u.shape[0], 2, 2, self.d // self.group)
-        return self._conv(u, dl[:, 0], C.base[0]), dl[:, 1]
+    def _conv_batched(self, x: mx.array, delta: mx.array, base: mx.array) -> mx.array:
+        """Batched block conv with strict lane isolation (slot 0 of every lane sees prev = 0).
+        x [B, block, d]; delta [B, block, tap, groups]; base [tap, d]."""
+        coef = base[None, None] + mx.repeat(delta, self.group, axis=-1)
+        prev = mx.concatenate([mx.zeros_like(x[:, :1, :]), x[:, :-1, :]], axis=1)
+        return coef[:, :, 0] * x + coef[:, :, 1] * prev
 
-    def context(self, F: mx.array, pos0: int) -> list:
-        """The main model's taps F [N, 5 * d] of positions pos0.. as each layer's keys and values, (K, V) [N, HKV, DH]."""
+    def _conv_in_batched(self, C: _Conv, u: mx.array):
+        """Pre-sublayer conv and post-sublayer kernel deltas for batched u [B, block, d]."""
+        B, blk, d = u.shape
+        u2 = u.reshape(B * blk, d)
+        dl = (self._qmm(C.proj, u2).astype(mx.float32) if self.q8 else K.matvec([C.proj], u2)).reshape(B, blk, 2, 2, d // self.group)
+        return self._conv_batched(u, dl[:, :, 0], C.base[0]), dl[:, :, 1]
+
+    def _context_gnd(self, F: mx.array, pos0, dtype: mx.Dtype | None = None) -> list[mx.array]:
+        """Taps F [N, 5 * d] at positions pos0.. -> flat [k0, v0, ..., k_{L-1}, v_{L-1}], each [HKV, N, DH]."""
         N, n = F.shape[0], self.HKV * self.DH
+        out_dt = dtype if dtype is not None else (mx.float16 if self.q8 else mx.float32)
+        pos = pos0 + mx.arange(N, dtype=mx.int32)
+        ang = pos.astype(mx.float32)[:, None] * self.inv_freq
+        cos, sin = mx.cos(ang)[:, None, :], mx.sin(ang)[:, None, :]
+        flat = []
         if self.q8:
-            C = rms(self.fc @ F, self.hidden_norm)
-            pos = mx.arange(pos0, pos0 + N)
-            kv = mx.concatenate([L.kv @ C for L in self.layers], axis=-1)
+            C = rms(self._qmm(self.fc, F).astype(mx.float32), self.hidden_norm)
+            C16 = C.astype(mx.float16)
+            for L in self.layers:
+                kv = self._qmm(L.kv, C16)
+                k = self._apply_rope(rms(kv[:, :n].astype(mx.float32).reshape(N, self.HKV, self.DH), L.k_norm), cos, sin)
+                v = kv[:, n:].reshape(N, self.HKV, self.DH)
+                flat.append(k.astype(out_dt).transpose(1, 0, 2))
+                flat.append((v if v.dtype == out_dt else v.astype(out_dt)).transpose(1, 0, 2))
         else:
             few = N <= 16  # a pass's new tokens: the kernels; a prompt: MLX's products
             C = rms(K.matvec([self.fc], F) if few else F @ self.fc32.T, self.hidden_norm)
-            pos = mx.arange(pos0, pos0 + N)
             kv = K.matvec([x for L in self.layers for x in (L.k, L.v)], C) if few else mx.concatenate([C @ L.kv32.T for L in self.layers], axis=-1)
-        out = []
-        for i, L in enumerate(self.layers):
-            k, v = kv[:, 2 * i * n : (2 * i + 1) * n], kv[:, (2 * i + 1) * n : (2 * i + 2) * n]
-            out.append((self.rope(rms(k.reshape(N, self.HKV, self.DH), L.k_norm), pos), v.reshape(N, self.HKV, self.DH)))
-        return out
+            for i, L in enumerate(self.layers):
+                k = self._apply_rope(rms(kv[:, 2 * i * n : (2 * i + 1) * n].reshape(N, self.HKV, self.DH), L.k_norm), cos, sin)
+                v = kv[:, (2 * i + 1) * n : (2 * i + 2) * n].reshape(N, self.HKV, self.DH)
+                flat.append((k if k.dtype == out_dt else k.astype(out_dt)).transpose(1, 0, 2))
+                flat.append((v if v.dtype == out_dt else v.astype(out_dt)).transpose(1, 0, 2))
+        return flat
+
+    def context(self, F: mx.array, pos0: int) -> list:
+        """The main model's taps F [N, 5 * d] of positions pos0.. as each layer's keys and values, (K, V) [N, HKV, DH]."""
+        flat = self._context_gnd(F, pos0)
+        return [(flat[2 * i].transpose(1, 0, 2), flat[2 * i + 1].transpose(1, 0, 2)) for i in range(len(self.layers))]
 
     def mask(self, n_ctx: int, L: int) -> mx.array:
         """What block row i (position L + i) may see of n_ctx context rows (positions L - n_ctx .. L - 1) and the
@@ -232,30 +258,87 @@ class DFlash2:
         ok = (k <= q) & (q - k < self.window) & (k >= 0)
         return mx.array(np.where(ok, 0.0, -np.inf).astype(np.float32))
 
+    def _hidden_batched(self, x: mx.array, pos: mx.array, layer_ctxs: list, masks: mx.array) -> mx.array:
+        """Batched 5-layer pass sharing all weight reads across B lanes, with strict per-lane conv & SDPA.
+        x [B, block, d] f32; pos [B, block] i32; layer_ctxs: per-layer ([cK_0..], [cV_0..]) each [G, W, DH];
+        masks [B, 1, block, W + block] bool."""
+        B, blk, d = x.shape
+        H, G, DH, M = self.H, self.HKV, self.DH, B * blk
+        scale = DH**-0.5
+        ang = pos.astype(mx.float32)[..., None] * self.inv_freq
+        cos, sin = mx.cos(ang)[:, :, None, :], mx.sin(ang)[:, :, None, :]
+        sdpa_dt = layer_ctxs[0][0][0].dtype
+        for L, (cKs, cVs) in zip(self.layers, layer_ctxs):
+            u, d_out = self._conv_in_batched(L.attn_conv, rms(x, L.in_norm))
+            u2 = u.reshape(M, d)
+            qkv = self._qmm(L.qkv, u2) if self.q8 else K.matvec([L.q, L.k, L.v], u2)
+            q = self._apply_rope(rms(qkv[:, : H * DH].astype(mx.float32).reshape(B, blk, H, DH), L.q_norm), cos, sin)
+            k = self._apply_rope(rms(qkv[:, H * DH : (H + G) * DH].astype(mx.float32).reshape(B, blk, G, DH), L.k_norm), cos, sin)
+            v = qkv[:, (H + G) * DH :].reshape(B, blk, G, DH)
+            q_s = (q if q.dtype == sdpa_dt else q.astype(sdpa_dt)).transpose(0, 2, 1, 3)  # [B, H, blk, DH]
+            k_s = (k if k.dtype == sdpa_dt else k.astype(sdpa_dt)).transpose(0, 2, 1, 3)  # [B, G, blk, DH]
+            v_s = (v if v.dtype == sdpa_dt else v.astype(sdpa_dt)).transpose(0, 2, 1, 3)  # [B, G, blk, DH]
+            aos = []
+            for b in range(B):
+                keys_b = mx.concatenate([cKs[b], k_s[b]], axis=1)[None]
+                vals_b = mx.concatenate([cVs[b], v_s[b]], axis=1)[None]
+                aos.append(mx.fast.scaled_dot_product_attention(q_s[b : b + 1], keys_b, vals_b, scale=scale, mask=masks[b : b + 1]))
+            ao = (aos[0] if B == 1 else mx.concatenate(aos, axis=0)).transpose(0, 2, 1, 3).reshape(M, H * DH)
+            if self.q8:
+                a = self._qmm(L.o, ao).astype(mx.float32)
+            else:
+                a = K.matvec([L.o], ao.astype(mx.float32) if ao.dtype != mx.float32 else ao)
+            x = x + self._conv_batched(a.reshape(B, blk, d), d_out, L.attn_conv.base[1])
+            u, d_out = self._conv_in_batched(L.mlp_conv, rms(x, L.post_norm))
+            u2 = u.reshape(M, d)
+            if self.q8:
+                gu = self._qmm(L.gu, u2)
+                mid = gu.shape[1] // 2
+                g = gu[:, :mid].astype(mx.float32)
+                # exact power-of-2 prescale keeps SwiGLU -> down_proj well inside float16 range on extreme activations
+                act = (g * mx.sigmoid(g) * gu[:, mid:].astype(mx.float32) * 0.03125).astype(mx.float16)
+                m = self._qmm(L.down, act).astype(mx.float32) * 32.0
+            else:
+                gu = K.matvec([L.gate, L.up], u2)
+                mid = gu.shape[1] // 2
+                g, up = gu[:, :mid], gu[:, mid:]
+                m = K.matvec([L.down], g * mx.sigmoid(g) * up)
+            x = x + self._conv_batched(m.reshape(B, blk, d), d_out, L.mlp_conv.base[1])
+        return rms(x, self.norm)
+
     def hidden(self, x: mx.array, pos: mx.array, ctx: list, mask: mx.array) -> mx.array:
         """The block through the five layers and the last norm. x [B, d] (anchor, then masks); pos [B];
         ctx: per layer (K, V) [n_ctx, HKV, DH]; mask [B, n_ctx + B]."""
-        B, H, G, DH = x.shape[0], self.H, self.HKV, self.DH
-        for L, (cK, cV) in zip(self.layers, ctx):  # (K is the kernels module here: the keys are `keys`)
-            u, d_out = self._conv_in(L.attn_conv, rms(x, L.in_norm))
-            qkv = L.qkv @ u if self.q8 else K.matvec([L.q, L.k, L.v], u)
-            q = self.rope(rms(qkv[:, : H * DH].reshape(B, H, DH), L.q_norm), pos)
-            k = self.rope(rms(qkv[:, H * DH : (H + G) * DH].reshape(B, G, DH), L.k_norm), pos)
-            v = qkv[:, (H + G) * DH :].reshape(B, G, DH)
-            keys = mx.concatenate([cK, k]).transpose(1, 2, 0)[:, None]  # [G, 1, DH, n]
-            vals = mx.concatenate([cV, v]).transpose(1, 0, 2)[:, None]  # [G, 1, n, DH]
-            qg = q.reshape(B, G, H // G, DH).transpose(1, 2, 0, 3)  # [G, H/G, B, DH]: key head g serves query heads g * H/G ..
-            p = mx.softmax((qg @ keys) * DH**-0.5 + mask, axis=-1)
-            ao = (p @ vals).transpose(2, 0, 1, 3).reshape(B, H * DH)
-            a = L.o @ ao if self.q8 else K.matvec([L.o], ao)
-            x = x + self._conv(a, d_out, L.attn_conv.base[1])
-            u, d_out = self._conv_in(L.mlp_conv, rms(x, L.post_norm))
-            gu = L.gu @ u if self.q8 else K.matvec([L.gate, L.up], u)
-            g, up = gu[:, : gu.shape[1] // 2], gu[:, gu.shape[1] // 2 :]
-            act = g * mx.sigmoid(g) * up
-            m = L.down @ act if self.q8 else K.matvec([L.down], act)
-            x = x + self._conv(m, d_out, L.mlp_conv.base[1])
-        return rms(x, self.norm)
+        layer_ctxs = [([cK.transpose(1, 0, 2)], [cV.transpose(1, 0, 2)]) for cK, cV in ctx]
+        bmask = (mask if mask.dtype == mx.bool_ else (mask == 0))[None, None, :, :]
+        return self._hidden_batched(x[None], pos[None], layer_ctxs, bmask)[0]
+
+    def lattice_batched(self, h: mx.array, anchors: mx.array, head) -> tuple[mx.array, mx.array]:
+        """Batched slot candidates and selector scores. h [B, block, d]; anchors [B];
+        head: [B * E, d] -> logits [B * E, vocab] (f16 or f32).
+        Returns cand [B, E, top_k] and score [B, E, top_k, top_k] (f32)."""
+        B, blk, d = h.shape
+        E = blk - 1
+        hs = h[:, 1:, :]
+        U = head(hs.reshape(B * E, d))
+        k, BE, n, ch = self.top_k, B * E, U.shape[1], 128
+        # the k likeliest of the vocabulary: they lie in the k chunks with the largest maxima, so only those are sorted
+        if n <= k * ch:
+            j = mx.argpartition(-U, k - 1, axis=-1)[:, :k]
+            cand, unary = j, mx.take_along_axis(U, j, axis=-1)
+        else:
+            Up = (mx.concatenate([U, mx.full((BE, -n % ch), -mx.inf, dtype=U.dtype)], axis=1) if n % ch else U).reshape(BE, -1, ch)
+            top = mx.argpartition(-Up.max(axis=-1), k - 1, axis=-1)[:, :k]
+            sub = mx.take_along_axis(Up, top[:, :, None], axis=1).reshape(BE, k * ch)
+            j = mx.argpartition(-sub, k - 1, axis=-1)[:, :k]
+            cand, unary = mx.take_along_axis(top, j // ch, axis=-1) * ch + j % ch, mx.take_along_axis(sub, j, axis=-1)
+        unary = unary.astype(mx.float32)
+        order = mx.argsort(-unary, axis=-1)
+        cand = mx.take_along_axis(cand, order, axis=-1).reshape(B, E, k)
+        unary = mx.take_along_axis(unary, order, axis=-1).reshape(B, E, k)
+        pred = mx.concatenate([mx.broadcast_to(anchors.reshape(B, 1, 1).astype(cand.dtype), (B, 1, k)), cand[:, :-1, :]], axis=1)
+        left = self.A[pred].astype(mx.float32) * (hs @ self.hp.T)[:, :, None, :]  # [B, E, p, r]
+        return cand, unary[:, :, None, :] + left @ self.B[cand].astype(mx.float32).transpose(0, 1, 3, 2)
 
     def lattice(self, h: mx.array, anchor: mx.array, head) -> tuple[mx.array, mx.array]:
         """The slots' candidates and their scores. h [B, d] from `hidden`; anchor [1] the block's first token;
@@ -263,25 +346,8 @@ class DFlash2:
         Returns cand [B - 1, top_k] (each slot's likeliest tokens, best first) and score [B - 1, top_k, top_k]:
         score[e, p, c] is candidate c of slot e when the slot before chose its candidate p (slot 0: any p, the
         anchor comes before it)."""
-        hs = h[1:]
-        U = head(hs).astype(mx.float32)
-        k = self.top_k
-        # the k likeliest of the vocabulary: they lie in the k chunks with the largest maxima, so only those are sorted
-        E, n, ch = U.shape[0], U.shape[1], 512
-        if n <= k * ch:
-            j = mx.argpartition(-U, k - 1, axis=-1)[:, :k]
-            cand, unary = j, mx.take_along_axis(U, j, axis=-1)
-        else:
-            Up = (mx.concatenate([U, mx.full((E, -n % ch), -mx.inf)], axis=1) if n % ch else U).reshape(E, -1, ch)
-            top = mx.argpartition(-Up.max(axis=-1), k - 1, axis=-1)[:, :k]
-            sub = mx.take_along_axis(Up, top[:, :, None], axis=1).reshape(E, k * ch)
-            j = mx.argpartition(-sub, k - 1, axis=-1)[:, :k]
-            cand, unary = mx.take_along_axis(top, j // ch, axis=-1) * ch + j % ch, mx.take_along_axis(sub, j, axis=-1)
-        order = mx.argsort(-unary, axis=-1)
-        cand, unary = mx.take_along_axis(cand, order, axis=-1), mx.take_along_axis(unary, order, axis=-1)
-        pred = mx.concatenate([mx.broadcast_to(anchor.reshape(1, 1).astype(cand.dtype), (1, k)), cand[:-1]])
-        left = self.A[pred].astype(mx.float32) * (hs @ self.hp.T)[:, None, :]  # [E, p, r]
-        return cand, unary[:, None, :] + left @ self.B[cand].astype(mx.float32).transpose(0, 2, 1)
+        cand, score = self.lattice_batched(h[None], anchor.reshape(1), head)
+        return cand[0], score[0]
 
     @staticmethod
     def walk(cand: np.ndarray, score: np.ndarray) -> tuple[list[int], list[float]]:
@@ -309,65 +375,55 @@ class DFlash2:
 
 
 class Drafting:
-    """One conversation's side of the drafter: each layer's keys and values for the last `window` - 1 positions the
-    main model has taken in (older ones are out of every block's sight), in buffers of a fixed size so the block's
-    pass is traced once."""
+    """One conversation's side of the drafter: each layer's keys and values for the last `window` positions the
+    main model has taken in, held in a fixed-size float16 ring buffer so the block pass is traced once."""
 
     def __init__(self, D: DFlash2, stepper, use_draft_vocab: bool = True):
-        from .model import Q8
+        self.D = D
+        self.runner = DFlashRunner(D, stepper, min_sure=0.0)
+        if not use_draft_vocab:
+            self.runner.set_vocab(None)
+        self.state = self.runner.new_state()
 
-        self.D, self.model, self.n = D, stepper.model, 0
-        assert all(stepper.cfg.recurrent[k + 1] for k in D.taps), "the step hands back a tap where the next layer's read is made: a recurrent layer"
-        out_m = stepper.model.w.output
-        n = stepper.sw.draft_output.shape[0] if use_draft_vocab else stepper.sw.output.shape[0]
-        if isinstance(out_m, Q8):
-            # At NT = block - 1 (7 rows), MLX's quantized_matmul uses matrix units (~4.5x faster than K.matvec Q8M)
-            self._head_fn = lambda hs, w=out_m.w[:n], s=out_m.scales[:n], b=out_m.biases[:n]: mx.quantized_matmul(
-                hs, w, s, b, transpose=True, group_size=32, bits=8)
-        else:
-            head = stepper.sw.draft_output if use_draft_vocab else stepper.sw.output
-            self._head_fn = lambda hs, h=head: K.matvec([h], hs)
-        W = D.window - 1
-        self.ctx = [mx.zeros((W, D.HKV, D.DH)) for _ in range(2 * len(D.layers))]  # K, V of each layer
-        self._fn = mx.compile(self._block)
-        self.seconds = 0.0
+    @property
+    def ctx(self):
+        return self.state.ctx
+
+    @property
+    def n(self) -> int:
+        return self.state.n
+
+    @property
+    def seconds(self) -> float:
+        return self.runner.seconds
 
     def extend(self, F: mx.array) -> None:
         """Take in the taps F [N, 5 * d] of the next N positions (lazily: evaluated with the next draft)."""
-        W = self.D.window - 1
-        skip = max(0, F.shape[0] - W)  # more than a window at once (a prompt): only its end can be seen
-        F = F[skip:]
-        N = F.shape[0]
-        new = self.D.context(F, self.n + skip)
-        flat = [a for kv in new for a in kv]
-        self.ctx = [a if N >= W else mx.concatenate([old[N:], a]) for old, a in zip(self.ctx, flat)]
-        self.n += skip + N
-
-    def _block(self, ids, pos, mask, *ctx):
-        D = self.D
-        x = self.model.w.tok_embd.rows(ids).astype(mx.float32)
-        h = D.hidden(x, pos, [(ctx[2 * i], ctx[2 * i + 1]) for i in range(len(D.layers))], mask)
-        return D.lattice(h, ids[:1], self._head_fn)
+        self.runner.extend(self.state, F, lazy=True)
 
     def draft(self, anchor: int) -> tuple[list[int], list[float]]:
         """Seven guesses for what follows `anchor` (the next token, not yet fed to the main model), and the
         selector's confidence in each."""
-        import time
-
         t0 = time.perf_counter()
-        D, L = self.D, self.n
-        ids = mx.array([anchor] + [D.mask_id] * (D.block - 1), dtype=mx.uint32)
-        cand, score = self._fn(ids, mx.arange(L, L + D.block), D.mask(D.window - 1, L), *self.ctx)
-        mx.eval(cand, score, self.ctx)
-        out = D.walk(np.array(cand), np.array(score))
-        self.seconds += time.perf_counter() - t0
+        D, st = self.D, self.state
+        ids = mx.array([[anchor] + [D.mask_id] * (D.block - 1)], dtype=mx.uint32)
+        L_arr = mx.array([st.n], dtype=mx.int32)
+        cand, score = self.runner._fn_for(1)(ids, L_arr, *st.ctx)
+        mx.eval(cand, score, *st.ctx)
+        st.pending = 0
+        out = D.walk(np.array(cand[0]), np.array(score[0]))
+        self.runner.seconds += time.perf_counter() - t0
         return out
+
+    def close(self) -> None:
+        self.runner.close()
 
 
 @dataclass
 class DFlashState:
-    """One conversation's sliding-window DFlash2 context: 2 * n_layers immutable arrays of shape [W, HKV, DH]
-    (`W = window - 1`). Immutability lets `Session.fork` / `snapshot` share `ctx` zero-copy."""
+    """One conversation's sliding-window DFlash2 context: 2 * n_layers float16 ring buffers of shape [HKV, W, DH]
+    (`W = window`, SDPA-native head-first layout). Copy-on-write via MLX refcount lets `Session.fork` / `snapshot`
+    share `ctx` zero-copy while sole owners update in place."""
 
     ctx: tuple[mx.array, ...]
     n: int = 0
@@ -383,17 +439,19 @@ class DFlashRunner:
         assert all(stepper.cfg.recurrent[k + 1] for k in D.taps), "the step hands back a tap where the next layer's read is made: a recurrent layer"
         assert all(k + 1 != stepper.cfg.ple_layer for k in D.taps), "tapped layers cannot collide with ple_layer"
         self.D = D
+        self.W = D.window
         self.min_sure = float(min_sure)
         self._tok_embd = stepper.model.w.tok_embd
         self._out_m = stepper.model.w.output
         self._sw = stepper.sw
-        W = D.window - 1
-        self._zero_ctx = tuple(mx.zeros((W, D.HKV, D.DH), dtype=mx.float32) for _ in range(2 * len(D.layers)))
+        self._zero_ctx = tuple(mx.zeros((D.HKV, self.W, D.DH), dtype=mx.float16) for _ in range(2 * len(D.layers)))
         mx.eval(self._zero_ctx)
         h = hashlib.sha256()
         for a in (D.hidden_norm, D.norm, D.hp):
             h.update(np.asarray(a, dtype=np.float32).tobytes())
         self.fingerprint = {
+            "v": 2,
+            "ctx": "f16",
             "taps": list(D.taps),
             "block": D.block,
             "window": D.window,
@@ -403,7 +461,8 @@ class DFlashRunner:
         self.seconds = 0.0
         self.vocab = 0
         self._head_fn = None
-        self._fn = None
+        self._fns: dict[int, object] = {}
+        self._extend_fns: dict[int, object] = {}
         self.set_vocab(stepper.draft_vocab)
 
     def set_vocab(self, n: int | None) -> None:
@@ -412,24 +471,41 @@ class DFlashRunner:
 
         out_rows = self._sw.output.shape[0]
         n = out_rows if not n else max(self.D.top_k, min(int(n), out_rows))
-        if n == self.vocab and self._fn is not None:
+        if n == self.vocab and self._head_fn is not None:
             return
         self.vocab = n
         if isinstance(self._out_m, Q8):
             w, s, b = self._out_m.w[:n], self._out_m.scales[:n], self._out_m.biases[:n]
-            self._head_fn = lambda hs, w=w, s=s, b=b: mx.quantized_matmul(hs, w, s, b, transpose=True, group_size=32, bits=8)
+            self._head_fn = lambda hs, w=w, s=s, b=b: mx.quantized_matmul(
+                hs if hs.dtype == mx.float16 else hs.astype(mx.float16), w, s, b, transpose=True, group_size=32, bits=8)
         else:
             out = self._sw.output
             head = out if n == out_rows else type(out)(*[a[:n] for a in out.arrays()])
             self._head_fn = lambda hs, h=head: K.matvec([h], hs)
-        self._fn = mx.compile(self._block)
+        self._fns.clear()
+
+    def _extend_fn(self, N: int):
+        fn = self._extend_fns.get(N)
+        if fn is None:
+            def step(F: mx.array, pos0: mx.array, head: mx.array, *old):
+                flat = self.D._context_gnd(F, pos0, mx.float16)
+                return tuple(mx.slice_update(o, a, head, axes=(1,)) for o, a in zip(old, flat))
+
+            fn = self._extend_fns[N] = mx.compile(step)
+        return fn
+
+    def _fn_for(self, B: int):
+        fn = self._fns.get(B)
+        if fn is None:
+            fn = self._fns[B] = mx.compile(lambda ids, L_arr, *flat_ctx, b=B: self._block_many(b, ids, L_arr, flat_ctx))
+        return fn
 
     def new_state(self) -> DFlashState:
         return DFlashState(self._zero_ctx, 0, 0)
 
     def extend(self, state: DFlashState, F: mx.array, skipped: int = 0, lazy: bool = True) -> None:
-        """Ingest taps `F [N, len(taps) * d]` at positions `state.n + skipped ..` into `state`."""
-        W = self.D.window - 1
+        """Ingest taps `F [N, len(taps) * d]` at positions `state.n + skipped ..` into `state`'s ring buffer."""
+        W = self.W
         extra = max(0, F.shape[0] - W)
         if extra:
             F = F[extra:]
@@ -438,31 +514,63 @@ class DFlashRunner:
         if N == 0:
             state.n += skipped
             return
-        new = self.D.context(F, state.n + skipped)
-        flat = [a for kv in new for a in kv]
-        state.ctx = tuple(a if N >= W else mx.concatenate([old[N:], a]) for old, a in zip(state.ctx, flat))
+        pos0 = state.n + skipped
+        head = pos0 % W
+        old = state.ctx
+        state.ctx = ()  # drop extra owner so sole-owner `slice_update` mutates in place; shared snapshots CoW
+        if N == W:
+            flat = self.D._context_gnd(F, pos0, mx.float16)
+            if head == 0:
+                new_ctx = tuple(flat)
+            else:
+                split = W - head
+                new_ctx = tuple(mx.concatenate([a[:, split:, :], a[:, :split, :]], axis=1) for a in flat)
+        elif N <= self.D.block and head + N <= W:
+            new_ctx = self._extend_fn(N)(F, mx.array([pos0], dtype=mx.int32), mx.array([head], dtype=mx.uint32), *old)
+        else:
+            flat = self.D._context_gnd(F, pos0, mx.float16)
+            if head + N <= W:
+                h_arr = mx.array([head], dtype=mx.uint32)
+                new_ctx = tuple(mx.slice_update(o, a, h_arr, axes=(1,)) for o, a in zip(old, flat))
+            else:
+                n1 = W - head
+                h_arr = mx.array([head], dtype=mx.uint32)
+                z_arr = mx.array([0], dtype=mx.uint32)
+                new_ctx = tuple(
+                    mx.slice_update(mx.slice_update(o, a[:, :n1, :], h_arr, axes=(1,)), a[:, n1:, :], z_arr, axes=(1,))
+                    for o, a in zip(old, flat)
+                )
+        del old
+        state.ctx = new_ctx
         state.n += skipped + N
         state.pending += 1
         if not lazy or state.pending >= self.LAZY_MAX:
-            mx.eval(state.ctx)
+            mx.eval(*state.ctx)
             state.pending = 0
 
     def eval_state(self, state: DFlashState) -> None:
         if state.pending:
-            mx.eval(state.ctx)
+            mx.eval(*state.ctx)
             state.pending = 0
 
-    def _block(self, ids: mx.array, L_arr: mx.array, *ctx):
-        D = self.D
-        B, W = D.block, D.window - 1
-        pos = L_arr + mx.arange(B, dtype=mx.int32)
-        k = mx.concatenate([L_arr + mx.arange(-W, 0, dtype=mx.int32), pos])[None, :]
-        q = pos[:, None]
-        ok = (k <= q) & ((q - k) < D.window) & (k >= 0)
-        mask = mx.where(ok, mx.array(0.0, dtype=mx.float32), mx.array(-mx.inf, dtype=mx.float32))
-        x = self._tok_embd.rows(ids).astype(mx.float32)
-        h = D.hidden(x, pos, [(ctx[2 * i], ctx[2 * i + 1]) for i in range(len(D.layers))], mask)
-        return D.lattice(h, ids[:1], self._head_fn)
+    def _block_many(self, B: int, ids: mx.array, L_arr: mx.array, flat_ctx: tuple):
+        D, W = self.D, self.W
+        blk, L_n = D.block, len(D.layers)
+        s = mx.arange(W, dtype=mx.int32)[None, :]
+        head = L_arr[:, None] % W
+        delta = mx.where(s < head, head - s, W + head - s)
+        slot_pos = L_arr[:, None] - delta
+        pos = L_arr[:, None] + mx.arange(blk, dtype=mx.int32)[None, :]
+        k_pos = mx.concatenate([slot_pos, pos], axis=1)[:, None, :]
+        q_pos = pos[:, :, None]
+        masks = ((k_pos <= q_pos) & ((q_pos - k_pos) < D.window) & (k_pos >= 0))[:, None, :, :]
+        x = self._tok_embd.rows(ids.reshape(-1)).astype(mx.float32).reshape(B, blk, -1)
+        layer_ctxs = [
+            ([flat_ctx[b * 2 * L_n + 2 * i] for b in range(B)], [flat_ctx[b * 2 * L_n + 2 * i + 1] for b in range(B)])
+            for i in range(L_n)
+        ]
+        h = D._hidden_batched(x, pos, layer_ctxs, masks)
+        return D.lattice_batched(h, ids[:, 0], self._head_fn)
 
     def _walk_spec(self, cand: np.ndarray, score: np.ndarray, width: int, pick, uniforms: np.ndarray) -> list[int]:
         """Sample drafts from the 16-candidate lattice for exact Leviathan rejection sampling (`Chooser._spec_verify`).
@@ -478,7 +586,7 @@ class DFlashRunner:
             # request temperature) and depends only on prior drafts d_0..d_{e-1}, preserving exact target marginals.
             raw_ex = np.exp(raw - raw.max())
             c_e = float(raw_ex.max() / raw_ex.sum())
-            if prod * c_e < self.min_sure:
+            if not (prod * c_e >= self.min_sure):
                 break
             prod *= c_e
             lg = raw / s.temperature
@@ -511,35 +619,54 @@ class DFlashRunner:
             p_idx = c_idx
         return out
 
-    def draft(self, state: DFlashState, anchor: int, width: int, pick=None) -> list[int]:
-        """Up to `width` guesses following `anchor`, stopping once cumulative confidence drops below `min_sure`."""
-        if pick is not None:
-            pick.draft_reset()
+    def draft_many(self, states: list[DFlashState], anchors: list[int], widths: list[int], picks: list | None = None) -> list[list[int]]:
+        """Draft up to `widths[i]` tokens for each lane in one batched weight pass (strict per-lane isolation)."""
         D = self.D
-        width = min(int(width), D.block - 1)
-        if width <= 0:
-            return []
+        if picks is not None:
+            for p in picks:
+                if p is not None:
+                    p.draft_reset()
+        clamped = [min(int(w), D.block - 1) for w in widths]
+        act = [i for i, w in enumerate(clamped) if w > 0]
+        if not act:
+            return [[] for _ in widths]
         t0 = time.perf_counter()
-        ids = mx.array([anchor] + [D.mask_id] * (D.block - 1), dtype=mx.uint32)
-        L_arr = mx.array([state.n], dtype=mx.int32)
-        cand, score = self._fn(ids, L_arr, *state.ctx)
-        if pick is not None:
-            u = pick.draft_uniforms(width)
-            mx.eval(cand, score, u, state.ctx)
-            state.pending = 0
-            out = self._walk_spec(np.array(cand), np.array(score), width, pick, np.array(u))
-        else:
-            mx.eval(cand, score, state.ctx)
-            state.pending = 0
-            ds, sure = D.walk(np.array(cand), np.array(score))
-            out, prod = [], 1.0
-            for k in range(width):
-                prod *= sure[k]
-                if prod < self.min_sure:
-                    break
-                out.append(ds[k])
+        B = len(act)
+        ids = mx.array([[anchors[i]] + [D.mask_id] * (D.block - 1) for i in act], dtype=mx.uint32)
+        L_arr = mx.array([states[i].n for i in act], dtype=mx.int32)
+        flat_ctx = [a for i in act for a in states[i].ctx]
+        cand, score = self._fn_for(B)(ids, L_arr, *flat_ctx)
+        u_map: dict[int, mx.array] = {}
+        if picks is not None:
+            for b, i in enumerate(act):
+                if picks[i] is not None:
+                    u_map[b] = picks[i].draft_uniforms(clamped[i])
+        mx.eval(cand, score, *u_map.values(), *flat_ctx)
+        for i in act:
+            states[i].pending = 0
+        cand_np, score_np = np.array(cand), np.array(score)
+        out: list[list[int]] = [[] for _ in widths]
+        for b, i in enumerate(act):
+            w = clamped[i]
+            if b in u_map:
+                out[i] = self._walk_spec(cand_np[b], score_np[b], w, picks[i], np.array(u_map[b]))
+            else:
+                ds, sure = D.walk(cand_np[b], score_np[b])
+                chosen, prod = [], 1.0
+                for k in range(w):
+                    prod *= sure[k]
+                    if not (prod >= self.min_sure):
+                        break
+                    chosen.append(ds[k])
+                out[i] = chosen
         self.seconds += time.perf_counter() - t0
         return out
 
+    def draft(self, state: DFlashState, anchor: int, width: int, pick=None) -> list[int]:
+        """Up to `width` guesses following `anchor`, stopping once cumulative confidence drops below `min_sure`."""
+        return self.draft_many([state], [anchor], [width], [pick] if pick is not None else None)[0]
+
     def close(self) -> None:
-        self.D = self._fn = self._head_fn = self._zero_ctx = self._tok_embd = self._out_m = self._sw = None
+        self._fns.clear()
+        self._extend_fns.clear()
+        self.D = self._head_fn = self._zero_ctx = self._tok_embd = self._out_m = self._sw = None

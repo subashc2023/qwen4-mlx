@@ -113,6 +113,8 @@ def _resolve(args) -> None:
         args.mtp = None if args.no_mtp else (args.mtp or find_mtp())
         if args.draft is None:
             args.draft = 2
+    if getattr(args, "image_min_rows", None) is not None and not (1 <= args.image_min_rows <= args.image_rows):
+        raise SystemExit(f"qwen4: --image-min-rows ({args.image_min_rows}) must be in [1, --image-rows ({args.image_rows})]")
     if hasattr(args, "mmproj"):
         args.mmproj = None if args.no_vision else (args.mmproj or find_mmproj())
 
@@ -212,6 +214,8 @@ def main(argv=None) -> None:
     s.add_argument("--no-vision", action="store_true", help="refuse images")
     s.add_argument("--image-rows", type=int, default=4096,
                    help="most rows (tokens) an image may take; a larger one is scaled down (default 4096: 2,048 x 2,048 pixels, llama.cpp's limit)")
+    s.add_argument("--image-min-rows", type=int, default=8,
+                   help="fewest rows (tokens) an image takes; a smaller one is scaled up (default 8, llama.cpp's)")
     s.add_argument("--cache-dir-on-unload", action="store_true", help="write the kept sessions only as the model is dropped, not after every prompt")
     s.add_argument("--voices", type=Path, default=Path.home() / ".config" / "qwen4" / "voices",
                    help="where a request's `surgery.voice` names a .npz (scripts/qwen4_calibrate.py); default ~/.config/qwen4/voices")

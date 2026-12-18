@@ -68,7 +68,8 @@ surgery only (to any other request it is text to read), and is not written to th
 The wire format is the one Pi already speaks: reasoning streams as
 `reasoning_content`, tool calls arrive whole, and the final chunk carries llama.cpp-style `timings`.
 Images: `image_url` parts with a data: URL (PNG, JPEG, ...; nothing is fetched), when there is a vision encoder
-(--mmproj). An image takes one token per 32 x 32 pixels, at most --image-rows.
+(--mmproj). An image takes one token per 32 x 32 pixels, at most --image-rows and at least --image-min-rows
+(a smaller image is scaled up).
 
 Stop strings (`stop`) are looked for in the content only, never in the reasoning or a tool call; the content ends before
 the first one found, with finish_reason "stop". Penalties (`presence_penalty`, `frequency_penalty`, -2 to 2) count the
@@ -792,7 +793,7 @@ class Engine:
 
                 self.vision = Vision.from_gguf(self.mmproj)
             t0 = time.perf_counter()
-            rows, nx, ny = self.vision.encode(self.vision.prepare(pic.pixels))
+            rows, nx, ny = self.vision.encode(self.vision.normalize(pic.pixels))
             assert (nx, ny) == (pic.nx, pic.ny), ((nx, ny), (pic.nx, pic.ny))
             self.log(f"image {pic.nx * 32}x{pic.ny * 32}: {nx * ny} rows encoded in {time.perf_counter() - t0:.2f}s")
             self.rows[pic.digest] = rows
@@ -954,7 +955,8 @@ class Engine:
             if getattr(self.stepper, "dflash", None) is not None:
                 self.stepper.dflash.close()
                 self.stepper.dflash = None
-        self.disk = self.stepper = None
+        self.rows.clear()
+        self.vision = self.disk = self.stepper = None
 
     def _collect(self, block: bool) -> None:
         try:
@@ -1141,7 +1143,7 @@ class Engine:
             return
         for st in live:  # never draft past max_tokens or MAX_CONTEXT (keeps resumable partial snapshots aligned and saves wasted work)
             st.lane.n_draft = min(st.lane.n_draft, max(0, st.job.max_tokens - len(st.generated) - 1), max(0, MAX_CONTEXT - st.sess.n_tokens - 3))
-        use_draft = (len(live) == 1) if getattr(self.stepper, "dflash", None) is not None else (len(live) <= self.DRAFT_LANES)
+        use_draft = len(live) <= self.DRAFT_LANES
         try:
             got = self.step.advance([st.lane for st in live], self.tok.stop_ids, draft=use_draft)
         except Exception as e:  # noqa: BLE001  (the sessions of a failed pass are not usable)
@@ -1305,11 +1307,11 @@ def usage_of(info: dict) -> tuple[dict, dict]:
 
 class App:
     def __init__(self, tok: Qwen4Tokenizer, model_id: str, max_tokens: int, effort: str | None, api_key: str | None, log,
-                 vision: bool = False, image_rows: int = 4096, voices=None):
+                 vision: bool = False, image_rows: int = 4096, image_min_rows: int = 8, voices=None):
         self.voices = Path(voices) if voices else None  # where `surgery.voice` names a file
         self._surgeries: OrderedDict[str, object] = OrderedDict()
         self._surgery_lock = threading.Lock()
-        self.vision, self.image_rows = vision, image_rows  # whether messages may hold images, and the most rows one takes
+        self.vision, self.image_rows, self.image_min_rows = vision, image_rows, image_min_rows  # whether messages may hold images, and row bounds
         self.tok = tok
         self.model_id, self.max_tokens, self.effort, self.api_key, self.log = model_id, max_tokens, effort, api_key, log
         self.engine: Engine | None = None
@@ -1326,7 +1328,8 @@ class App:
             raise BadRequest("an image must be a data: URL (base64); this server fetches nothing")
         try:
             head, data = url.split(",", 1)
-            px = sized(decode(base64.b64decode(data, validate=False) if head.endswith(";base64") else data.encode()), max_rows=self.image_rows)
+            px = sized(decode(base64.b64decode(data, validate=False) if head.endswith(";base64") else data.encode()),
+                       min_rows=self.image_min_rows, max_rows=self.image_rows)
         except BadRequest:
             raise
         except Exception as e:  # noqa: BLE001  (whatever the decoder makes of bad bytes)
@@ -1796,7 +1799,8 @@ def serve(args) -> None:
         raise SystemExit("qwen4 serve: --cache-dir-on-unload needs --cache-dir and --idle-unload")
     stopping = threading.Event()
     tok = Qwen4Tokenizer()
-    app = App(tok, args.model_id, args.max_tokens, args.effort, args.api_key, log, vision=bool(getattr(args, "mmproj", None)), image_rows=getattr(args, "image_rows", 4096),
+    app = App(tok, args.model_id, args.max_tokens, args.effort, args.api_key, log, vision=bool(getattr(args, "mmproj", None)),
+              image_rows=getattr(args, "image_rows", 4096), image_min_rows=getattr(args, "image_min_rows", 8),
               voices=getattr(args, "voices", None))
     app.state = "unloaded" if lazy else "loading"
     app.lazy = lazy

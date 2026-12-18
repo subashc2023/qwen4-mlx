@@ -481,6 +481,8 @@ class Session:
                 rows = [(max(j, at) - at, r[max(j, at) - j : at + len(ch) - j]) for j, nx, ny, r in images or [] if j < at + len(ch) and j + nx * ny > at]
                 lin = [st for st in cache.layers if not isinstance(st, AttnState)]
                 x16 = self.stepper.read_x16
+                if x16 and self.dflash is not None:
+                    self.stepper.dflash.eval_state(self.dflash)
                 # what the chunk replaces (the attention rows it writes are only written again)
                 before = (cache.pos, len(cache.tokens), cache.ple_hist, list(cache.kidx_tail), [(st.conv, st.S) for st in lin],
                           cache.mtp_n, list(cache.mtp_hs), cache.mtp_kidx_tail,
@@ -488,7 +490,7 @@ class Session:
                 tap_at = {k + 1: None for k in self.stepper.taps} if self.dflash is not None else None
                 logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows, x16=x16, tap_at=tap_at)  # runs the chunk (with the MTP block, inside)
                 if tap_at is not None:
-                    W = self.stepper.dflash.D.window - 1
+                    W = self.stepper.dflash.W
                     skip = max(0, len(ch) - W)
                     F = mx.concatenate([tap_at[k + 1][skip:] for k in self.stepper.taps], axis=-1)
                     tap_at = None
@@ -513,7 +515,7 @@ class Session:
                     tap_at = {k + 1: None for k in self.stepper.taps} if self.dflash is not None else None
                     logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows, tap_at=tap_at)
                     if tap_at is not None:
-                        W = self.stepper.dflash.D.window - 1
+                        W = self.stepper.dflash.W
                         skip = max(0, len(ch) - W)
                         F = mx.concatenate([tap_at[k + 1][skip:] for k in self.stepper.taps], axis=-1)
                         tap_at = None
@@ -813,16 +815,30 @@ def advance(lanes: list[Lane], stop_ids=(), draft: bool = True) -> list[list[int
         m.ple_hint(m.ple_rows_after(c.tokens, [ln.t]))
         ln.sess._hinted = (len(c.tokens), 1)  # verify does not ask for them again
     drafts: dict[int, list[int]] = {}
-    drafting = [ln for ln in lanes if draft and ln.n_draft > 0 and (len(lanes) == 1 or ln.sess.dflash is None)]
+    drafting = [ln for ln in lanes if draft and ln.n_draft > 0]
     spec = lambda ln: ln.choose if getattr(ln.choose, "speculative", False) else None
-    for ln in drafting:
+    if drafting and drafting[0].sess.dflash is not None:
+        runner = drafting[0].sess.stepper.dflash
+        cap = runner.D.block - 1 if len(lanes) == 1 else max(1, 5 - len(lanes))
+        got_d = runner.draft_many(
+            [ln.sess.dflash for ln in drafting],
+            [ln.t for ln in drafting],
+            [min(ln.n_draft, cap) for ln in drafting],
+            picks=[spec(ln) for ln in drafting],
+        )
+        for ln, d in zip(drafting, got_d):
+            drafts[id(ln)] = d
+    elif len(drafting) == 1 and len(lanes) == 1:
+        ln = drafting[0]
         p = spec(ln)
         if p is not None:
             p.draft_reset()
-    if len(drafting) == 1 and len(lanes) == 1:
-        ln = drafting[0]
-        drafts[id(ln)] = ln.sess.draft(ln.t, ln.n_draft, pick=spec(ln))
+        drafts[id(ln)] = ln.sess.draft(ln.t, ln.n_draft, pick=p)
     elif drafting:
+        for ln in drafting:
+            p = spec(ln)
+            if p is not None:
+                p.draft_reset()
         for ln, d in zip(drafting, draft_many([ln.sess for ln in drafting], [ln.t for ln in drafting], picks=[spec(ln) for ln in drafting])):
             drafts[id(ln)] = [d]
     fed = [[ln.t] + drafts.get(id(ln), []) for ln in lanes]

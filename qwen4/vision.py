@@ -10,9 +10,10 @@ of 32) gives (H / 32) x (W / 32) rows, row-major.
 
 `prepare` sizes the image as llama.cpp does for this model (`fit`: both sides to multiples of 32, the whole within
 `min_rows` .. `max_rows` rows; Pillow's bicubic, which is what llama.cpp's resize reproduces) and scales it to
-[-1, 1]. Against llama.cpp on the same pixels the rows agree to a cosine of 0.995-0.998 each (`tests/qwen4_vision.py`;
-llama.cpp's GELU reads a float16 table). The encoder runs in float32: its attention does not bear float16 keys
-(rows move 8% when the keys and values are rounded).
+[-1, 1]. Against llama.cpp on the same pixels the rows agree to a cosine of 0.998+ (`tests/qwen4_vision.py`;
+llama.cpp's GELU reads a float16 table). Residuals, LayerNorm, RoPE and GELU run in float32; projections use
+TF32 and FlashAttention SDPA runs in bfloat16 (full float32 exponent range avoids float16's 8% key/value drift
+while speeding up 2048x2048 encoding ~2.7x).
 """
 
 from __future__ import annotations
@@ -63,6 +64,16 @@ def fit(w: int, h: int, cell: int = 32, min_rows: int = MIN_ROWS, max_rows: int 
         beta = np.sqrt(f(lo) / (f(h) * f(w)))
         th = int(np.ceil(f(h) * beta / f(cell))) * cell
         tw = int(np.ceil(f(w) * beta / f(cell))) * cell
+    if tw * th > hi:
+        # ceil upscale or extreme aspect ratios clamped to `cell` on one side can still exceed `max_rows`
+        beta = np.sqrt(f(th) * f(tw) / f(hi))
+        th = max(cell, int(np.floor(f(th) / beta / f(cell))) * cell)
+        tw = max(cell, int(np.floor(f(tw) / beta / f(cell))) * cell)
+        if tw * th > hi:
+            if tw >= th:
+                tw = max(cell, (hi // th // cell) * cell)
+            else:
+                th = max(cell, (hi // tw // cell) * cell)
     return tw, th
 
 
@@ -81,9 +92,15 @@ def _layer_norm(x: mx.array, w: mx.array, b: mx.array) -> mx.array:
     return mx.fast.layer_norm(x, w, b, EPS)
 
 
-def _gelu(x: mx.array) -> mx.array:
-    """GELU in its tanh form (the checkpoint's `gelu_pytorch_tanh`, ggml's `ggml_gelu`)."""
-    return 0.5 * x * (1 + mx.tanh(math.sqrt(2 / math.pi) * (x + 0.044715 * x**3)))
+_gelu_bias = mx.compile(
+    lambda x, b: (lambda u: 0.5 * u * (1.0 + mx.tanh(math.sqrt(2.0 / math.pi) * (u + 0.044715 * u * u * u))))(x + b),
+    shapeless=True,
+)
+_rot_half = mx.compile(
+    lambda a0, a1, cos, sin: mx.concatenate([a0 * cos - a1 * sin, a0 * sin + a1 * cos], axis=-1),
+    shapeless=True,
+)
+_add_bias_res = mx.compile(lambda x, y, b: x + y + b, shapeless=True)
 
 
 class Vision:
@@ -131,7 +148,11 @@ class Vision:
 
     @classmethod
     def from_gguf(cls, path: str | Path, dtype: mx.Dtype = mx.float32) -> "Vision":
-        return cls(GGUF(path, skip_keys=()), dtype)
+        g = GGUF(path, skip_keys=())
+        try:
+            return cls(g, dtype)
+        finally:
+            g.close()
 
     # --- the image -----------------------------------------------------------
 
@@ -140,10 +161,13 @@ class Vision:
         """Pixels a row of the output covers, each way."""
         return self.patch * self.merge
 
+    def normalize(self, rgb: np.ndarray) -> np.ndarray:
+        """Already-sized uint8 [H, W, 3] to float32 [H, W, 3]: (x / 255 - mean) / std (no resize)."""
+        return (rgb.astype(np.float32) / np.float32(255.0) - self.mean) / self.std
+
     def prepare(self, rgb: np.ndarray, min_rows: int = MIN_ROWS, max_rows: int = MAX_ROWS) -> np.ndarray:
         """uint8 [h, w, 3] to the float32 [H, W, 3] `encode` reads: resized (`sized`), then (x / 255 - mean) / std."""
-        rgb = sized(rgb, self.cell, min_rows, max_rows)
-        return (rgb.astype(np.float32) / np.float32(255.0) - self.mean) / self.std
+        return self.normalize(sized(rgb, self.cell, min_rows, max_rows))
 
     def _order(self, gh: int, gw: int) -> np.ndarray:
         """Patch indices (row-major over a gh x gw grid) in the encoder's order: the 2x2 patches of each output row together."""
@@ -180,17 +204,25 @@ class Vision:
     def _attn(self, L: dict, x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
         n, H = x.shape[0], self.heads
         D = self.d // H
+        half = D // 2
         qkv = (x @ L["attn_qkv.weight"].T + L["attn_qkv.bias"]).reshape(n, 3, H, D)
-
-        def rot(a: mx.array) -> mx.array:
-            a0, a1 = a[..., : D // 2], a[..., D // 2 :]
-            return mx.concatenate([a0 * cos - a1 * sin, a0 * sin + a1 * cos], axis=-1)
-
-        q, k, v = rot(qkv[:, 0]).transpose(1, 0, 2)[None], rot(qkv[:, 1]).transpose(1, 0, 2)[None], qkv[:, 2].transpose(1, 0, 2)[None]
-        rows = max(1, ROWS_MAX // n)
-        o = [mx.fast.scaled_dot_product_attention(q[:, :, s : s + rows], k, v, scale=D**-0.5) for s in range(0, n, rows)]
-        o = o[0] if len(o) == 1 else mx.concatenate(o, axis=2)
-        return o[0].transpose(1, 0, 2).reshape(n, self.d) @ L["attn_out.weight"].T + L["attn_out.bias"]
+        q0, k0 = qkv[:, 0], qkv[:, 1]
+        q = _rot_half(q0[..., :half], q0[..., half:], cos, sin).transpose(1, 0, 2)[None]
+        k = _rot_half(k0[..., :half], k0[..., half:], cos, sin).transpose(1, 0, 2)[None]
+        v = qkv[:, 2].transpose(1, 0, 2)[None]
+        sdpa_dt = mx.bfloat16 if self.dtype == mx.float32 else self.dtype
+        qs = q if q.dtype == sdpa_dt else q.astype(sdpa_dt)
+        ks = k if k.dtype == sdpa_dt else k.astype(sdpa_dt)
+        vs = v if v.dtype == sdpa_dt else v.astype(sdpa_dt)
+        if n <= 32768:
+            o = mx.fast.scaled_dot_product_attention(qs, ks, vs, scale=D**-0.5)
+        else:
+            rows = max(1, ROWS_MAX // n)
+            parts = [mx.fast.scaled_dot_product_attention(qs[:, :, s : s + rows], ks, vs, scale=D**-0.5) for s in range(0, n, rows)]
+            o = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2)
+        if o.dtype != self.dtype:
+            o = o.astype(self.dtype)
+        return o[0].transpose(1, 0, 2).reshape(n, self.d) @ L["attn_out.weight"].T
 
     def encode(self, img: np.ndarray) -> tuple[mx.array, int, int]:
         """img: float32 [H, W, 3] as `prepare` gives it. Returns (rows [ny * nx, out] float32, nx, ny)."""
@@ -201,16 +233,20 @@ class Vision:
         gh, gw = H // p, W // p
         order = self._order(gh, gw)
         patches = img.reshape(gh, p, gw, p, 3).transpose(0, 2, 4, 1, 3).reshape(gh * gw, 3 * p * p)[order]
-        x = mx.array(patches).astype(self.dtype) @ self.patch_w.T + self.patch_b
-        x = x + mx.array(self._pos_embd(gh, gw)[order]).astype(self.dtype)
-        cos, sin = self._rope(gh, gw, order)
-        for L in self.layers:
-            x = x + self._attn(L, _layer_norm(x, L["ln1.weight"], L["ln1.bias"]), cos, sin)
-            h = _layer_norm(x, L["ln2.weight"], L["ln2.bias"])
-            x = x + _gelu(h @ L["ffn_up.weight"].T + L["ffn_up.bias"]) @ L["ffn_down.weight"].T + L["ffn_down.bias"]
-            mx.eval(x)
-        x = _layer_norm(x, self.post_w, self.post_b).reshape(-1, self.merge**2 * self.d)
-        (w0, b0), (w1, b1) = self.mm
-        out = (_gelu(x @ w0.T + b0) @ w1.T + b1).astype(mx.float32)
-        mx.eval(out)
+        with mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            x = mx.array(patches).astype(self.dtype) @ self.patch_w.T + self.patch_b
+            x = x + mx.array(self._pos_embd(gh, gw)[order]).astype(self.dtype)
+            cos, sin = self._rope(gh, gw, order)
+            for li, L in enumerate(self.layers):
+                a = self._attn(L, _layer_norm(x, L["ln1.weight"], L["ln1.bias"]), cos, sin)
+                x = _add_bias_res(x, a, L["attn_out.bias"])
+                h = _layer_norm(x, L["ln2.weight"], L["ln2.bias"])
+                m = _gelu_bias(h @ L["ffn_up.weight"].T, L["ffn_up.bias"]) @ L["ffn_down.weight"].T
+                x = _add_bias_res(x, m, L["ffn_down.bias"])
+                if (li + 1) % 3 == 0:
+                    mx.async_eval(x)
+            x = _layer_norm(x, self.post_w, self.post_b).reshape(-1, self.merge**2 * self.d)
+            (w0, b0), (w1, b1) = self.mm
+            out = (_gelu_bias(x @ w0.T, b0) @ w1.T + b1).astype(mx.float32)
+            mx.eval(out)
         return out, gw // self.merge, gh // self.merge

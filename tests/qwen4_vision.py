@@ -35,6 +35,10 @@ def main():
         got = fit(w, h)
         check(f"fit {w}x{h}", got == want and 8 <= got[0] * got[1] // 1024 <= 4096, f"{got}")
 
+    for w, h in ((480, 160), (200, 128), (1440, 900), (3000, 2000)):
+        tw, th = fit(w, h, min_rows=2048)
+        check(f"fit {w}x{h} with at least 2,048 rows", 2048 <= tw * th // 1024 <= 4096 and tw % 32 == 0 and th % 32 == 0 and abs(tw / th - w / h) < 0.1 * w / h, f"{tw}x{th}")
+
     fx = np.load(Path(__file__).parent / "fixtures" / "qwen4_vision.npz")
     vis = Vision.from_gguf(args.mmproj or find_mmproj())
     pre = vis.prepare(fx["rgb"])

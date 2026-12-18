@@ -146,11 +146,12 @@ def _arrays(session) -> dict:
     if getattr(session, "dflash", None) is not None:
         runner = session.stepper.dflash
         runner.eval_state(session.dflash)
-        W = runner.D.window - 1
-        valid = min(cache.pos, W)
+        assert session.dflash.n == cache.pos, f"DFlash2 state pos {session.dflash.n} != cache pos {cache.pos}"
+        valid = min(cache.pos, runner.W)
         for i in range(len(runner.D.layers)):
-            out[f"dflash.L{i}.k"] = session.dflash.ctx[2 * i][W - valid :]
-            out[f"dflash.L{i}.v"] = session.dflash.ctx[2 * i + 1][W - valid :]
+            k, v = session.dflash.ctx[2 * i], session.dflash.ctx[2 * i + 1]
+            out[f"dflash.L{i}.k"] = k if valid == runner.W else k[:, :valid, :]
+            out[f"dflash.L{i}.v"] = v if valid == runner.W else v[:, :valid, :]
     return out
 
 
@@ -346,8 +347,7 @@ def load(stepper, path) -> Loaded:
         df = getattr(stepper, "dflash", None)
         df_raw = None
         if df is not None:
-            W = df.D.window - 1
-            valid = min(cache.pos, W)
+            valid = min(cache.pos, df.W)
             df_raw = []
             for i in range(len(df.D.layers)):
                 for suffix in ("k", "v"):
@@ -355,7 +355,7 @@ def load(stepper, path) -> Loaded:
                     if name not in entries:
                         raise ValueError(f"{name}: missing DFlash2 tensor")
                     e = entries[name]
-                    if e["shape"] != [valid, df.D.HKV, df.D.DH] or e["dtype"] != "F32":
+                    if e["shape"] != [df.D.HKV, valid, df.D.DH] or e["dtype"] != "F16":
                         raise ValueError(f"{name}: unexpected shape/dtype {e['shape']}/{e['dtype']} for pos {cache.pos}")
                     df_raw.append(read(name))
         logits = read("logits") if "logits" in entries else None
@@ -363,14 +363,13 @@ def load(stepper, path) -> Loaded:
         if df is not None:
             from .dflash import DFlashState
 
-            W = df.D.window - 1
-            valid = min(cache.pos, W)
+            valid = min(cache.pos, df.W)
             if valid == 0:
                 sess.dflash = df.new_state()
-            elif valid < W:
-                pad = mx.zeros((W - valid, df.D.HKV, df.D.DH), dtype=mx.float32)
-                ctx = tuple(mx.concatenate([pad, a]) for a in df_raw)
-                mx.eval(ctx)
+            elif valid < df.W:
+                pad = mx.zeros((df.D.HKV, df.W - valid, df.D.DH), dtype=mx.float16)
+                ctx = tuple(mx.concatenate([a, pad], axis=1) for a in df_raw)
+                mx.eval(*ctx)
                 sess.dflash = DFlashState(ctx, cache.pos, 0)
             else:
                 sess.dflash = DFlashState(tuple(df_raw), cache.pos, 0)

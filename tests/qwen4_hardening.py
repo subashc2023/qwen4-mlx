@@ -930,6 +930,334 @@ def test_wave3_gguf_and_dflash() -> None:
           f"emitted={emitted_toks}, finished={finished_reasons}")
 
 
+def _tiny_dflash_and_runner(window: int = 16, q8: bool = True, vocab: int = 128):
+    """Build a tiny self-contained DFlash2 + DFlashRunner (no model files on disk) for unit tests."""
+    from types import SimpleNamespace
+    from qwen4 import dflash, kernels_step as K
+    from qwen4.model import Q8, quantize_q8
+
+    rng = np.random.default_rng(42)
+    D = object.__new__(dflash.DFlash2)
+    D.q8 = q8
+    D.taps = (0,)
+    D.block = 4
+    D.mask_id = vocab - 1
+    D.top_k = 8
+    D.window = window
+    D.group = 16
+    D.H, D.HKV, D.DH, D.d = 4, 2, 16, 32
+    D.inv_freq = 10000.0 ** (-mx.arange(0, D.DH, 2, dtype=mx.float32) / D.DH)
+
+    def rand_bf16(shape):
+        return mx.array(rng.normal(scale=0.15, size=shape).astype(np.float32)).astype(mx.bfloat16)
+
+    def mk(shape):
+        m = rand_bf16(shape)
+        return quantize_q8(m) if q8 else K.BF(m.view(mx.uint16))
+
+    def mk_conv():
+        base = mx.array(rng.normal(scale=0.1, size=(2, 2, D.d)).astype(np.float32))
+        proj = mk((4 * (D.d // D.group), D.d))
+        return dflash._Conv(base, proj)
+
+    fc_m = rand_bf16((D.d, D.d))
+    D.fc = quantize_q8(fc_m) if q8 else K.BF(fc_m.view(mx.uint16))
+    D.fc32 = None if q8 else fc_m.astype(mx.float32)
+    D.hidden_norm = mx.ones((D.d,), dtype=mx.float32)
+    D.norm = mx.ones((D.d,), dtype=mx.float32)
+    D.layers = []
+    q_rows = D.H * D.DH
+    kv_rows = 2 * D.HKV * D.DH
+    for _ in range(2):
+        qkv_m = rand_bf16((q_rows + kv_rows, D.d))
+        gu_m = rand_bf16((2 * 64, D.d))
+        if q8:
+            qkv = quantize_q8(qkv_m)
+            kv = Q8(qkv.w[q_rows:], qkv.scales[q_rows:], qkv.biases[q_rows:])
+            gu = quantize_q8(gu_m)
+            D.layers.append(dflash._Layer(
+                mx.ones((D.d,)), mx.ones((D.d,)), None, None, None, mk((D.d, q_rows)),
+                mx.ones((D.DH,)), mx.ones((D.DH,)), None, None, mk((D.d, 64)),
+                mk_conv(), mk_conv(), None, qkv=qkv, gu=gu, kv=kv,
+            ))
+        else:
+            km = K.BF(qkv_m[q_rows : q_rows + D.HKV * D.DH].view(mx.uint16))
+            vm = K.BF(qkv_m[q_rows + D.HKV * D.DH :].view(mx.uint16))
+            kv32 = qkv_m[q_rows:].astype(mx.float32)
+            D.layers.append(dflash._Layer(
+                mx.ones((D.d,)), mx.ones((D.d,)), K.BF(qkv_m[:q_rows].view(mx.uint16)), km, vm, mk((D.d, q_rows)),
+                mx.ones((D.DH,)), mx.ones((D.DH,)), K.BF(gu_m[:64].view(mx.uint16)), K.BF(gu_m[64:].view(mx.uint16)),
+                mk((D.d, 64)), mk_conv(), mk_conv(), kv32,
+            ))
+    D.hp = mx.array(rng.normal(scale=0.1, size=(8, D.d)).astype(np.float32))
+    D.A = rand_bf16((vocab, 8))
+    D.B = rand_bf16((vocab, 8))
+
+    emb_q8 = quantize_q8(rand_bf16((vocab, D.d)))
+    out_m = rand_bf16((vocab, D.d))
+    if q8:
+        out_head = quantize_q8(out_m)
+        sw_out = SimpleNamespace(shape=(vocab, D.d))
+    else:
+        from qwen4.model import Dense
+
+        out_head = Dense(out_m)
+        sw_out = K.BF(out_m.view(mx.uint16))
+    fake_cfg = SimpleNamespace(recurrent=[False, True, True], ple_layer=99)
+    fake_stepper = SimpleNamespace(
+        cfg=fake_cfg,
+        model=SimpleNamespace(w=SimpleNamespace(tok_embd=emb_q8, output=out_head)),
+        sw=SimpleNamespace(output=sw_out),
+        draft_vocab=vocab,
+    )
+    runner = dflash.DFlashRunner(D, fake_stepper, min_sure=0.0)
+    return D, runner, rng
+
+
+def test_wave4_dflash_v2_and_vision() -> None:
+    print("test_wave4_dflash_v2_and_vision")
+    from types import SimpleNamespace
+    from qwen4 import cli, dflash, step, store, vision
+
+    W = 16
+    D, runner, rng = _tiny_dflash_and_runner(window=W, q8=True, vocab=128)
+
+    # 1. Ring buffer wrap-around equivalence vs linear history across L = 0 .. W + 10 (N=1..4 + wrap + N=W aligned/unaligned)
+    total = W + 12
+    F_all = mx.array(rng.normal(scale=0.5, size=(total, D.d)).astype(np.float32))
+    flat_all = D._context_gnd(F_all, 0, mx.float16)
+    mx.eval(*flat_all)
+
+    def check_ring_matches_linear(st, pos_expected, tag):
+        assert st.n == pos_expected
+        anchor = 7
+        ids = mx.array([[anchor] + [D.mask_id] * (D.block - 1)], dtype=mx.uint32)
+        L_arr = mx.array([st.n], dtype=mx.int32)
+        cand_r, score_r = runner._fn_for(1)(ids, L_arr, *st.ctx)
+        # Reference: contiguous linear ctx [lo:L] through D.hidden + D.lattice
+        lo = max(0, st.n - (W - 1))
+        lin_ctx = [(flat_all[2 * i][:, lo : st.n, :].transpose(1, 0, 2), flat_all[2 * i + 1][:, lo : st.n, :].transpose(1, 0, 2))
+                   for i in range(len(D.layers))]
+        x_ref = runner._tok_embd.rows(ids[0]).astype(mx.float32)
+        h_ref = D.hidden(x_ref, mx.arange(st.n, st.n + D.block), lin_ctx, D.mask(st.n - lo, st.n))
+        cand_l, score_l = D.lattice(h_ref, ids[0, :1], runner._head_fn)
+        mx.eval(cand_r, score_r, cand_l, score_l)
+        err = float(mx.abs(score_r[0] - score_l).max())
+        same = bool(np.array_equal(np.array(cand_r[0]), np.array(cand_l))) and err < 1e-4
+        check(same, f"ring buffer matches linear reference ({tag}, L={st.n}): max_diff={err:.2e}")
+
+    # Stepwise incremental across wrap boundary (chunk sizes 1, 3, 2, 4, 3, 3, 2, 3, 3 -> hits head+N>W wrap!)
+    st = runner.new_state()
+    cursor = 0
+    for step_n in (0, 1, 3, 2, 4, 3, 3, 2, 3, 3, 4):
+        if step_n:
+            runner.extend(st, F_all[cursor : cursor + step_n], lazy=True)
+            cursor += step_n
+        if cursor in (0, 1, 10, 16, 18, 21, 28):
+            check_ring_matches_linear(st, cursor, f"inc+{step_n}")
+    # Verify _zero_ctx was never mutated in place
+    check(bool(mx.all(runner._zero_ctx[0] == 0)), "DFlashRunner._zero_ctx remains untouched after extend()")
+
+    # N == W aligned (pos0 = 0, head = 0) and N == W unaligned (pos0 = 5, head = 5)
+    st_al = runner.new_state()
+    runner.extend(st_al, F_all[:W], lazy=False)
+    check_ring_matches_linear(st_al, W, "N==W aligned")
+
+    st_un = runner.new_state()
+    runner.extend(st_un, F_all[:5], lazy=False)
+    runner.extend(st_un, F_all[5 : 5 + W], lazy=False)
+    check_ring_matches_linear(st_un, 5 + W, "N==W unaligned head=5")
+
+    # 2. Fork CoW isolation + sole-owner in-place memory stability
+    parent = runner.new_state()
+    runner.extend(parent, F_all[:14], lazy=False)
+    parent_before = [np.array(a) for a in parent.ctx]
+    child = dflash.DFlashState(parent.ctx, parent.n, 0)  # zero-copy fork
+    # Child crosses wrap boundary via compiled extend (N=2, head=14 -> 16) and wrap extend (N=3, head=15->2)
+    runner.extend(child, F_all[14:16], lazy=False)
+    runner.extend(child, F_all[16:19], lazy=False)
+    cow_ok = all(np.array_equal(b, np.array(a)) for b, a in zip(parent_before, parent.ctx))
+    check(cow_ok, "DFlashState fork CoW protects parent ring buffer across compiled + wrap extends")
+
+    # Sole-owner steady-state active memory does not grow across repeated extends
+    solo = runner.new_state()
+    runner.extend(solo, F_all[:4], lazy=False)
+    mx.synchronize()
+    mem0 = mx.get_active_memory()
+    for k in range(20):
+        runner.extend(solo, F_all[(k % 8) : (k % 8) + 2], lazy=False)
+    mx.synchronize()
+    mem1 = mx.get_active_memory()
+    check(mem1 <= mem0 + 4096, f"sole-owner DFlashState ring extend stays memory-flat: {mem0} -> {mem1}")
+
+    # 3. Batched draft_many(B=1,2,3): zero cross-lane contamination + mixed widths
+    st0, st1, st2 = runner.new_state(), runner.new_state(), runner.new_state()
+    runner.extend(st0, F_all[:11], lazy=False)
+    runner.extend(st1, F_all[:21], lazy=False)
+    runner.extend(st2, F_all[:7], lazy=False)
+    ids3 = mx.array([[5] + [D.mask_id] * (D.block - 1), [9] + [D.mask_id] * (D.block - 1), [12] + [D.mask_id] * (D.block - 1)], dtype=mx.uint32)
+    L3 = mx.array([st0.n, st1.n, st2.n], dtype=mx.int32)
+    c3a, s3a = runner._fn_for(3)(ids3, L3, *st0.ctx, *st1.ctx, *st2.ctx)
+    # Perturb lane 1 heavily (different anchor, different L, scaled context)
+    st1_alt = dflash.DFlashState(tuple(a * -3.0 for a in st1.ctx), 25, 0)
+    ids3b = mx.array([[5] + [D.mask_id] * (D.block - 1), [44] + [D.mask_id] * (D.block - 1), [12] + [D.mask_id] * (D.block - 1)], dtype=mx.uint32)
+    L3b = mx.array([st0.n, st1_alt.n, st2.n], dtype=mx.int32)
+    c3b, s3b = runner._fn_for(3)(ids3b, L3b, *st0.ctx, *st1_alt.ctx, *st2.ctx)
+    # Also compare lane 0 alone (B=1) vs batched (B=3)
+    c1, s1 = runner._fn_for(1)(ids3[:1], L3[:1], *st0.ctx)
+    mx.eval(c3a, s3a, c3b, s3b, c1, s1)
+    # Exact bit-identity across perturbed lane 1 (check lane 0 and lane 2)
+    iso_diff0 = float(mx.abs(s3a[0] - s3b[0]).max())
+    iso_diff2 = float(mx.abs(s3a[2] - s3b[2]).max())
+    b1_b3_diff = float(mx.abs(s3a[0] - s1[0]).max())
+    check(iso_diff0 < 1e-3 and iso_diff2 < 1e-3 and np.array_equal(np.array(c3a[0]), np.array(c3b[0])) and np.array_equal(np.array(c3a[2]), np.array(c3b[2])),
+          f"draft_many(B=3) isolates lanes (perturbing lane 1 leaves lanes 0 & 2 intact): d0={iso_diff0:.2e}, d2={iso_diff2:.2e}")
+    check(b1_b3_diff < 5e-2 and np.array_equal(np.array(c3a[0]), np.array(c1[0])),
+          f"draft_many(B=3) matches B=1 candidates & scores: max_diff={b1_b3_diff:.2e}")
+
+    # Mixed active/inactive widths in draft_many
+    mixed = runner.draft_many([st0, st1, st2], [5, 9, 12], [3, 0, 2])
+    check(len(mixed) == 3 and len(mixed[0]) == 3 and mixed[1] == [] and len(mixed[2]) == 2,
+          f"draft_many handles mixed widths [3, 0, 2]: {[len(x) for x in mixed]}")
+
+    # 4. Wave-4 store F16 ring round-trip (pos in {0, 7, W, W+5}) + Wave-3 fingerprint rejection
+    st_w4 = _tiny_stepper(mx.float16, with_mtp=False)
+    st_w4.dflash = runner
+    with tempfile.TemporaryDirectory() as td:
+        for pos_t in (0, 7, W, W + 5):
+            sess = step.Session(st_w4)
+            if pos_t > 0:
+                st_w4.model.ensure_room(sess.cache, pos_t)
+            sess.cache.pos = pos_t
+            sess.cache.tokens = list(range(pos_t))
+            sess.dflash = runner.new_state()
+            if pos_t > 0:
+                runner.extend(sess.dflash, F_all[:pos_t], lazy=False)
+            p_file = Path(td) / f"s_{pos_t}.qwen4"
+            store.save(sess, p_file)
+            loaded = store.load(st_w4, p_file)
+            same_ring = (loaded.session.dflash.n == pos_t
+                         and all(a.dtype == mx.float16 and a.shape == (D.HKV, W, D.DH) and np.array_equal(np.array(a), np.array(b))
+                                 for a, b in zip(loaded.session.dflash.ctx, sess.dflash.ctx)))
+            check(same_ring, f"store Wave-4 F16 ring round-trip bit-identical at pos={pos_t}")
+        # Wave-3 fingerprint (missing v=2 / ctx=f16) is refused
+        old_fp = {k: v for k, v in runner.fingerprint.items() if k not in ("v", "ctx")}
+        refused_v3 = False
+        try:
+            store.check(st_w4, {"model": store.fingerprint(st_w4.model), "dense": store._dense(st_w4.model), "kv_dtype": "float16", "mtp": False, "dflash": old_fp})
+        except ValueError:
+            refused_v3 = True
+        check(refused_v3, "store.check rejects Wave-3 F32 DFlash2 fingerprint under Wave-4 F16 ring runner")
+
+    # 4b. step.advance() multi-lane DFlash2 width cap (B=1->7, B=2->3, B=3->2, B=4->1)
+    seen_widths = []
+    orig_vm = step.verify_many
+    try:
+        def fake_vm(sessions, tokens, choose):
+            return None, [1] * sum(len(t) for t in tokens)
+
+        step.verify_many = fake_vm
+        for B_lanes, want_cap in ((1, 7), (2, 3), (3, 2), (4, 1)):
+            cap_seen = []
+            fake_runner = SimpleNamespace(
+                D=SimpleNamespace(block=8),
+                draft_many=lambda sts, ancs, widths, picks=None: (cap_seen.extend(widths), [[] for _ in widths])[1],
+            )
+            fake_model = SimpleNamespace(ple_rows_after=lambda toks, add: [], ple_hint=lambda rows: None)
+            lanes = []
+            for _ in range(B_lanes):
+                fs = SimpleNamespace(
+                    model=fake_model,
+                    cache=SimpleNamespace(tokens=[]),
+                    stepper=SimpleNamespace(dflash=fake_runner),
+                    dflash=object(),
+                    accept=lambda a: None,
+                )
+                ln = step.Lane(fs, lambda lg: None, n_draft=7)
+                ln.t = 5
+                lanes.append(ln)
+            step.advance(lanes, draft=True)
+            seen_widths.append((B_lanes, cap_seen))
+        check(seen_widths == [(1, [7]), (2, [3, 3]), (3, [2, 2, 2]), (4, [1, 1, 1, 1])],
+              f"step.advance() caps multi-lane DFlash2 widths cleanly: {seen_widths}")
+    finally:
+        step.verify_many = orig_vm
+    runner.close()
+
+    # 5. CLI --image-min-rows validation & Vision.normalize (no re-resize outside [8, 4096])
+    with tempfile.TemporaryDirectory() as td:
+        gg = Path(td) / "m.gguf"
+        gg.write_bytes(b"")
+        a_ok = SimpleNamespace(gguf=gg, mtp=None, no_mtp=True, dflash=None, dflash_q8=True, dflash_sure=0.5, draft=None, image_rows=4096, image_min_rows=2048)
+        cli._resolve(a_ok)
+        bad_min = 0
+        for mr, xr in ((0, 4096), (5000, 4096), (-1, 100)):
+            try:
+                cli._resolve(SimpleNamespace(gguf=gg, mtp=None, no_mtp=True, dflash=None, dflash_q8=True, dflash_sure=0.5, draft=None, image_rows=xr, image_min_rows=mr))
+            except SystemExit:
+                bad_min += 1
+        check(bad_min == 3, f"cli._resolve validates 1 <= --image-min-rows <= --image-rows ({bad_min}/3 rejected)")
+
+    v_dummy = object.__new__(vision.Vision)
+    v_dummy.patch, v_dummy.merge = 16, 2
+    v_dummy.mean = np.array([0.5, 0.5, 0.5], dtype=np.float32)
+    v_dummy.std = np.array([0.5, 0.5, 0.5], dtype=np.float32)
+    tiny_px = np.full((64, 64, 3), 128, dtype=np.uint8)  # 4 rows (< MIN_ROWS=8): prepare() would upscale, normalize() keeps 64x64
+    normed = v_dummy.normalize(tiny_px)
+    check(normed.shape == (64, 64, 3) and normed.dtype == np.float32, f"Vision.normalize preserves pre-sized shape without re-resizing: {normed.shape}")
+
+    # 6. Critic regressions: q8=False BF16+Dense runner, NaN-safe _walk_spec, vision.fit() max_rows clamp, Engine.close() vision release
+    D_bf, runner_bf, rng_bf = _tiny_dflash_and_runner(window=W, q8=False, vocab=128)
+    F_bf = mx.array(rng_bf.normal(scale=0.5, size=(W + 3, D_bf.d)).astype(np.float32))
+    sbf0, sbf1 = runner_bf.new_state(), runner_bf.new_state()
+    runner_bf.extend(sbf0, F_bf[:10], lazy=False)
+    runner_bf.extend(sbf1, F_bf[:W + 3], lazy=False)
+    got_bf = runner_bf.draft_many([sbf0, sbf1], [3, 9], [3, 2])
+    check(len(got_bf) == 2 and len(got_bf[0]) == 3 and len(got_bf[1]) == 2, f"q8=False (BF16+Dense) DFlashRunner draft_many(B=2) works: {[len(x) for x in got_bf]}")
+    runner_bf.close()
+
+    # NaN score in _walk_spec returns [] safely instead of crashing
+    from qwen4.server import Chooser, Engine, Sampling
+    r_nan = object.__new__(dflash.DFlashRunner)
+    r_nan.min_sure = 0.0
+    ch_nan = Chooser(Sampling(0.9, 0.9, 20, 0.0), seed=None)
+    ch_nan.draft_reset()
+    nan_cand = np.arange(32, dtype=np.uint32).reshape(2, 16)
+    nan_score = np.full((2, 16, 16), np.nan, dtype=np.float32)
+    ds_nan = r_nan._walk_spec(nan_cand, nan_score, 2, ch_nan, np.array(ch_nan.draft_uniforms(2)))
+    check(ds_nan == [], f"_walk_spec falls back to [] on NaN scores: {ds_nan}")
+
+    # vision.fit() respects max_rows even when min_rows == max_rows or aspect ratio is extreme
+    fit_cases = [
+        (640, 416, 4096, 4096),
+        (1, 10000, 2048, 4096),
+        (1, 65000, 2048, 4096),
+        (10000, 1, 8, 4096),
+    ]
+    fit_ok = True
+    fit_got = []
+    for w, h, mn, mx_r in fit_cases:
+        tw, th = vision.fit(w, h, min_rows=mn, max_rows=mx_r)
+        rows_out = (tw // 32) * (th // 32)
+        fit_got.append((tw, th, rows_out))
+        if tw < 32 or th < 32 or tw % 32 or th % 32 or rows_out > mx_r:
+            fit_ok = False
+    check(fit_ok, f"vision.fit() enforces <= max_rows on extreme min_rows/aspect ratios: {fit_got}")
+
+    # Engine.close() releases vision and rows cache
+    eng_v = object.__new__(Engine)
+    eng_v.streams, eng_v.waiting = [], []
+    eng_v.shelf = SimpleNamespace(items={"a": 1})
+    eng_v.guest_shelf = SimpleNamespace(items={})
+    eng_v.pool_shelf = SimpleNamespace(items={})
+    eng_v.stepper = None
+    eng_v.disk = object()
+    eng_v.vision = object()
+    eng_v.rows = {"k": "v"}
+    eng_v.close()
+    check(eng_v.vision is None and len(eng_v.rows) == 0, "Engine.close() clears vision encoder and cached image rows")
+
+
 def main() -> None:
     test_read_only_head()
     test_attn_prep_all_offsets()
@@ -939,6 +1267,7 @@ def main() -> None:
     test_server_hardening()
     test_wave2_critic_regressions()
     test_wave3_gguf_and_dflash()
+    test_wave4_dflash_v2_and_vision()
     print("FAILED: " + ", ".join(FAILS) if FAILS else "all ok")
     sys.exit(1 if FAILS else 0)
 
