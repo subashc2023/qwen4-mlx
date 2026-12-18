@@ -1360,8 +1360,9 @@ class Qwen4:
 
     # --- MoE ----------------------------------------------------------------
 
-    def moe(self, L: dict, x: mx.array, tap=None, pick: mx.array | None = None) -> mx.array:
-        """pick: the experts to use [T, k] in place of the k the router ranks first (train.py's gradient check)."""
+    def moe(self, L: dict, x: mx.array, tap=None, pick: mx.array | None = None, diff: bool = False) -> mx.array:
+        """pick: the experts to use [T, k] in place of the k the router ranks first (train.py's gradient check).
+        diff: keep pure differentiable MLX ops (no custom Metal kernels lacking VJP; used by train.py)."""
         c = self.cfg
         T = x.shape[0]
         probs = mx.softmax(x @ L["router"].T, axis=-1)
@@ -1378,29 +1379,36 @@ class Qwen4:
             order = mx.argsort(flat)
             ids = flat[order]
             xh = x.astype(mx.float16)
-            xe = xh[(order // k).astype(mx.uint32)][:, None, :]  # [T * k, 1, d]
+            use_k = not diff and c.d % 4 == 0
+            xe = K.moe_gather_x(xh, order, k) if use_k else xh[(order // k).astype(mx.uint32)][:, None, :]  # [T * k, 1, d]
 
             def gq16(Wq: Q8, a):
                 return mx.gather_qmm(a, Wq.w, Wq.scales, Wq.biases, rhs_indices=ids, transpose=True, group_size=32, bits=8, sorted_indices=True)
 
             y = gq16(L["exp_down"], _silu_mul16(gq16(L["exp_gate"], xe), gq16(L["exp_up"], xe)))
-            y = y[mx.argsort(order)].reshape(T, k, c.d)
             sh = L["sh_down"].mm(_silu_mul16(L["sh_gate"].mm(xh), L["sh_up"].mm(xh)))
-            return _moe_out(y, w, sh, x @ L["sh_gate_inp"])
+            sh_g = x @ L["sh_gate_inp"]
+            if use_k:
+                return K.moe_unperm_out(y, K.invert_perm(order), w, sh, sh_g)
+            return _moe_out(y[mx.argsort(order)].reshape(T, k, c.d), w, sh, sh_g)
 
         sort = T * k >= 64
+        use_k = sort and not diff and not MOE_LHS and c.d % 4 == 0
         if sort:
             # (token, expert) pairs in expert order, each pair's input row copied into place: with the rows in
             # the order of their experts MLX runs its tiled kernel; reading them through lhs_indices instead takes
             # a row-by-row path ~3x slower (11.1 ms against 3.5 ms for a 2,048-token chunk's gate)
             flat = idx.reshape(-1)
             order = mx.argsort(flat)
-            inv = mx.argsort(order)
+            inv = K.invert_perm(order) if use_k else mx.argsort(order)
             ids = flat[order]
-            src = (order // k).astype(mx.uint32)
             if MOE_LHS:
+                src = (order // k).astype(mx.uint32)
                 xe = x[:, None, :]  # [T, 1, d]
+            elif use_k:
+                xe, src = K.moe_gather_x(x, order, k), None
             else:
+                src = (order // k).astype(mx.uint32)
                 xe, src = x[src][:, None, :], None  # [T * k, 1, d]
         else:
             ids, src = idx, None
@@ -1412,9 +1420,12 @@ class Qwen4:
 
         h = _silu_mul(gq(L["exp_gate"], xe, src), gq(L["exp_up"], xe, src))
         y = gq(L["exp_down"], h, None)
-        y = (y[inv] if sort else y).reshape(T, k, c.d)
         sh = L["sh_down"] @ _silu_mul(L["sh_gate"] @ x, L["sh_up"] @ x)
-        return _moe_out(y, w, sh, x @ L["sh_gate_inp"])
+        sh_g = x @ L["sh_gate_inp"]
+        if use_k:
+            return K.moe_unperm_out(y, inv, w, sh, sh_g)
+        y = (y[inv] if sort else y).reshape(T, k, c.d)
+        return _moe_out(y, w, sh, sh_g)
 
     # --- whole model --------------------------------------------------------
 

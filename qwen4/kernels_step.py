@@ -1746,3 +1746,82 @@ def ple_apply(R: mx.array, kv: mx.array, nk: mx.array, nq: mx.array, nc: mx.arra
     kern = _kernel(("ple", NT, HC, D, dil), ["R", "kv", "nk", "nq", "nc", "conv_w", "hist"], ["Rn", "hist_out"], src.replace("NT", str(NT)))
     return tuple(kern(inputs=[R, kv, nk, nq, nc, conv_w, hist], grid=(TPG, HC, 1), threadgroup=(TPG, 1, 1),
                       output_shapes=[R.shape, (NT, *hist.shape)], output_dtypes=[_F32, _F32]))
+
+
+# --------------------------------------------------------------------------- MoE prefill fusion
+
+
+def invert_perm(order: mx.array) -> mx.array:
+    """Inverse of a 1-D permutation `order` [M] uint32: `inv[order[i]] = i` (replaces a second argsort)."""
+    order = order.astype(mx.uint32)
+    M = order.shape[0]
+    dims = mx.array([M], dtype=mx.uint32)
+    src = """
+    uint i = thread_position_in_grid.x;
+    if (i < dims[0]) inv[order[i]] = i;
+"""
+    kern = _kernel(("invert_perm",), ["order", "dims"], ["inv"], src)
+    return kern(inputs=[order, dims], grid=((M + 255) // 256 * 256, 1, 1), threadgroup=(256, 1, 1),
+                output_shapes=[(M,)], output_dtypes=[mx.uint32])[0]
+
+
+def moe_gather_x(x: mx.array, order: mx.array, k: int) -> mx.array:
+    """Vectorized gather `x[order // k][:, None, :]` into `[M, 1, D]` for expert-sorted gather_qmm."""
+    T, D = x.shape
+    M = order.shape[0]
+    assert D % 4 == 0 and x.dtype in (mx.float16, _F32)
+    tag, vec = ("f16", "half4") if x.dtype == mx.float16 else ("f32", "float4")
+    dims = mx.array([M, D, k], dtype=mx.uint32)
+    n4 = M * (D // 4)
+    src = f"""
+    uint tid = thread_position_in_grid.x;
+    uint M = dims[0], D4 = dims[1] >> 2, k_top = dims[2];
+    if (tid >= M * D4) return;
+    uint row = tid / D4;
+    uint c4 = tid % D4;
+    uint tok = order[row] / k_top;
+    ((device {vec}*)xe)[tid] = ((const device {vec}*)x)[(size_t)tok * D4 + c4];
+"""
+    kern = _kernel(("moe_gather_x", tag), ["x", "order", "dims"], ["xe"], src)
+    return kern(inputs=[x, order.astype(mx.uint32), dims], grid=((n4 + 255) // 256 * 256, 1, 1), threadgroup=(256, 1, 1),
+                output_shapes=[(M, 1, D)], output_dtypes=[x.dtype])[0]
+
+
+def moe_unperm_out(y: mx.array, inv: mx.array, w: mx.array, sh: mx.array, sh_g: mx.array) -> mx.array:
+    """Fused un-permute + weighted expert sum + gated shared expert:
+    `sum_s y[inv[t*k+s]] * w[t, s] + sh[t] * sigmoid(sh_g[t])` -> `[T, D]` float32 without materializing `y[inv]`."""
+    T, k = w.shape
+    D = sh.shape[1]
+    M = T * k
+    assert D % 4 == 0 and y.dtype in (mx.float16, _F32) and sh.dtype in (mx.float16, _F32)
+    yt, yv = ("f16", "half4") if y.dtype == mx.float16 else ("f32", "float4")
+    st, sv = ("f16", "half4") if sh.dtype == mx.float16 else ("f32", "float4")
+    dims = mx.array([T, D, k], dtype=mx.uint32)
+    n4 = T * (D // 4)
+    src = f"""
+    #pragma clang fp contract(off)
+    uint tid = thread_position_in_grid.x;
+    uint T = dims[0], D4 = dims[1] >> 2, k_top = dims[2];
+    if (tid >= T * D4) return;
+    uint tok = tid / D4;
+    uint c4 = tid % D4;
+    uint base = tok * k_top;
+    const device {yv}* y4 = (const device {yv}*)y;
+    float4 acc = float4(y4[(size_t)inv[base] * D4 + c4]) * w[base];
+    for (uint s = 1; s < k_top; ++s) {{
+        uint row = inv[base + s];
+        float4 prod = float4(y4[(size_t)row * D4 + c4]) * w[base + s];
+        acc = acc + prod;
+    }}
+    float sg = sh_sig[tok];
+    float4 sh_p = float4(((const device {sv}*)sh)[(size_t)tok * D4 + c4]) * sg;
+    ((device float4*)out)[tid] = acc + sh_p;
+"""
+    kern = _kernel(("moe_unperm_out", yt, st), ["y", "inv", "w", "sh", "sh_sig", "dims"], ["out"], src)
+    return kern(
+        inputs=[y.reshape(M, D), inv.astype(mx.uint32), w.reshape(M).astype(_F32), sh, mx.sigmoid(sh_g.astype(_F32)), dims],
+        grid=((n4 + 255) // 256 * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(T, D)],
+        output_dtypes=[_F32],
+    )[0]

@@ -1665,6 +1665,40 @@ def test_wave5_high_roi() -> None:
         runner_t.close()
 
 
+def test_wave6_moe_fusion() -> None:
+    """Verify Wave 6 portable MoE prefill fusion kernels (`invert_perm`, `moe_gather_x`, `moe_unperm_out`)."""
+    from qwen4.model import _moe_out
+
+    rng = np.random.default_rng(606)
+    T, k, D = 73, 8, 256
+    M_rows = T * k
+    flat = mx.array(rng.integers(0, 256, size=(M_rows,), dtype=np.uint32))
+    order = mx.argsort(flat)
+    ref_inv = mx.argsort(order)
+    got_inv = K.invert_perm(order)
+    mx.eval(ref_inv, got_inv)
+    check(bool(mx.array_equal(ref_inv, got_inv).item()), "K.invert_perm matches mx.argsort(order) exactly")
+
+    for dt_name, dt in (("f16", mx.float16), ("f32", mx.float32)):
+        x = mx.array(rng.normal(scale=0.5, size=(T, D)).astype(np.float32)).astype(dt)
+        ref_xe = x[(order // k).astype(mx.uint32)][:, None, :]
+        got_xe = K.moe_gather_x(x, order, k)
+        mx.eval(ref_xe, got_xe)
+        check(bool(mx.array_equal(ref_xe, got_xe).item()), f"K.moe_gather_x ({dt_name}) is bit-exact")
+
+    w = mx.softmax(mx.array(rng.normal(size=(T, k)).astype(np.float32)), axis=-1)
+    sh_g = mx.array(rng.normal(size=(T,)).astype(np.float32))
+    for y_dt in (mx.float16, mx.float32):
+        for sh_dt in (mx.float16, mx.float32):
+            y = mx.array(rng.normal(scale=0.3, size=(M_rows, 1, D)).astype(np.float32)).astype(y_dt)
+            sh = mx.array(rng.normal(scale=0.3, size=(T, D)).astype(np.float32)).astype(sh_dt)
+            ref_out = _moe_out(y[ref_inv].reshape(T, k, D), w, sh, sh_g)
+            got_out = K.moe_unperm_out(y, got_inv, w, sh, sh_g)
+            mx.eval(ref_out, got_out)
+            mxa = float(mx.max(mx.abs(ref_out - got_out)).item())
+            check(mxa == 0.0, f"K.moe_unperm_out ({y_dt}, {sh_dt}) bit-identical to _moe_out (maxdiff={mxa:.2e})")
+
+
 def main() -> None:
     test_read_only_head()
     test_attn_prep_all_offsets()
@@ -1676,6 +1710,7 @@ def main() -> None:
     test_wave3_gguf_and_dflash()
     test_wave4_dflash_v2_and_vision()
     test_wave5_high_roi()
+    test_wave6_moe_fusion()
     print("FAILED: " + ", ".join(FAILS) if FAILS else "all ok")
     sys.exit(1 if FAILS else 0)
 

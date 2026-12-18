@@ -22,13 +22,15 @@ import mlx.core as mx
 import mlx.optimizers as optim
 import numpy as np
 
+from qwen4 import kernels_step as K
 from qwen4 import lora as lora_mod
+from qwen4 import model as M
 from qwen4.cli import find_gguf
 from qwen4.kernels import gated_delta, gated_delta_ref
 from qwen4.lora import Lora
 from qwen4.model import Qwen4
 from qwen4.tokenizer import Qwen4Tokenizer
-from qwen4.train import Forward, gated_delta_chunked, new_factors
+from qwen4.train import Forward, gated_delta_chunked, new_factors, sparse_block_gather_attn
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -80,6 +82,34 @@ def check_delta(args):
             same = all(np.array_equal(x, y) for n in a.targets for x, y in zip(a.factors(n), b.factors(n)))
             print(f"  {len(a.targets)} tensors' factors written by lora.save and read back: the same {same}, scale {b.scale:g}, names the same {a.targets == b.targets}")
             assert same and b.scale == a.scale and a.targets == b.targets
+
+    # Sparse >2k differentiable attention parity + gradient check (masked SDPA vs block-gather vs manual dense)
+    mx.random.seed(7)
+    B_s, H_s, Hkv_s, T_s, D_s, kp_s, bud_s = 2, 8, 2, 131, 64, 4, 12  # T_s // kp_s = 32 > bud_s = 12 (exercises full sparse + tail)
+    qs = mx.random.normal((B_s, H_s, T_s, D_s)) * 0.2
+    ks = mx.random.normal((B_s, Hkv_s, T_s, D_s)) * 0.2
+    vs = mx.random.normal((B_s, Hkv_s, T_s, D_s)) * 0.2
+    nb_s = T_s // kp_s
+    # Build realistic top_blocks selections via K.top_blocks
+    sels = mx.stack([K.top_blocks(mx.random.normal((T_s, nb_s)), 0, kp_s, bud_s) for _ in range(B_s)], axis=0)
+    vis = mx.stack([M._visible(sels[b], 0, T_s, kp_s) for b in range(B_s)], axis=0)[:, None]
+    add_mask = mx.where(vis, mx.array(0.0, dtype=mx.float32), mx.array(-mx.inf, dtype=mx.float32))
+    wo_s = mx.random.normal((B_s, H_s, T_s, D_s))
+
+    def attn_masked(q, k, v):
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=D_s**-0.5, mask=add_mask)
+
+    def attn_gather(q, k, v):
+        return sparse_block_gather_attn(q, k, v, sels, kp_s, q_chunk=16)
+
+    o_m = attn_masked(qs, ks, vs)
+    o_g = attn_gather(qs, ks, vs)
+    fwd_diff = float(mx.abs(o_m - o_g).max() / mx.abs(o_m).max())
+    gm = mx.grad(lambda q, k, v: (attn_masked(q, k, v) * wo_s).sum(), argnums=[0, 1, 2])(qs, ks, vs)
+    gg = mx.grad(lambda q, k, v: (attn_gather(q, k, v) * wo_s).sum(), argnums=[0, 1, 2])(qs, ks, vs)
+    grad_diff = max(float(mx.abs(a - b).max() / mx.abs(a).max()) for a, b in zip(gm, gg))
+    print(f"  sparse attention (>budget): masked SDPA vs block-gather fwd diff {fwd_diff:.1e}, grad diff {grad_diff:.1e}")
+    assert fwd_diff < 1e-5 and grad_diff < 2e-4, (fwd_diff, grad_diff)
 
 
 def texts(tok, T):

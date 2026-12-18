@@ -7,9 +7,10 @@ pass does in Metal kernels done in plain operations:
 - the gated delta rule (kernels.py) in its chunked form, `gated_delta_chunked`: within a chunk of C tokens the
   deltas solve a unit lower-triangular system that does not depend on the state the chunk starts from, so its
   inverse is found for every chunk at once and the chunks then follow each other in a few matrix products;
-- sparse attention as plain causal attention, which it is while no token sees more than 512 complete blocks: so
-  sequences of up to 2,048 tokens, and the indexer never runs. Keys and values in float32 (the engine's cache
-  rounds them to float16 unless `--kv f32`).
+- sparse attention: causal SDPA while no token sees more than `idx_top_k // kpool` (512) complete blocks
+  (T <= 2,051); past that, frozen indexer block selection (`stop_gradient`, matching model.py) with masked SDPA
+  up to `MASKED_TRAIN_MAX` (8,192) and query-chunked block-gather attention beyond it, all in float32. Keys and
+  values stay float32 (the engine's cache rounds them to float16 unless `--kv f32`).
 
 Everything else is model.py's own (the mixers, the experts, the n-gram block's arithmetic), so the two agree to
 rounding: tests/qwen4_train.py. The experts picked for a token and their order are constants of a step, as is every
@@ -28,11 +29,15 @@ import math
 import mlx.core as mx
 import numpy as np
 
+from . import kernels_step as K
 from . import model as M
 from .lora import TARGETS, target_rows
 from .model import EPS, Qwen4, rms_norm, rope
 
 CHUNK = 64
+MASKED_TRAIN_MAX = 8192
+SPARSE_Q_CHUNK = 32
+LOSS_CHUNK = 512
 
 
 # --------------------------------------------------------------------------- the gated delta rule
@@ -134,13 +139,60 @@ def new_factors(model: Qwen4, rank: int = 32, seed: int = 0) -> dict:
 # --------------------------------------------------------------------------- the pass
 
 
+def sparse_block_gather_attn(q: mx.array, k: mx.array, v: mx.array, sel: mx.array, kp: int,
+                             q_chunk: int = SPARSE_Q_CHUNK) -> mx.array:
+    """Differentiable O(T) block-sparse attention matching `model.py:_visible`.
+    q: [B, H, T, D], k/v: [B, Hkv, T, D], sel: [B, T, budget] uint32 (frozen indexer picks).
+    Returns [B, H, T, D]."""
+    B, H, T, D = q.shape
+    Hkv = k.shape[1]
+    g = H // Hkv
+    budget = sel.shape[-1]
+    q5 = q.reshape(B, Hkv, g, T, D)
+    offs = mx.arange(kp, dtype=mx.int32)
+    b_off = mx.arange(B, dtype=mx.int32)[:, None, None] * T
+    k_flat = k.transpose(0, 2, 1, 3).reshape(B * T, Hkv, D)
+    v_flat = v.transpose(0, 2, 1, 3).reshape(B * T, Hkv, D)
+    scale = D**-0.5
+    K_tot = budget * kp + kp
+    outs = []
+    for s in range(0, T, q_chunk):
+        e = min(s + q_chunk, T)
+        C = e - s
+        t_idx = mx.arange(s, e, dtype=mx.int32)
+        nvis = (t_idx + 1) // kp
+        sb = sel[:, s:e, :].astype(mx.int32)
+        vb = sb < nvis[None, :, None]
+        sb_safe = mx.where(vb, sb, 0)
+        blk_pos = (sb_safe[..., None] * kp + offs).reshape(B, C, budget * kp)
+        blk_valid = mx.broadcast_to(vb[..., None], (B, C, budget, kp)).reshape(B, C, budget * kp)
+
+        tail_start = (t_idx // kp) * kp
+        tail_raw = tail_start[:, None] + offs[None, :]
+        tail_valid = (tail_raw <= t_idx[:, None]) & (tail_raw >= nvis[:, None] * kp)
+        tail_pos = mx.broadcast_to(mx.where(tail_valid, tail_raw, 0)[None, :, :], (B, C, kp))
+        tail_valid_b = mx.broadcast_to(tail_valid[None, :, :], (B, C, kp))
+
+        k_idx = mx.concatenate([blk_pos, tail_pos], axis=-1)
+        k_ok = mx.concatenate([blk_valid, tail_valid_b], axis=-1)
+        flat_idx = (b_off + k_idx).reshape(-1)
+        k_g = k_flat[flat_idx].reshape(B, C, K_tot, Hkv, D).transpose(0, 3, 1, 2, 4)  # [B, Hkv, C, K_tot, D]
+        v_g = v_flat[flat_idx].reshape(B, C, K_tot, Hkv, D).transpose(0, 3, 1, 2, 4)
+        qc = q5[:, :, :, s:e, :].transpose(0, 1, 3, 2, 4)  # [B, Hkv, C, g, D]
+        sc = (qc @ k_g.swapaxes(-1, -2)) * scale
+        sc = mx.where(k_ok[:, None, :, None, :], sc, -mx.inf)
+        oc = mx.softmax(sc, axis=-1) @ v_g
+        outs.append(oc.transpose(0, 1, 3, 2, 4).reshape(B, H, C, D))
+    return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
+
+
 class Forward:
-    def __init__(self, model: Qwen4, chunk: int = CHUNK, checkpoint: bool = False):
+    def __init__(self, model: Qwen4, chunk: int = CHUNK, checkpoint: bool = False, masked_max: int = MASKED_TRAIN_MAX):
         self.model = model
         self.chunk = chunk
         self.checkpoint = checkpoint
-        c = model.cfg
-        self.max_tokens = c.idx_top_k  # past it (+ 3) the indexer picks blocks
+        self.masked_max = masked_max
+        self.max_tokens = 1 << 20
 
     def _lora(self, fac: dict | None, scale: float, i: int, kind: str, x: mx.array) -> mx.array | None:
         f = fac.get(f"blk.{i}.{kind}.weight") if fac else None
@@ -198,9 +250,38 @@ class Forward:
         o = M._norm_gate(o.reshape(N, nv, D), L["ssm_norm"], z.reshape(N, nv, D)).reshape(N, nv * D)
         return self._apply(L, fac, scale, i, "ssm_out", o)
 
-    def _sparse(self, L, fac, scale, i, x, B, T):
+    def _select_blocks(self, L: dict, x: mx.array, B: int, T: int, allow_eval: bool = False) -> mx.array:
+        """Frozen sparse indexer block selection [B, T, budget] uint32, matching `model.py:sparse_attn`."""
         c = self.model.cfg
-        H, Hkv, D = c.n_head, c.n_kv_head, c.head_dim
+        kp = c.kpool
+        budget = c.idx_top_k // kp
+        nb = T // kp
+        x_det = mx.stop_gradient(x)
+        raw = (L["indexer.k_proj"] @ x_det).astype(mx.float32).reshape(B, T, c.idx_dim)
+        blocks = raw[:, : nb * kp].reshape(B, nb, kp, c.idx_dim).mean(axis=2)  # [B, nb, idx_dim]
+        pos_b = mx.arange(nb) * kp
+        pos_t = mx.tile(mx.arange(T), B)
+        qi = (L["indexer.q_proj"] @ x_det).reshape(B * T, c.idx_heads, c.idx_dim)
+        qi = rope(rms_norm(qi, L["indexer.q_norm"]), pos_t, c.rope_dims, c.rope_base).reshape(B, T, c.idx_heads, c.idx_dim)
+        rows = max(1, min(T, (1 << 28) // (c.idx_heads * nb)))
+        scale = math.sqrt(c.idx_dim)
+        sels = []
+        for b in range(B):
+            pooled_b = rope(rms_norm(blocks[b], L["indexer.k_norm"])[:, None, :], pos_b, c.rope_dims, c.rope_base)[:, 0]
+            keys = pooled_b.T
+            parts = []
+            for s in range(0, T, rows):
+                e = min(s + rows, T)
+                sc = K.head_scores(qi[b, s:e].reshape(-1, c.idx_dim) @ keys, c.idx_heads, scale)
+                parts.append(K.top_blocks(sc, s, kp, budget))
+                if allow_eval and rows < T:
+                    mx.eval(parts[-1])
+            sels.append(parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=0))
+        return mx.stop_gradient(mx.stack(sels, axis=0))
+
+    def _sparse(self, L, fac, scale, i, x, B, T, sel: mx.array | None = None):
+        c = self.model.cfg
+        H, Hkv, D, kp = c.n_head, c.n_kv_head, c.head_dim, c.kpool
         N = B * T
         pos = mx.tile(mx.arange(T), B)
         qg = self._apply(L, fac, scale, i, "attn_q", x).reshape(N, H, 2 * D)
@@ -208,66 +289,101 @@ class Forward:
         q = rope(rms_norm(q, L["attn_q_norm"]), pos, c.rope_dims, c.rope_base)
         k = rope(rms_norm(self._apply(L, fac, scale, i, "attn_k", x).reshape(N, Hkv, D), L["attn_k_norm"]), pos, c.rope_dims, c.rope_base)
         v = self._apply(L, fac, scale, i, "attn_v", x).reshape(N, Hkv, D)
-        g = H // Hkv  # query head h reads key head h // g
-        q = q.reshape(B, T, Hkv, g, D).transpose(0, 2, 3, 1, 4)  # [B, Hkv, g, T, D]
-        k = k.reshape(B, T, Hkv, D).transpose(0, 2, 3, 1)[:, :, None]  # [B, Hkv, 1, D, T]
-        v = v.reshape(B, T, Hkv, D).transpose(0, 2, 1, 3)[:, :, None]  # [B, Hkv, 1, T, D]
-        s = (q @ k) * D**-0.5
-        s = mx.where(mx.tril(mx.ones((T, T), dtype=mx.bool_)), s, -mx.inf)
-        o = mx.softmax(s, axis=-1) @ v  # [B, Hkv, g, T, D]
-        o = o.transpose(0, 3, 1, 2, 4).reshape(N, H, D) * mx.sigmoid(gate)
+        q = q.reshape(B, T, H, D).transpose(0, 2, 1, 3)  # [B, H, T, D]
+        k = k.reshape(B, T, Hkv, D).transpose(0, 2, 1, 3)  # [B, Hkv, T, D]
+        v = v.reshape(B, T, Hkv, D).transpose(0, 2, 1, 3)
+        budget = c.idx_top_k // kp
+        if T // kp <= budget:
+            o = mx.fast.scaled_dot_product_attention(q, k, v, scale=D**-0.5, mask="causal")
+        else:
+            if sel is None:
+                sel = self._select_blocks(L, x, B, T)
+            if T <= self.masked_max:
+                vis = mx.stack([M._visible(sel[b], 0, T, kp) for b in range(B)], axis=0)[:, None]
+                mask = mx.where(vis, mx.array(0.0, dtype=mx.float32), mx.array(-mx.inf, dtype=mx.float32))
+                o = mx.fast.scaled_dot_product_attention(q, k, v, scale=D**-0.5, mask=mask)
+            else:
+                o = sparse_block_gather_attn(q, k, v, sel, kp)
+        o = o.transpose(0, 2, 1, 3).reshape(N, H, D) * mx.sigmoid(gate)
         return self._apply(L, fac, scale, i, "attn_output", o.reshape(N, H * D))
 
     def _layer(self, i: int, L: dict, R: mx.array, fac: dict | None, scale: float, B: int, T: int,
-               e: mx.array | None, pick: mx.array | None) -> mx.array:
+               e: mx.array | None, pick: mx.array | None, sel: mx.array | None = None) -> mx.array:
         m, c = self.model, self.model.cfg
         if e is not None:
             R = self._ple(L, R, e, B, T)
         y, inj = m.hc_mix(R, L["hc_attn"])
-        y = self._linear(L, fac, scale, i, y, B, T) if c.recurrent[i] else self._sparse(L, fac, scale, i, y, B, T)
+        y = self._linear(L, fac, scale, i, y, B, T) if c.recurrent[i] else self._sparse(L, fac, scale, i, y, B, T, sel=sel)
         R = m.hc_combine(R, y, inj)
         y, inj = m.hc_mix(R, L["hc_ffn"])
-        return m.hc_combine(R, m.moe(L, y, pick=pick), inj)
+        return m.hc_combine(R, m.moe(L, y, pick=pick, diff=True), inj)
 
-    def residual(self, tokens: list[list[int]], fac: dict | None = None, scale: float = 1.0, picks: list | None = None) -> mx.array:
+    def residual(self, tokens: list[list[int]], fac: dict | None = None, scale: float = 1.0,
+                 picks: list | None = None, sels: list | None = None) -> mx.array:
         """The residual streams after the last layer [B * T, hc, d] for B sequences of T tokens each.
         picks: a list that is filled with each layer's choice of experts if empty, and gives them if not (the loss is
-        then smooth in the factors: a token's experts changing is a jump)."""
+        then smooth in the factors: a token's experts changing is a jump).
+        sels: optional list parallel to `picks` holding frozen sparse-indexer block picks per layer for T > 2,051."""
         m, c = self.model, self.model.cfg
         B, T = len(tokens), len(tokens[0])
         assert all(len(t) == T for t in tokens) and T <= self.max_tokens, (T, self.max_tokens)
         N = B * T
+        need_sparse = T // c.kpool > c.idx_top_k // c.kpool
         x = m.w.tok_embd.rows(mx.array([t for seq in tokens for t in seq]))
         R = mx.broadcast_to(x[:, None, :], (N, c.hc, c.d))
         for i, L in enumerate(m.w.layers):
             e = m.ple_embed(np.concatenate([m.ple_rows_of(list(seq), 0, T) for seq in tokens])) if i == c.ple_layer else None
-            if picks is not None and len(picks) <= i:
+            fill_pick = picks is not None and len(picks) <= i
+            fill_sel = sels is not None and len(sels) <= i
+            if fill_pick or fill_sel:
                 if e is not None:
                     R = self._ple(L, R, e, B, T)
                 y, inj = m.hc_mix(R, L["hc_attn"])
-                y = self._linear(L, fac, scale, i, y, B, T) if c.recurrent[i] else self._sparse(L, fac, scale, i, y, B, T)
+                if c.recurrent[i]:
+                    if fill_sel:
+                        sels.append(None)
+                    y = self._linear(L, fac, scale, i, y, B, T)
+                else:
+                    if fill_sel:
+                        s_i = self._select_blocks(L, y, B, T, allow_eval=True) if need_sparse else None
+                        if s_i is not None:
+                            mx.eval(s_i)
+                        sels.append(s_i)
+                    sel_i = sels[i] if sels is not None else None
+                    y = self._sparse(L, fac, scale, i, y, B, T, sel=sel_i)
                 R = m.hc_combine(R, y, inj)
                 y, inj = m.hc_mix(R, L["hc_ffn"])
-                m.moe(L, y, tap=lambda p, idx: picks.append(idx))
-                mx.eval(picks[i])
-                R = m.hc_combine(R, m.moe(L, y, pick=picks[i]), inj)
+                if fill_pick:
+                    m.moe(L, y, tap=lambda p, idx: picks.append(idx), diff=True)
+                    mx.eval(picks[i])
+                pick_i = picks[i] if picks is not None else None
+                R = m.hc_combine(R, m.moe(L, y, pick=pick_i, diff=True), inj)
                 continue
             pick = picks[i] if picks is not None else None
+            sel = sels[i] if sels is not None else None
             if self.checkpoint and fac is not None:
                 kinds = ("attn_qkv_gate", "ssm_out") if c.recurrent[i] else ("attn_q", "attn_k", "attn_v", "attn_output")
                 fac_i = {f"blk.{i}.{k}.weight": fac[f"blk.{i}.{k}.weight"] for k in kinds if f"blk.{i}.{k}.weight" in fac}
                 if fac_i:
-                    R = mx.checkpoint(lambda r, f, _i=i, _L=L, _e=e, _p=pick: self._layer(_i, _L, r, f, scale, B, T, _e, _p))(R, fac_i)
+                    R = mx.checkpoint(lambda r, f, _i=i, _L=L, _e=e, _p=pick, _s=sel: self._layer(_i, _L, r, f, scale, B, T, _e, _p, _s))(R, fac_i)
                 else:
-                    R = mx.checkpoint(lambda r, _i=i, _L=L, _e=e, _p=pick: self._layer(_i, _L, r, None, scale, B, T, _e, _p))(R)
+                    R = mx.checkpoint(lambda r, _i=i, _L=L, _e=e, _p=pick, _s=sel: self._layer(_i, _L, r, None, scale, B, T, _e, _p, _s))(R)
             else:
-                R = self._layer(i, L, R, fac, scale, B, T, e, pick)
+                R = self._layer(i, L, R, fac, scale, B, T, e, pick, sel)
         return R
 
-    def logits(self, tokens: list[list[int]], fac: dict | None = None, scale: float = 1.0, picks: list | None = None) -> mx.array:
+    def hidden(self, tokens: list[list[int]], fac: dict | None = None, scale: float = 1.0,
+               picks: list | None = None, sels: list | None = None) -> mx.array:
+        """The final pre-head hidden states `[B, T, d]`."""
+        h, _ = self.model.hc_mix(self.residual(tokens, fac, scale, picks, sels), self.model.w.out_hc)
+        return h.reshape(len(tokens), len(tokens[0]), -1)
+
+    def logits(self, tokens: list[list[int]], fac: dict | None = None, scale: float = 1.0,
+               picks: list | None = None, sels: list | None = None) -> mx.array:
         """[B, T, vocab]."""
-        h, _ = self.model.hc_mix(self.residual(tokens, fac, scale, picks), self.model.w.out_hc)
-        return (self.model.w.output @ h).reshape(len(tokens), len(tokens[0]), -1)
+        h = self.hidden(tokens, fac, scale, picks, sels)
+        B, T, d = h.shape
+        return (self.model.w.output @ h.reshape(B * T, d)).reshape(B, T, -1)
 
 
 # --------------------------------------------------------------------------- losses, and factors in and out
@@ -278,11 +394,34 @@ def log_probs(logits: mx.array) -> mx.array:
     return lg - mx.logsumexp(lg, axis=-1, keepdims=True)
 
 
-def next_token_loss(fwd: Forward, tokens: list[list[int]], mask: mx.array, fac: dict | None, scale: float = 1.0) -> mx.array:
-    """-log p of each next token, averaged where mask [B, T - 1] is 1 (mask[b, t]: token t + 1 of sequence b counts)."""
-    lp = log_probs(fwd.logits([s[:-1] for s in tokens], fac, scale))
-    nll = -mx.take_along_axis(lp, mx.array([s[1:] for s in tokens])[..., None], axis=-1)[..., 0]
-    return (nll * mask).sum() / mask.sum()
+def next_token_loss(fwd: Forward, tokens: list[list[int]], mask: mx.array, fac: dict | None, scale: float = 1.0,
+                    chunk: int = LOSS_CHUNK, picks: list | None = None, sels: list | None = None) -> mx.array:
+    """-log p of each next token, averaged where mask [B, T - 1] is 1 (mask[b, t]: token t + 1 of sequence b counts).
+    Projects the output head in checkpointed slices of `chunk` tokens so peak memory stays bounded at long T."""
+    h = fwd.hidden([s[:-1] for s in tokens], fac, scale, picks, sels)
+    hf = h.reshape(-1, h.shape[-1])
+    tgt = mx.array([s[1:] for s in tokens]).reshape(-1)
+    mf = mask.reshape(-1).astype(mx.float32)
+    N = hf.shape[0]
+    out_w = fwd.model.w.output
+    if chunk <= 0 or N <= chunk:
+        lp = log_probs(out_w @ hf)
+        nll = -mx.take_along_axis(lp, tgt[:, None], axis=-1)[:, 0]
+        return (nll * mf).sum() / mf.sum()
+
+    total = mx.array(0.0, dtype=mx.float32)
+    for s in range(0, N, chunk):
+        e = min(s + chunk, N)
+        tc, mc = tgt[s:e], mf[s:e]
+
+        def chunk_sum(hc: mx.array, _tc=tc, _mc=mc) -> mx.array:
+            lp = log_probs(out_w @ hc)
+            nll = -mx.take_along_axis(lp, _tc[:, None], axis=-1)[:, 0]
+            return (nll * _mc).sum()
+
+        c_fn = mx.checkpoint(chunk_sum) if (fwd.checkpoint and fac is not None) else chunk_sum
+        total = total + c_fn(hf[s:e])
+    return total / mf.sum()
 
 
 def kl_to(base_lp: mx.array, fwd: Forward, tokens: list[list[int]], mask: mx.array, fac: dict, scale: float = 1.0) -> mx.array:
@@ -291,6 +430,36 @@ def kl_to(base_lp: mx.array, fwd: Forward, tokens: list[list[int]], mask: mx.arr
     lp = log_probs(fwd.logits(tokens, fac, scale))
     kl = (mx.exp(base_lp) * (base_lp - lp)).sum(-1)
     return (kl * mask).sum() / mask.sum()
+
+
+def chunked_kl_to(base_h: mx.array, fwd: Forward, tokens: list[list[int]], mask: mx.array, fac: dict, scale: float = 1.0,
+                  chunk: int = LOSS_CHUNK, picks: list | None = None, sels: list | None = None) -> mx.array:
+    """Chunked KL(base || with the factors) taking `base_h = stop_gradient(fwd.hidden(tokens))` `[B, T, d]`
+    instead of materializing full `[B, T, vocab]` base log-probabilities."""
+    h = fwd.hidden(tokens, fac, scale, picks, sels)
+    hf = h.reshape(-1, h.shape[-1])
+    bf = mx.stop_gradient(base_h).reshape(-1, base_h.shape[-1])
+    mf = mask.reshape(-1).astype(mx.float32)
+    N = hf.shape[0]
+    out_w = fwd.model.w.output
+
+    if chunk <= 0 or N <= chunk:
+        blp = mx.stop_gradient(log_probs(out_w @ bf))
+        lp = log_probs(out_w @ hf)
+        return ((mx.exp(blp) * (blp - lp)).sum(-1) * mf).sum() / mf.sum()
+    total = mx.array(0.0, dtype=mx.float32)
+    for s in range(0, N, chunk):
+        e = min(s + chunk, N)
+        bc, mc = bf[s:e], mf[s:e]
+
+        def chunk_sum(hc: mx.array, _bc=bc, _mc=mc) -> mx.array:
+            blp = mx.stop_gradient(log_probs(out_w @ _bc))
+            lp = log_probs(out_w @ hc)
+            return ((mx.exp(blp) * (blp - lp)).sum(-1) * _mc).sum()
+
+        c_fn = mx.checkpoint(chunk_sum) if (fwd.checkpoint and fac is not None) else chunk_sum
+        total = total + c_fn(hf[s:e])
+    return total / mf.sum()
 
 
 def factors_of(lora) -> dict:

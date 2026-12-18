@@ -336,6 +336,23 @@ def _reorder_tool_results(msgs: list[dict]) -> list[dict]:
 
 _PARAM_RE = re.compile(r"(?:^|\r?\n)<parameter=(?P<key>.*?)>\r?\n(?P<value>.*?)\r?\n</parameter>", re.DOTALL)
 _FUNC_RE = re.compile(r"^\r?\n?<function=(?P<name>.*?)>\r?\n(?P<body>.*?)</function>\r?\n?$", re.DOTALL)
+_FUNC_HEAD_RE = re.compile(r"^\r?\n?<function=(?P<name>.*?)>\r?\n", re.DOTALL)
+_PARAM_HEAD_ANY_RE = re.compile(r"(?:^|\r?\n)<parameter=(?P<key>.*?)>\r?\n", re.DOTALL)
+_PARAM_HEAD_NL_RE = re.compile(r"\r?\n<parameter=(?P<key>.*?)>\r?\n", re.DOTALL)
+_PARAM_END_RE = re.compile(r"\r?\n</parameter>")
+_PARAM_END_TARGETS = ("\r\n</parameter>", "\n</parameter>")
+
+
+def _tail_match_len(s: str) -> int:
+    """Longest suffix of `s` that is a prefix of `\\r\\n</parameter>` or `\\n</parameter>`."""
+    n = len(s)
+    best = 0
+    for target in _PARAM_END_TARGETS:
+        for k in range(min(n, len(target) - 1), best, -1):
+            if s.endswith(target[:k]):
+                best = k
+                break
+    return best
 
 
 def tool_params(tools) -> dict[str, dict]:
@@ -490,16 +507,22 @@ def parse_tool_call(text: str, params: dict[str, dict] | None = None) -> dict | 
 class ResponseParser:
     """Turns the generated tokens of one assistant turn into events, as they arrive:
 
-        ("reasoning", text), ("content", text), ("tool_call", {"name", "arguments"}), ("tool_call_text", raw)
+        ("reasoning", text), ("content", text), ("tool_call", {"name", "arguments"})
+
+    When `stream_tools=True`, tool calls emit incremental events instead of buffering until `</tool_call>`:
+        ("tool_call_start", {"index", "name"})
+        ("tool_call_delta", {"index", "delta"})
+        ("tool_call_end",   {"index", "call", "raw"?})
 
     The turn starts inside the think block (the prompt ends with <think>), or after it when effort is off.
-    A tool call is reported whole when its closing token arrives; one that does not parse is passed on as
-    content (raw), so nothing the model wrote is lost. `tools` (the request's) type the arguments of a call.
+    A call that does not parse is passed on as content (raw), so nothing the model wrote is lost. `tools`
+    (the request's) type the arguments of a call.
     """
 
-    def __init__(self, tok: Qwen4Tokenizer, thinking: bool, tools: list[dict] | None = None):
+    def __init__(self, tok: Qwen4Tokenizer, thinking: bool, tools: list[dict] | None = None, stream_tools: bool = False):
         self.tok = tok
         self.params = tool_params(tools)
+        self.stream_tools = stream_tools
         self.state = "reasoning" if thinking else "content"
         self.utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.tool_buf: list[str] = []
@@ -507,6 +530,100 @@ class ResponseParser:
         self.content: list[str] = []
         self.tool_calls: list[dict] = []
         self.done = False
+        self._tc_next_idx = 0
+        self._tc_reset()
+
+    def _tc_reset(self) -> None:
+        self._tc_sub = "func_head"
+        self._tc_scan = ""
+        self._tc_idx = 0
+        self._tc_started = False
+        self._tc_args_started = False
+        self._tc_need_nl = False
+        self._tc_name = ""
+        self._tc_root = None
+        self._tc_props = None
+        self._tc_extra = None
+        self._tc_pkey = ""
+        self._tc_pschema = None
+        self._tc_pbuf: list[str] = []
+        self._tc_args: dict = {}
+
+    def _tc_step(self) -> list[tuple]:
+        """Advance incremental tool-call parsing over `self._tc_scan`."""
+        ev: list[tuple] = []
+        while self._tc_scan:
+            if self._tc_sub == "func_head":
+                m = _FUNC_HEAD_RE.match(self._tc_scan)
+                if m is None:
+                    break
+                self._tc_name = m.group("name")
+                self._tc_root = self.params.get(self._tc_name)
+                self._tc_props = self._tc_root.get("properties") if isinstance(self._tc_root, dict) else None
+                self._tc_extra = self._tc_root.get("additionalProperties") if isinstance(self._tc_root, dict) else None
+                self._tc_scan = self._tc_scan[m.end() :]
+                self._tc_sub = "param_gap"
+                self._tc_started = True
+                self._tc_idx = self._tc_next_idx
+                self._tc_next_idx += 1
+                self._tc_need_nl = False
+                ev.append(("tool_call_start", {"index": self._tc_idx, "name": self._tc_name}))
+            elif self._tc_sub == "param_gap":
+                pat = _PARAM_HEAD_NL_RE if self._tc_need_nl else _PARAM_HEAD_ANY_RE
+                pm = pat.search(self._tc_scan)
+                if pm is None:
+                    break
+                key = pm.group("key")
+                schema = self._tc_props.get(key, self._tc_extra) if isinstance(self._tc_props, dict) else self._tc_extra
+                self._tc_pkey = key
+                self._tc_pschema = schema
+                self._tc_scan = self._tc_scan[pm.end() :]
+                if _kinds(schema, self._tc_root) == {"string"}:
+                    prefix = ", " if self._tc_args_started else "{"
+                    self._tc_args_started = True
+                    self._tc_pbuf = []
+                    self._tc_sub = "param_str"
+                    ev.append(("tool_call_delta", {"index": self._tc_idx, "delta": f"{prefix}{json.dumps(key, ensure_ascii=False)}: \""}))
+                else:
+                    self._tc_sub = "param_val"
+            elif self._tc_sub == "param_str":
+                em = _PARAM_END_RE.search(self._tc_scan)
+                if em is not None:
+                    tail = self._tc_scan[: em.start()]
+                    if tail:
+                        self._tc_pbuf.append(tail)
+                        ev.append(("tool_call_delta", {"index": self._tc_idx, "delta": json.dumps(tail, ensure_ascii=False)[1:-1]}))
+                    ev.append(("tool_call_delta", {"index": self._tc_idx, "delta": '"'}))
+                    self._tc_args[self._tc_pkey] = "".join(self._tc_pbuf)
+                    self._tc_pbuf = []
+                    self._tc_scan = self._tc_scan[em.end() :]
+                    self._tc_need_nl = True
+                    self._tc_sub = "param_gap"
+                else:
+                    safe = len(self._tc_scan) - _tail_match_len(self._tc_scan)
+                    if safe > 0:
+                        chunk = self._tc_scan[:safe]
+                        self._tc_scan = self._tc_scan[safe:]
+                        self._tc_pbuf.append(chunk)
+                        ev.append(("tool_call_delta", {"index": self._tc_idx, "delta": json.dumps(chunk, ensure_ascii=False)[1:-1]}))
+                    break
+            elif self._tc_sub == "param_val":
+                em = _PARAM_END_RE.search(self._tc_scan)
+                if em is None:
+                    break
+                raw_val = self._tc_scan[: em.start()]
+                val = _argument(raw_val, self._tc_pschema, self._tc_root)
+                self._tc_args[self._tc_pkey] = val
+                prefix = ", " if self._tc_args_started else "{"
+                self._tc_args_started = True
+                delta = f"{prefix}{json.dumps(self._tc_pkey, ensure_ascii=False)}: {json.dumps(val, ensure_ascii=False)}"
+                ev.append(("tool_call_delta", {"index": self._tc_idx, "delta": delta}))
+                self._tc_scan = self._tc_scan[em.end() :]
+                self._tc_need_nl = True
+                self._tc_sub = "param_gap"
+            else:
+                break
+        return ev
 
     def feed(self, token: int) -> list[tuple]:
         tok = self.tok
@@ -523,23 +640,55 @@ class ResponseParser:
             ev = self._flush()
             self.state = "tool"
             self.tool_buf = []
+            if self.stream_tools:
+                self._tc_reset()
             return ev
         if token == tok.tool_c and self.state == "tool":
-            text = "".join(self.tool_buf) + self.utf8.decode(b"", final=True)
+            rem = self.utf8.decode(b"", final=True)
             self.utf8.reset()
+            ev: list[tuple] = []
+            if rem:
+                self.tool_buf.append(rem)
+                if self.stream_tools:
+                    self._tc_scan += rem
+            if self.stream_tools:
+                ev.extend(self._tc_step())
+            text = "".join(self.tool_buf)
+            self.tool_buf = []
             self.state = "content"
             call = parse_tool_call(text, self.params)
-            if call is None:
-                raw = f"{TOOL_CALL_O}{text}{TOOL_CALL_C}"
-                self.content.append(raw)
-                return [("content", raw)]
-            self.tool_calls.append(call)
-            return [("tool_call", call)]
+            if not self.stream_tools:
+                if call is None:
+                    raw = f"{TOOL_CALL_O}{text}{TOOL_CALL_C}"
+                    self.content.append(raw)
+                    return [("content", raw)]
+                self.tool_calls.append(call)
+                return [("tool_call", call)]
+            started = self._tc_started
+            ok = call is not None and started and self._tc_sub == "param_gap" and self._tc_args == call["arguments"]
+            idx = self._tc_idx
+            args_started = self._tc_args_started
+            self._tc_reset()
+            if ok:
+                ev.append(("tool_call_delta", {"index": idx, "delta": "}" if args_started else "{}"}))
+                self.tool_calls.append(call)
+                ev.append(("tool_call_end", {"index": idx, "call": call}))
+                return ev
+            raw = f"{TOOL_CALL_O}{text}{TOOL_CALL_C}"
+            self.content.append(raw)
+            if not started:
+                ev.append(("content", raw))
+            else:
+                ev.append(("tool_call_end", {"index": idx, "call": None, "raw": raw}))
+            return ev
         text = self.utf8.decode(tok.token_bytes(token))
         if not text:
             return []
         if self.state == "tool":
             self.tool_buf.append(text)
+            if self.stream_tools:
+                self._tc_scan += text
+                return self._tc_step()
             return []
         (self.reasoning if self.state == "reasoning" else self.content).append(text)
         return [(self.state, text)]
@@ -551,6 +700,9 @@ class ResponseParser:
             return []
         if self.state == "tool":
             self.tool_buf.append(text)
+            if self.stream_tools:
+                self._tc_scan += text
+                return self._tc_step()
             return []
         (self.reasoning if self.state == "reasoning" else self.content).append(text)
         return [(self.state, text)]
@@ -562,6 +714,11 @@ class ResponseParser:
             raw = TOOL_CALL_O + "".join(self.tool_buf)
             self.content.append(raw)
             self.tool_buf = []
-            ev.append(("content", raw))
+            if self.stream_tools and self._tc_started:
+                ev.append(("tool_call_end", {"index": self._tc_idx, "call": None, "raw": raw}))
+                self._tc_reset()
+            else:
+                ev.append(("content", raw))
+                self._tc_reset()
         self.state = "content"
         return ev

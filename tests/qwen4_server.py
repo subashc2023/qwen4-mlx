@@ -27,6 +27,7 @@ def post(port, body, stream=False):
     if not stream:
         return json.load(r)
     msg = {"content": "", "reasoning_content": "", "tool_calls": []}
+    tc_by_idx: dict[int, dict] = {}
     timings, finish = None, None
     for line in r:
         line = line.decode().strip()
@@ -37,9 +38,21 @@ def post(port, body, stream=False):
             d = c["delta"]
             msg["content"] += d.get("content") or ""
             msg["reasoning_content"] += d.get("reasoning_content") or ""
-            msg["tool_calls"] += d.get("tool_calls") or []
+            for tc in d.get("tool_calls") or []:
+                idx = tc.get("index", len(tc_by_idx))
+                cur = tc_by_idx.setdefault(idx, {"index": idx, "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                if tc.get("id"):
+                    cur["id"] = tc["id"]
+                if tc.get("type"):
+                    cur["type"] = tc["type"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    cur["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    cur["function"]["arguments"] += fn["arguments"]
             finish = c.get("finish_reason") or finish
         timings = ch.get("timings", timings)
+    msg["tool_calls"] = [tc_by_idx[i] for i in sorted(tc_by_idx)]
     return {"message": msg, "finish": finish, "timings": timings}
 
 

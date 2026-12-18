@@ -1,9 +1,12 @@
-"""`qwen4 serve`: an OpenAI-compatible HTTP server on 127.0.0.1 for Qwen4-35B-A3B.
+"""`qwen4 serve`: an OpenAI- and Anthropic-compatible HTTP server on 127.0.0.1 for Qwen4-35B-A3B.
 
-    POST /v1/chat/completions    messages, tools, stream, max_tokens, temperature, top_p, top_k, min_p, presence_penalty,
-                                 frequency_penalty, stop, seed, reasoning_effort, logprobs, top_logprobs, resumable,
-                                 pause_entropy, pause_after, continue_final_message, surgery
-    GET  /v1/models, GET /health
+    POST /v1/chat/completions    messages, tools, tool_choice, response_format, stream, max_tokens, temperature, top_p,
+                                 top_k, min_p, presence_penalty, frequency_penalty, stop, seed, reasoning_effort,
+                                 logprobs, top_logprobs, resumable, pause_entropy, pause_after, continue_final_message,
+                                 surgery
+    POST /v1/messages            Anthropic Messages API (system, messages, thinking, tools, tool_choice, cache_control,
+                                 stop_sequences, stream)
+    GET  /v1/models, GET /health, GET /metrics, POST /unload
 
 One thread owns MLX (the engine, on the main thread). HTTP threads validate and encode a request, hand it
 over as a `Job`, and read its events from the job's queue; a client that goes away sets `job.cancel`, and
@@ -66,7 +69,8 @@ it is, so kept prompts serve every surgery; a turn written under a surgery is ke
 surgery only (to any other request it is text to read), and is not written to the cache dir.
 
 The wire format is the one Pi already speaks: reasoning streams as
-`reasoning_content`, tool calls arrive whole, and the final chunk carries llama.cpp-style `timings`.
+`reasoning_content`, tool calls stream incrementally as OpenAI deltas (and Anthropic `input_json_delta`),
+and the final chunk carries llama.cpp-style `timings`.
 Images: `image_url` parts with a data: URL (PNG, JPEG, ...; nothing is fetched), when there is a vision encoder
 (--mmproj). An image takes one token per 32 x 32 pixels, at most --image-rows and at least --image-min-rows
 (a smaller image is scaled up).
@@ -76,7 +80,7 @@ the first one found, with finish_reason "stop". Penalties (`presence_penalty`, `
 answer's tokens (reasoning included, and an unfinished turn's own tokens when going on from it), not the prompt's; log-
 probabilities stay the model's own. Without them the logits are not touched.
 
-Not implemented: n > 1 (send the request n times: the prompt is read once), response_format, video.
+Not implemented: n > 1 (send the request n times: the prompt is read once), video.
 """
 
 from __future__ import annotations
@@ -105,10 +109,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import NamedTuple
 
+from urllib.parse import parse_qs, urlsplit
+
 import mlx.core as mx
 import numpy as np
 
-from .tokenizer import ChatEncoder, Qwen4Tokenizer, ResponseParser, _reasoning_text, _reorder_tool_results, normalize_effort
+from .tokenizer import TOOL_CALL_O, ChatEncoder, Qwen4Tokenizer, ResponseParser, _reasoning_text, _reorder_tool_results, normalize_effort, tool_params
 
 MAX_CONTEXT = 1 << 20
 MAX_BODY = 64 << 20
@@ -228,14 +234,20 @@ class StopText:
 
     def __init__(self, stops: list[str]):
         self.stops, self.held = stops, ""
+        self.matched: str | None = None
 
     def feed(self, text: str) -> tuple[str, bool]:
         """The text that can go out now, and whether a stop string was found (then nothing from it on goes out)."""
         text = self.held + text
-        hits = [i for i in (text.find(s) for s in self.stops) if i >= 0]
-        if hits:
+        best_pos, best_stop = -1, None
+        for s in self.stops:
+            pos = text.find(s)
+            if pos >= 0 and (best_pos < 0 or pos < best_pos):
+                best_pos, best_stop = pos, s
+        if best_stop is not None:
             self.held = ""
-            return text[: min(hits)], True
+            self.matched = best_stop
+            return text[:best_pos], True
         k = 0
         for s in self.stops:
             for n in range(min(len(s) - 1, len(text)), k, -1):
@@ -282,6 +294,14 @@ class Job:
         self.before = ("", "")  # the reasoning and content the prompt holds after it
         self.surgery = None  # a `surgery.Surgery` for this request's decode steps
         self.mark: str | None = None  # what names that surgery: sessions that decoded under it are kept under this mark
+        self.endpoint = "openai"  # "openai" | "anthropic"
+        self.had_cache_control = False
+        self.thinking_budget: int | None = None
+        self.ban_tokens: list[int] = []  # e.g. [tok.tool_o] for tool_choice="none"
+        self.no_parallel_tools = False
+        self.force_after_think: list[int] = []  # tokens forced immediately upon entering content (tool_choice required/tool)
+        self.fsm = None  # optional JsonFsm for response_format
+        self.stop_id: int | None = None
         self.out: queue.Queue = queue.Queue()
         self.cancel = threading.Event()
 
@@ -333,6 +353,7 @@ class Shelf:
         # a walk, and a request walks the shelf some twenty times on the engine thread)
         self.items: dict[tuple, Kept] = {}
         self.max_entries, self.max_bytes = max_entries, max_bytes
+        self.evictions = 0
 
     def nbytes(self) -> int:
         """Bytes held: each session's own states, and each set of attention buffers (both suffix and shared
@@ -404,6 +425,7 @@ class Shelf:
             return False
         k = next((k for k, e in cand if self.rebuild(e) <= self.CHEAP), cand[0][0])
         self._remove(k)
+        self.evictions += 1
         return True
 
 
@@ -433,6 +455,7 @@ class DiskCache:
         self.root, self.max_bytes, self.min_tokens, self.log = Path(root), max_bytes, min_tokens, log
         self.root.mkdir(parents=True, exist_ok=True)
         self.items: dict[str, list] = {}  # key -> [tokens (int32), bytes, last used]
+        self.reads = self.writes = self.evictions = 0
         skipped = 0
         for p in self.root.glob("*" + self.SUFFIX + ".tmp*"):  # a write that was cut short
             p.unlink(missing_ok=True)
@@ -488,8 +511,10 @@ class DiskCache:
             self.log(f"cache dir: could not write a session: {e}")
             return False
         self.items[k] = [t, done["bytes"], time.time()]
+        self.writes += 1
         while self.nbytes > self.max_bytes and len(self.items) > 1:
             self._drop(min((x for x in self.items if x != k), key=lambda x: self.items[x][2]))
+            self.evictions += 1
         self.log(f"cache dir: wrote {len(t)} tokens, {done['bytes'] / 1e6:.0f} MB in {done['seconds']:.2f}s "
                  f"({len(self.items)} sessions, {self.nbytes / 1e9:.2f} GB)")
         return True
@@ -510,6 +535,7 @@ class DiskCache:
             self._drop(key)
             return None
         self.items[key][2] = time.time()
+        self.reads += 1
         try:
             os.utime(self.path(key))
         except OSError:
@@ -530,13 +556,19 @@ class Chooser:
     finished request's session in memory until a full collection, which a long-lived server seldom runs
     (tests/qwen4_server_memory.py)."""
 
-    def __init__(self, sampling: Sampling, seed: int | None, top: int | None = None, keep: bool = False, seen=()):
+    def __init__(self, sampling: Sampling, seed: int | None, top: int | None = None, keep: bool = False, seen=(),
+                 fsm=None, ban_tokens=(), force_seq=(), stop_id: int | None = None):
         """seen: tokens of the answer that are already in the prompt (an unfinished turn going on), for the penalties."""
         self.sampling = sampling
         self.penalized = bool(sampling.presence or sampling.frequency)
-        # unseeded stochastic unpenalized requests use exact Leviathan speculative rejection sampling; seeded, greedy
-        # and penalized requests keep exact-match coupling so seeded runs stay invariant to batching and draft depth
-        self.speculative = seed is None and sampling.temperature > 0 and not self.penalized
+        self.fsm = fsm
+        self.fsm_active = False
+        self.ban_tokens: set[int] = set(ban_tokens)
+        self.force_seq: list[int] = list(force_seq)
+        self.stop_id = stop_id
+        # unseeded stochastic unpenalized requests use exact Leviathan speculative rejection sampling; seeded, greedy,
+        # penalized, and ban-masked requests keep exact-match coupling so seeded runs stay invariant to batching and draft depth
+        self.speculative = seed is None and sampling.temperature > 0 and not self.penalized and not self.ban_tokens
         self.key = mx.random.key(seed if seed is not None else int.from_bytes(uuid.uuid4().bytes[:4], "little"))
         self.top = top  # report each pick's log-probability and entropy with this many alternatives (None: nothing)
         self.keep = keep  # hold on to the logits last chosen from (`lg`), for a session kept mid-turn
@@ -551,6 +583,11 @@ class Chooser:
         self._dirty_pen: list[int] = list(self.counts)
         self._dirty_cnt: list[int] = list(self.counts)
         self._spec_q: list | _SpecBatch | None = None
+
+    @property
+    def constrained(self) -> bool:
+        """True when active per-token FSM masking or forced token emission requires single-row (no-draft) decode."""
+        return bool(self.fsm_active or self.force_seq)
 
     def draft_reset(self) -> None:
         self._spec_q = []
@@ -701,40 +738,60 @@ class Chooser:
         answer so far plus the picks of rows 0..j-1: when row j is kept, those picks are the drafts it followed, so the
         tokens are the ones plain steps would have drawn."""
         spec, self._spec_q = self._spec_q, None
+        raw_lg = lg
         picks, self._keys = [], [self.key]
         spec_k = spec.d_toks.shape[0] if isinstance(spec, _SpecBatch) else (len(spec) if spec else 0)
-        if spec_k and spec_k == lg.shape[0] - 1:
-            picks = self._spec_verify(lg, spec)
-        elif not self.penalized:
-            subs = []
-            for _ in range(lg.shape[0]):
-                self.key, sub = mx.random.split(self.key)
-                self._keys.append(self.key)
-                subs.append(sub)
-            picks = sample_rows(lg, self.sampling, subs)
+        if self.force_seq:
+            tid = self.force_seq.pop(0)
+            self.key, _ = mx.random.split(self.key)
+            self._keys.append(self.key)
+            picks = mx.array([tid], dtype=mx.uint32)
+            if self.penalized:
+                self._fold()
+                self._last = (picks, 1)
+        elif self.fsm_active and self.fsm is not None and self.fsm.is_done() and self.stop_id is not None:
+            self.key, _ = mx.random.split(self.key)
+            self._keys.append(self.key)
+            picks = mx.array([self.stop_id], dtype=mx.uint32)
         else:
-            V, n_rows = lg.shape[-1], lg.shape[0]
-            self._sync_pen(V, n_rows > 1)
-            s = self.sampling
-            X = lg.astype(mx.float32) - self._pen
-            for row in range(n_rows):  # one at a time: a row's penalties count the picks before it
-                self.key, sub = mx.random.split(self.key)
-                self._keys.append(self.key)
-                if row == 0:
-                    x = X[0]
-                else:
-                    ps = mx.stack(picks).astype(mx.int32)
-                    extra = (ps[:, None] == ps[None, :]).sum(axis=1).astype(mx.float32)
-                    c = self._cnt[ps] + extra
-                    x = X[row]
-                    x[ps] = lg[row][ps].astype(mx.float32) - (s.presence * (c > 0) + s.frequency * c)
-                picks.append(sample(x, s, sub))
-            picks = mx.stack(picks)
-            self._last = (picks, n_rows)
+            if self.fsm_active and self.fsm is not None:
+                lg = mx.where(self.fsm.allowed_mask()[None, :], lg, -mx.inf)
+            if self.ban_tokens:
+                ban_idx = mx.array(sorted(self.ban_tokens), dtype=mx.int32)
+                lg = mx.put_along_axis(lg, mx.broadcast_to(ban_idx[None, :], (lg.shape[0], ban_idx.shape[0])),
+                                       mx.array(-mx.inf, dtype=lg.dtype), axis=-1)
+            if spec_k and spec_k == lg.shape[0] - 1 and not self.fsm_active and not self.ban_tokens:
+                picks = self._spec_verify(lg, spec)
+            elif not self.penalized:
+                subs = []
+                for _ in range(lg.shape[0]):
+                    self.key, sub = mx.random.split(self.key)
+                    self._keys.append(self.key)
+                    subs.append(sub)
+                picks = sample_rows(lg, self.sampling, subs)
+            else:
+                V, n_rows = lg.shape[-1], lg.shape[0]
+                self._sync_pen(V, n_rows > 1)
+                s = self.sampling
+                X = lg.astype(mx.float32) - self._pen
+                for row in range(n_rows):  # one at a time: a row's penalties count the picks before it
+                    self.key, sub = mx.random.split(self.key)
+                    self._keys.append(self.key)
+                    if row == 0:
+                        x = X[0]
+                    else:
+                        ps = mx.stack(picks).astype(mx.int32)
+                        extra = (ps[:, None] == ps[None, :]).sum(axis=1).astype(mx.float32)
+                        c = self._cnt[ps] + extra
+                        x = X[row]
+                        x[ps] = lg[row][ps].astype(mx.float32) - (s.presence * (c > 0) + s.frequency * c)
+                    picks.append(sample(x, s, sub))
+                picks = mx.stack(picks)
+                self._last = (picks, n_rows)
         if self.keep:
-            self.lg = lg
+            self.lg = raw_lg
         if self.top is not None:  # under the model's own distribution: no temperature, nothing cut off
-            lp = lg.astype(mx.float32)
+            lp = raw_lg.astype(mx.float32)
             lp = lp - mx.logsumexp(lp, axis=-1, keepdims=True)
             ids = top_k(lp, self.top) if self.top else None
             self.stats = (mx.take_along_axis(lp, picks[:, None].astype(mx.int32), axis=-1)[:, 0], -(mx.exp(lp) * lp).sum(axis=-1), ids,
@@ -779,7 +836,9 @@ class Stream:
         self.t_prompt = None
         pausing = job.pause_entropy is not None
         self.choose = Chooser(job.sampling, job.seed, max(job.logprobs or 0, 5) if pausing else job.logprobs, job.resumable,
-                              job.tokens[job.base :])
+                              job.tokens[job.base :], fsm=job.fsm, ban_tokens=job.ban_tokens, stop_id=job.stop_id)
+        self.base_draft = 0
+        self.needs_think_stop = False
         self.row = 0  # the row of the logits last chosen from that follows everything the session holds
         self.stops = StopText(job.stop) if job.stop else None
 
@@ -788,9 +847,10 @@ class Engine:
     def __init__(self, stepper, tok: Qwen4Tokenizer, inbox: queue.Queue, cache_entries: int = 16, cache_gb: float = 8.0, log=print,
                  n_draft: int = 1, parallel: int = 4, memory_gb: float | None = None, guest_parallel: int | None = None, guest_cache_gb: float = 8.0, pool_parallel: int | None = None,
                  cache_dir=None, cache_dir_gb: float = 64.0, cache_dir_min_tokens: int = 2048, cache_dir_on_unload: bool = False, mmproj=None,
-                 pool_cache_gb: float | None = None):
+                 pool_cache_gb: float | None = None, metrics=None):
         from . import step
 
+        self.metrics = metrics
         self.unload = threading.Event()  # set (POST /unload) to drop the model as soon as nothing is in flight or waiting
         self.mmproj, self.vision = mmproj, None  # the vision encoder: loaded at the first image
         self.rows: OrderedDict[bytes, mx.array] = OrderedDict()  # encoded images by digest, least recently used first out
@@ -846,9 +906,10 @@ class Engine:
 
     def _compute_health(self) -> dict:
         reading = sum(st.lane is None for st in self.streams)
+        shelf_b = self.shelf.nbytes()
         return {"in_flight": len(self.streams), "reading": reading, "decoding": len(self.streams) - reading, "parallel": self.parallel,
                 "waiting": len(self.waiting), "kept_sessions": len(self.shelf.items),
-                "kept_gb": round(self.shelf.nbytes() / 2**30, 2), "served": self.served, "memory_gb": round(mx.get_active_memory() / 2**30, 1),
+                "kept_bytes": shelf_b, "kept_gb": round(shelf_b / 2**30, 2), "served": self.served, "memory_gb": round(mx.get_active_memory() / 2**30, 1),
                 "memory": {**memory(), "limit": self.memory_limit},
                 "disk": None if self.disk is None else {"sessions": len(self.disk.items), "bytes": self.disk.nbytes},
                 "guests": {"in_flight": self._guests_in_flight(), "waiting": sum(j.guest is True for j in self.waiting), "parallel": self.guest_parallel,
@@ -1155,12 +1216,19 @@ class Engine:
             if st.mark is None and self.disk is not None and not self.disk_on_unload and not job.guest and self.disk.wants(job.tokens, st.sess.nbytes()):
                 self.disk.put(st.sess, st.logits)
         st.t_prompt = time.perf_counter()
-        job.out.put(("start",))
-        st.parser = ResponseParser(self.tok, job.thinking, job.tools)
+        job.out.put(("start", {"prompt_tokens": len(job.tokens), "cached_tokens": st.cached, "head": job.head}))
+        st.parser = ResponseParser(self.tok, job.thinking, job.tools, stream_tools=True)
         if job.state is not None:
             st.parser.state = job.state
+        if st.parser.state != "reasoning":
+            if job.fsm is not None:
+                st.choose.fsm_active = True
+            if job.force_after_think:
+                st.choose.force_seq = list(job.force_after_think)
+        st.needs_think_stop = (job.fsm is not None or bool(job.force_after_think)) and st.parser.state == "reasoning"
         # a request that may pause decodes without drafts: a kept draft cannot be taken back, and the pause must fall before its token
-        st.lane = self.step.Lane(st.sess, st.choose, 0 if job.pause_entropy is not None else self.n_draft)
+        st.base_draft = 0 if job.pause_entropy is not None else self.n_draft
+        st.lane = self.step.Lane(st.sess, st.choose, 0 if st.choose.constrained else st.base_draft)
         t = st.lane.start(st.logits)
         self._emit(st, t, (st.choose.rows(1) or [None])[0])
 
@@ -1175,11 +1243,23 @@ class Engine:
                 live.append(st)
         if not live:
             return
-        for st in live:  # never draft past max_tokens or MAX_CONTEXT (keeps resumable partial snapshots aligned and saves wasted work)
-            st.lane.n_draft = min(st.lane.n_draft, max(0, st.job.max_tokens - len(st.generated) - 1), max(0, MAX_CONTEXT - st.sess.n_tokens - 3))
+        for st in live:  # never draft past max_tokens, MAX_CONTEXT, thinking_budget, or active FSM/forced constraints
+            if st.choose.constrained:
+                st.lane.n_draft = 0
+            else:
+                cap = min(st.base_draft, max(0, st.job.max_tokens - len(st.generated) - 1), max(0, MAX_CONTEXT - st.sess.n_tokens - 3))
+                if st.parser.state == "reasoning" and st.job.thinking_budget is not None:
+                    cap = min(cap, max(0, st.job.thinking_budget - st.reasoning_n - 1))
+                st.lane.n_draft = cap
         use_draft = len(live) <= self.DRAFT_LANES
+        extra_stops = []
+        if any(st.needs_think_stop for st in live):
+            extra_stops.append(self.tok.think_c)
+        if any(st.job.no_parallel_tools and not st.parser.tool_calls for st in live):
+            extra_stops.append(self.tok.tool_c)
+        stop_ids = (*self.tok.stop_ids, *extra_stops) if extra_stops else self.tok.stop_ids
         try:
-            got = self.step.advance([st.lane for st in live], self.tok.stop_ids, draft=use_draft)
+            got = self.step.advance([st.lane for st in live], stop_ids, draft=use_draft)
         except Exception as e:  # noqa: BLE001  (the sessions of a failed pass are not usable)
             self.log("".join(traceback.format_exception(e)).rstrip())
             for st in live:
@@ -1218,9 +1298,25 @@ class Engine:
         st.generated.append(t)
         if row is not None and job.logprobs is not None:
             job.out.put(("logprob", self._entry(t, row, job.logprobs)))
-        if st.parser.state == "reasoning":
+        prev_state = st.parser.state
+        if prev_state == "reasoning":
             st.reasoning_n += 1
-        if self._events(st, st.parser.feed(t)):
+        if st.choose.fsm_active and st.choose.fsm is not None and t not in self.tok.stop_ids:
+            st.choose.fsm.advance(t)
+        events = st.parser.feed(t)
+        if prev_state == "reasoning" and st.parser.state == "content":
+            st.needs_think_stop = False
+            if st.choose.fsm is not None:
+                st.choose.fsm_active = True
+            if job.force_after_think:
+                st.choose.force_seq = list(job.force_after_think)
+        elif st.parser.state == "reasoning" and job.thinking_budget is not None and st.reasoning_n >= job.thinking_budget:
+            if not st.choose.force_seq:
+                st.choose.force_seq = [self.tok.think_c]
+        if job.no_parallel_tools and len(st.parser.tool_calls) >= 1 and self.tok.tool_o not in st.choose.ban_tokens:
+            st.choose.ban_tokens.add(self.tok.tool_o)
+            st.choose.speculative = False
+        if self._events(st, events):
             self._finish(st, "stop string")
             return True
         stop = ("stop" if t in self.tok.stop_ids else "max tokens" if len(st.generated) >= job.max_tokens else "cancelled" if job.cancel.is_set()
@@ -1258,8 +1354,12 @@ class Engine:
         t_end = time.perf_counter()
         info = {"prompt_tokens": len(job.tokens), "completion_tokens": len(st.generated), "cached_tokens": st.cached, "cache": st.how,
                 "reasoning_tokens": st.reasoning_n, "prompt_seconds": st.t_prompt - st.t_start, "decode_seconds": t_end - st.t_prompt,
-                "queue_seconds": st.queue_s, "stop": stop, "drafted": st.lane.drafted, "accepted": st.lane.accepted,
+                "queue_seconds": st.queue_s, "stop": stop, "tool_calls": len(st.parser.tool_calls),
+                "stop_sequence": st.stops.matched if (stop == "stop string" and st.stops is not None) else None,
+                "drafted": st.lane.drafted, "accepted": st.lane.accepted,
                 "batch": st.lanes_seen / st.rounds if st.rounds else 1.0}
+        if self.metrics is not None:
+            self.metrics.record_request(job, info)
         job.out.put(("done", info))
         self._drop(st)
         if stop == "stop" and job.use_cache and st.generated[-1] == self.tok.im_end:
@@ -1299,6 +1399,7 @@ class Reply:
         self.content: list[str] = []
         self.reasoning: list[str] = []
         self.calls: list[dict] = []
+        self._active: dict[int, dict] = {}
 
     def feed(self, ev) -> dict:
         kind, val = ev
@@ -1308,6 +1409,23 @@ class Reply:
         if kind == "content":
             self.content.append(val)
             return {"content": val}
+        if kind == "tool_call_start":
+            idx = val["index"]
+            entry = {"index": idx, "id": "call_" + uuid.uuid4().hex[:24], "type": "function", "name": val["name"], "parts": []}
+            self._active[idx] = entry
+            return {"tool_calls": [{"index": idx, "id": entry["id"], "type": "function", "function": {"name": entry["name"], "arguments": ""}}]}
+        if kind == "tool_call_delta":
+            idx = val["index"]
+            self._active[idx]["parts"].append(val["delta"])
+            return {"tool_calls": [{"index": idx, "function": {"arguments": val["delta"]}}]}
+        if kind == "tool_call_end":
+            entry = self._active.pop(val["index"], None)
+            if val["call"] is not None and entry is not None:
+                self.calls.append({"index": entry["index"], "id": entry["id"], "type": "function",
+                                   "function": {"name": entry["name"], "arguments": "".join(entry["parts"])}})
+            elif val.get("raw"):
+                self.content.append(val["raw"])
+            return {}
         call = {"index": len(self.calls), "id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                 "function": {"name": val["name"], "arguments": json.dumps(val["arguments"], ensure_ascii=False)}}
         self.calls.append(call)
@@ -1339,19 +1457,485 @@ def usage_of(info: dict) -> tuple[dict, dict]:
     return usage, timings
 
 
+class Metrics:
+    """Process-lifetime observability counters & gauges for `GET /metrics` (survives --idle-unload reloads)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.started = time.monotonic()
+        self.requests: dict[tuple[str, str, str], int] = {}  # (endpoint, class, status) -> count
+        self.cache_hits: dict[str, int] = {}  # source -> count
+        self.prompt_tokens = 0
+        self.prompt_cached_tokens = 0
+        self.completion_tokens = 0
+        self.reasoning_tokens = 0
+        self.draft_tokens = 0
+        self.draft_accepted_tokens = 0
+        self.prompt_seconds = 0.0
+        self.decode_seconds = 0.0
+        self.queue_seconds = 0.0
+        self.shelf_evictions = {"host": 0, "guest": 0, "pool": 0}
+        self.disk_reads = 0
+        self.disk_writes = 0
+        self.disk_evictions = 0
+        self.x16_overflows = 0
+        self.model_loads = 0
+        self.model_unloads = 0
+
+    @staticmethod
+    def _cls(guest) -> str:
+        return "pool" if guest == "pool" else "guest" if guest else "host"
+
+    def record_request(self, job: Job, info: dict) -> None:
+        stop = info["stop"]
+        status = ("length" if stop in ("max tokens", "context") else "pause" if stop == "pause" else "cancelled" if stop == "cancelled"
+                  else "tool_calls" if info.get("tool_calls") else "stop")
+        key = (job.endpoint, self._cls(job.guest), status)
+        src = info.get("cache") or "none"
+        with self._lock:
+            self.requests[key] = self.requests.get(key, 0) + 1
+            self.cache_hits[src] = self.cache_hits.get(src, 0) + 1
+            self.prompt_tokens += info["prompt_tokens"]
+            self.prompt_cached_tokens += info["cached_tokens"]
+            self.completion_tokens += info["completion_tokens"]
+            self.reasoning_tokens += info["reasoning_tokens"]
+            self.draft_tokens += info["drafted"]
+            self.draft_accepted_tokens += info["accepted"]
+            self.prompt_seconds += max(0.0, info["prompt_seconds"])
+            self.decode_seconds += max(0.0, info["decode_seconds"])
+            self.queue_seconds += max(0.0, info["queue_seconds"])
+
+    def record_error(self, endpoint: str, guest) -> None:
+        key = (endpoint, self._cls(guest), "error")
+        with self._lock:
+            self.requests[key] = self.requests.get(key, 0) + 1
+
+    def record_load(self) -> None:
+        with self._lock:
+            self.model_loads += 1
+
+    def record_unload(self) -> None:
+        with self._lock:
+            self.model_unloads += 1
+
+    def fold_engine(self, engine: Engine, app: "App | None" = None) -> None:
+        """Atomically fold live engine subcomponent counters into process totals before teardown on idle unload."""
+        with self._lock:
+            self.shelf_evictions["host"] += engine.shelf.evictions
+            self.shelf_evictions["guest"] += engine.guest_shelf.evictions
+            self.shelf_evictions["pool"] += engine.pool_shelf.evictions
+            if engine.disk is not None:
+                self.disk_reads += engine.disk.reads
+                self.disk_writes += engine.disk.writes
+                self.disk_evictions += engine.disk.evictions
+            self.x16_overflows += getattr(engine.stepper, "x16_overflows", 0)
+            if app is not None:
+                app._unloading_engine = None
+
+    def snapshot(self, app: "App") -> dict:
+        with self._lock:
+            engine = app.engine
+            live_eng = engine or getattr(app, "_unloading_engine", None)
+            reqs = dict(self.requests)
+            chits = dict(self.cache_hits)
+            p_tok, c_tok = self.prompt_tokens, self.prompt_cached_tokens
+            comp_tok, reas_tok = self.completion_tokens, self.reasoning_tokens
+            d_tok, d_acc = self.draft_tokens, self.draft_accepted_tokens
+            p_s, d_s, q_s = self.prompt_seconds, self.decode_seconds, self.queue_seconds
+            evict = dict(self.shelf_evictions)
+            d_reads, d_writes, d_evict = self.disk_reads, self.disk_writes, self.disk_evictions
+            x16_ovf = self.x16_overflows
+            loads, unloads = self.model_loads, self.model_unloads
+            if live_eng is not None:
+                evict["host"] += live_eng.shelf.evictions
+                evict["guest"] += live_eng.guest_shelf.evictions
+                evict["pool"] += live_eng.pool_shelf.evictions
+                if live_eng.disk is not None:
+                    d_reads += live_eng.disk.reads
+                    d_writes += live_eng.disk.writes
+                    d_evict += live_eng.disk.evictions
+                x16_ovf += getattr(live_eng.stepper, "x16_overflows", 0)
+        if engine is not None:
+            h = engine.health
+            state = "ready"
+            mem = h["memory"]
+            in_flight_guest = h["guests"]["in_flight"]
+            in_flight_pool = h["pool"]["in_flight"] if "pool" in h else 0
+            in_flight_host = max(0, h["in_flight"] - in_flight_guest - in_flight_pool)
+            waiting_guest = h["guests"]["waiting"]
+            waiting_pool = h["pool"]["waiting"] if "pool" in h else 0
+            waiting_host = max(0, h["waiting"] - waiting_guest - waiting_pool)
+            reading, decoding = h["reading"], h["decoding"]
+            shelf_sessions = {"host": h["kept_sessions"], "guest": h["guests"]["kept"],
+                              "pool": h["pool"]["kept"] if "pool" in h else 0}
+            shelf_bytes = {"host": h.get("kept_bytes", 0), "guest": h["guests"]["kept_bytes"],
+                           "pool": h["pool"]["kept_bytes"] if "pool" in h else 0}
+            disk = h["disk"] or {"sessions": 0, "bytes": 0}
+        else:
+            state = app.state
+            mem = app.memory
+            in_flight_host = in_flight_guest = in_flight_pool = 0
+            waiting_host, waiting_guest, waiting_pool = app.inbox.qsize(), 0, 0
+            reading = decoding = 0
+            shelf_sessions = {"host": 0, "guest": 0, "pool": 0}
+            shelf_bytes = {"host": 0, "guest": 0, "pool": 0}
+            disk = {"sessions": 0, "bytes": 0}
+        return {
+            "state": state,
+            "uptime_seconds": round(time.monotonic() - self.started, 3),
+            "requests": [{"endpoint": e, "class": c, "status": s, "count": n} for (e, c, s), n in sorted(reqs.items())],
+            "tokens": {"prompt": p_tok, "prompt_cached": c_tok, "prompt_evaluated": max(0, p_tok - c_tok),
+                       "completion": comp_tok, "reasoning": reas_tok},
+            "draft": {"tokens": d_tok, "accepted": d_acc, "acceptance_rate": round(d_acc / d_tok, 4) if d_tok else 0.0},
+            "seconds": {"prompt": round(p_s, 6), "decode": round(d_s, 6), "queue": round(q_s, 6)},
+            "cache": {"hits": chits, "shelf_sessions": shelf_sessions, "shelf_bytes": shelf_bytes,
+                      "shelf_evictions": evict,
+                      "disk": {"sessions": disk["sessions"], "bytes": disk["bytes"],
+                               "reads": d_reads, "writes": d_writes, "evictions": d_evict}},
+            "in_flight": {"host": in_flight_host, "guest": in_flight_guest, "pool": in_flight_pool,
+                          "reading": reading, "decoding": decoding},
+            "waiting": {"host": waiting_host, "guest": waiting_guest, "pool": waiting_pool},
+            "memory": mem,
+            "x16_overflows": x16_ovf,
+            "model": {"loads": loads, "unloads": unloads},
+        }
+
+    def to_prometheus(self, app: "App") -> str:
+        s = self.snapshot(app)
+        lines: list[str] = []
+
+        def metric(name: str, kind: str, help_text: str, samples: list[tuple[dict[str, str] | None, int | float]]) -> None:
+            lines.append(f"# HELP {name} {help_text}")
+            lines.append(f"# TYPE {name} {kind}")
+            for labels, val in samples:
+                if labels:
+                    lbl = ",".join(f'{k}="{v}"' for k, v in labels.items())
+                    lines.append(f"{name}{{{lbl}}} {val}")
+                else:
+                    lines.append(f"{name} {val}")
+
+        metric("qwen4_up", "gauge", "Whether the qwen4 HTTP server is running.", [(None, 1)])
+        metric("qwen4_state_info", "gauge", "Current model lifecycle state.",
+               [({"state": st}, 1 if s["state"] == st else 0) for st in ("unloaded", "loading", "ready", "unloading")])
+        metric("qwen4_uptime_seconds", "gauge", "Process uptime in seconds.", [(None, s["uptime_seconds"])])
+        req_samples = [({"endpoint": r["endpoint"], "class": r["class"], "status": r["status"]}, r["count"]) for r in s["requests"]]
+        if req_samples:
+            metric("qwen4_requests_total", "counter", "Completed requests by endpoint, class, and status.", req_samples)
+        metric("qwen4_prompt_tokens_total", "counter", "Total prompt tokens received.", [(None, s["tokens"]["prompt"])])
+        metric("qwen4_prompt_cached_tokens_total", "counter", "Total prompt tokens served from prefix cache.", [(None, s["tokens"]["prompt_cached"])])
+        metric("qwen4_prompt_evaluated_tokens_total", "counter", "Total prompt tokens freshly evaluated.", [(None, s["tokens"]["prompt_evaluated"])])
+        metric("qwen4_completion_tokens_total", "counter", "Total completion tokens generated.", [(None, s["tokens"]["completion"])])
+        metric("qwen4_reasoning_tokens_total", "counter", "Total reasoning tokens generated.", [(None, s["tokens"]["reasoning"])])
+        metric("qwen4_draft_tokens_total", "counter", "Total speculative draft tokens proposed.", [(None, s["draft"]["tokens"])])
+        metric("qwen4_draft_accepted_tokens_total", "counter", "Total speculative draft tokens accepted.", [(None, s["draft"]["accepted"])])
+        metric("qwen4_prompt_seconds_total", "counter", "Cumulative prompt prefill seconds.", [(None, s["seconds"]["prompt"])])
+        metric("qwen4_decode_seconds_total", "counter", "Cumulative decode seconds.", [(None, s["seconds"]["decode"])])
+        metric("qwen4_queue_seconds_total", "counter", "Cumulative request queue wait seconds.", [(None, s["seconds"]["queue"])])
+        hit_samples = [({"source": k}, v) for k, v in sorted(s["cache"]["hits"].items())]
+        if hit_samples:
+            metric("qwen4_cache_hits_total", "counter", "Prompt cache lookup outcomes by source.", hit_samples)
+        metric("qwen4_shelf_evictions_total", "counter", "In-memory prefix shelf evictions by class.",
+               [({"class": c}, s["cache"]["shelf_evictions"][c]) for c in ("host", "guest", "pool")])
+        metric("qwen4_disk_cache_reads_total", "counter", "Sessions loaded from disk cache.", [(None, s["cache"]["disk"]["reads"])])
+        metric("qwen4_disk_cache_writes_total", "counter", "Sessions written to disk cache.", [(None, s["cache"]["disk"]["writes"])])
+        metric("qwen4_disk_cache_evictions_total", "counter", "Sessions evicted from disk cache.", [(None, s["cache"]["disk"]["evictions"])])
+        metric("qwen4_x16_overflows_total", "counter", "Float16 prefill chunk overflow fallbacks.", [(None, s["x16_overflows"])])
+        metric("qwen4_model_loads_total", "counter", "Total model loads.", [(None, s["model"]["loads"])])
+        metric("qwen4_model_unloads_total", "counter", "Total model unloads.", [(None, s["model"]["unloads"])])
+        metric("qwen4_requests_in_flight", "gauge", "Requests currently in flight by class.",
+               [({"class": c}, s["in_flight"][c]) for c in ("host", "guest", "pool")])
+        metric("qwen4_requests_reading", "gauge", "Requests currently prefilling prompts.", [(None, s["in_flight"]["reading"])])
+        metric("qwen4_requests_decoding", "gauge", "Requests currently decoding tokens.", [(None, s["in_flight"]["decoding"])])
+        metric("qwen4_requests_waiting", "gauge", "Requests queued waiting for a slot by class.",
+               [({"class": c}, s["waiting"][c]) for c in ("host", "guest", "pool")])
+        metric("qwen4_shelf_sessions", "gauge", "Kept sessions in memory shelf by class.",
+               [({"class": c}, s["cache"]["shelf_sessions"][c]) for c in ("host", "guest", "pool")])
+        metric("qwen4_shelf_bytes", "gauge", "Bytes held in memory shelf by class.",
+               [({"class": c}, s["cache"]["shelf_bytes"][c]) for c in ("host", "guest", "pool")])
+        metric("qwen4_disk_cache_sessions", "gauge", "Kept sessions on disk.", [(None, s["cache"]["disk"]["sessions"])])
+        metric("qwen4_disk_cache_bytes", "gauge", "Bytes held in disk cache.", [(None, s["cache"]["disk"]["bytes"])])
+        mem_samples = [({"kind": k}, v) for k, v in sorted(s["memory"].items()) if v is not None]
+        if mem_samples:
+            metric("qwen4_memory_bytes", "gauge", "MLX GPU memory usage in bytes.", mem_samples)
+        return "\n".join(lines) + "\n"
+
+
+def _anthropic_to_openai(body: dict, default_effort: str | None) -> tuple[dict, dict]:
+    """Translate an Anthropic `/v1/messages` request body into an internal OpenAI body + Anthropic metadata."""
+    if not isinstance(body, dict):
+        raise BadRequest("the request body must be a JSON object")
+    max_tokens = body.get("max_tokens")
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 1 <= max_tokens <= MAX_CONTEXT:
+        raise BadRequest(f"`max_tokens` is required and must be an integer in [1, {MAX_CONTEXT}]")
+    raw_msgs = body.get("messages")
+    if not isinstance(raw_msgs, list) or not raw_msgs:
+        raise BadRequest("`messages` must be a non-empty list")
+
+    had_cc = False
+
+    def note_cc(obj) -> None:
+        nonlocal had_cc
+        if isinstance(obj, dict) and obj.get("cache_control") is not None:
+            had_cc = True
+
+    def convert_image_block(b: dict) -> dict:
+        src = b.get("source")
+        if not isinstance(src, dict):
+            raise BadRequest("Anthropic image block requires a `source` object")
+        st = src.get("type")
+        if st != "base64":
+            raise BadRequest("only base64 image sources are supported (the server does not fetch URLs)")
+        mt, data = src.get("media_type"), src.get("data")
+        if not isinstance(mt, str) or not mt.startswith("image/") or not isinstance(data, str):
+            raise BadRequest("Anthropic base64 image requires `media_type` (`image/...`) and string `data`")
+        return {"type": "image_url", "image_url": {"url": f"data:{mt};base64,{data}"}}
+
+    messages: list[dict] = []
+
+    # Top-level `system`
+    sys_raw = body.get("system")
+    if sys_raw is not None:
+        if isinstance(sys_raw, str):
+            if sys_raw:
+                messages.append({"role": "system", "content": sys_raw})
+        elif isinstance(sys_raw, list):
+            parts = []
+            for blk in sys_raw:
+                if not isinstance(blk, dict) or blk.get("type") != "text" or not isinstance(blk.get("text"), str):
+                    raise BadRequest("`system` blocks must be `{type: \"text\", text: str}`")
+                note_cc(blk)
+                parts.append(blk["text"])
+            if parts:
+                messages.append({"role": "system", "content": "\n\n".join(parts)})
+        else:
+            raise BadRequest("`system` must be a string or a list of text blocks")
+
+    # Messages
+    for m in raw_msgs:
+        if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
+            raise BadRequest("each message must be an object with role `user` or `assistant`")
+        role = m["role"]
+        content = m.get("content")
+        if isinstance(content, str):
+            messages.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            raise BadRequest("message `content` must be a string or a list of content blocks")
+        if role == "user":
+            tool_msgs: list[dict] = []
+            user_parts: list[dict] = []
+            for blk in content:
+                if not isinstance(blk, dict):
+                    raise BadRequest("content block must be an object")
+                note_cc(blk)
+                bt = blk.get("type")
+                if bt == "text":
+                    if not isinstance(blk.get("text"), str):
+                        raise BadRequest("text block requires string `text`")
+                    user_parts.append({"type": "text", "text": blk["text"]})
+                elif bt == "image":
+                    user_parts.append(convert_image_block(blk))
+                elif bt == "tool_result":
+                    tid = blk.get("tool_use_id")
+                    if not isinstance(tid, str) or not tid:
+                        raise BadRequest("tool_result block requires non-empty `tool_use_id`")
+                    rc = blk.get("content")
+                    is_err = bool(blk.get("is_error"))
+                    if rc is None:
+                        t_content: object = "[tool error]" if is_err else ""
+                    elif isinstance(rc, str):
+                        t_content = f"[error] {rc}" if (is_err and not rc.startswith("[error]")) else (rc or ("[tool error]" if is_err else ""))
+                    elif isinstance(rc, list):
+                        t_parts = []
+                        for sub in rc:
+                            if not isinstance(sub, dict):
+                                raise BadRequest("tool_result content item must be an object")
+                            note_cc(sub)
+                            st = sub.get("type")
+                            if st == "text" and isinstance(sub.get("text"), str):
+                                t_parts.append({"type": "text", "text": sub["text"]})
+                            elif st == "image":
+                                t_parts.append(convert_image_block(sub))
+                            else:
+                                raise BadRequest(f"unsupported tool_result content block type {st!r}")
+                        if is_err:
+                            t_parts.insert(0, {"type": "text", "text": "[error] "})
+                        t_content = t_parts if t_parts else ("[tool error]" if is_err else "")
+                    else:
+                        raise BadRequest("tool_result `content` must be a string or block list")
+                    tool_msgs.append({"role": "tool", "tool_call_id": tid, "content": t_content})
+                else:
+                    raise BadRequest(f"unsupported user content block type {bt!r}")
+            messages.extend(tool_msgs)
+            if user_parts:
+                messages.append({"role": "user", "content": user_parts})
+            elif not tool_msgs:
+                messages.append({"role": "user", "content": ""})
+        else:  # assistant
+            think_parts: list[str] = []
+            text_parts: list[str] = []
+            tool_calls: list[dict] = []
+            for blk in content:
+                if not isinstance(blk, dict):
+                    raise BadRequest("content block must be an object")
+                note_cc(blk)
+                bt = blk.get("type")
+                if bt == "thinking":
+                    if isinstance(blk.get("thinking"), str):
+                        think_parts.append(blk["thinking"])
+                elif bt == "redacted_thinking":
+                    pass
+                elif bt == "text":
+                    if not isinstance(blk.get("text"), str):
+                        raise BadRequest("text block requires string `text`")
+                    text_parts.append(blk["text"])
+                elif bt == "tool_use":
+                    tid, name, inp = blk.get("id"), blk.get("name"), blk.get("input")
+                    if not isinstance(tid, str) or not isinstance(name, str) or not isinstance(inp, dict):
+                        raise BadRequest("tool_use block requires string `id`, string `name`, and object `input`")
+                    tool_calls.append({"id": tid, "type": "function",
+                                       "function": {"name": name, "arguments": json.dumps(inp, ensure_ascii=False)}})
+                else:
+                    raise BadRequest(f"unsupported assistant content block type {bt!r}")
+            amsg: dict = {"role": "assistant", "content": "".join(text_parts) if text_parts else (None if (tool_calls or think_parts) else "")}
+            if think_parts:
+                amsg["reasoning_content"] = "".join(think_parts)
+            if tool_calls:
+                amsg["tool_calls"] = tool_calls
+            messages.append(amsg)
+
+    # Anthropic assistant prefill -> continue_final_message
+    continue_final = len(messages) > 1 and messages[-1]["role"] == "assistant" and not messages[-1].get("tool_calls")
+
+    # Thinking config
+    thinking_cfg = body.get("thinking")
+    out_cfg = body.get("output_config") if isinstance(body.get("output_config"), dict) else {}
+    out_effort = out_cfg.get("effort")
+    thinking_budget: int | None = None
+    if thinking_cfg is None:
+        reasoning_effort = out_effort if out_effort is not None else default_effort
+    elif isinstance(thinking_cfg, dict):
+        tt = thinking_cfg.get("type")
+        if tt == "disabled":
+            reasoning_effort = "off"
+        elif tt == "adaptive":
+            reasoning_effort = out_effort or default_effort or "high"
+        elif tt == "enabled":
+            reasoning_effort = out_effort or "high"
+            btok = thinking_cfg.get("budget_tokens")
+            if btok is not None:
+                if isinstance(btok, bool) or not isinstance(btok, int) or not 1 <= btok < max_tokens:
+                    raise BadRequest("`thinking.budget_tokens` must be an integer in [1, max_tokens - 1]")
+                thinking_budget = btok
+        else:
+            raise BadRequest(f"unsupported `thinking.type`: {tt!r}")
+    else:
+        raise BadRequest("`thinking` must be an object")
+
+    # Tools
+    oa_tools = None
+    if body.get("tools") is not None:
+        if not isinstance(body["tools"], list):
+            raise BadRequest("`tools` must be a list")
+        oa_tools = []
+        for t in body["tools"]:
+            if not isinstance(t, dict) or not isinstance(t.get("name"), str):
+                raise BadRequest("each tool must be an object with string `name`")
+            note_cc(t)
+            fn: dict = {"name": t["name"]}
+            if isinstance(t.get("description"), str):
+                fn["description"] = t["description"]
+            if isinstance(t.get("input_schema"), dict):
+                fn["parameters"] = t["input_schema"]
+            oa_tools.append({"type": "function", "function": fn})
+
+    # Tool choice
+    oa_tool_choice = None
+    no_parallel = False
+    tc = body.get("tool_choice")
+    if tc is not None:
+        if not isinstance(tc, dict):
+            raise BadRequest("Anthropic `tool_choice` must be an object")
+        no_parallel = bool(tc.get("disable_parallel_tool_use"))
+        tct = tc.get("type")
+        if tct == "auto":
+            oa_tool_choice = "auto"
+        elif tct == "none":
+            oa_tool_choice = "none"
+        elif tct == "any":
+            oa_tool_choice = "required"
+        elif tct == "tool":
+            if not isinstance(tc.get("name"), str) or not tc["name"]:
+                raise BadRequest("`tool_choice` with type `tool` requires string `name`")
+            oa_tool_choice = {"type": "function", "function": {"name": tc["name"]}}
+        else:
+            raise BadRequest(f"unsupported `tool_choice.type`: {tct!r}")
+
+    oa: dict = {
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "stream": bool(body.get("stream")),
+        "continue_final_message": continue_final,
+    }
+    if reasoning_effort is not None:
+        oa["reasoning_effort"] = reasoning_effort
+    if oa_tools is not None:
+        oa["tools"] = oa_tools
+    if oa_tool_choice is not None:
+        oa["tool_choice"] = oa_tool_choice
+    if no_parallel:
+        oa["parallel_tool_calls"] = False
+    if body.get("stop_sequences") is not None:
+        oa["stop"] = body["stop_sequences"]
+    for k in ("temperature", "top_p", "top_k", "seed", "cache_prompt"):
+        if body.get(k) is not None:
+            oa[k] = body[k]
+    meta = {"had_cache_control": had_cc, "thinking_budget": thinking_budget}
+    return oa, meta
+
+
+def _anthropic_usage(prompt_tokens: int, cached_tokens: int, head: int, use_cache: bool, had_cc: bool, output_tokens: int = 0) -> dict:
+    cache_read = cached_tokens
+    if use_cache and had_cc:
+        cache_create = max(0, head - cached_tokens) if head > cached_tokens else (max(0, prompt_tokens - cached_tokens) if head == 0 else 0)
+    else:
+        cache_create = 0
+    inp = max(0, prompt_tokens - cache_read - cache_create)
+    return {
+        "input_tokens": inp,
+        "cache_creation_input_tokens": cache_create,
+        "cache_read_input_tokens": cache_read,
+        "output_tokens": output_tokens,
+    }
+
+
 class App:
     def __init__(self, tok: Qwen4Tokenizer, model_id: str, max_tokens: int, effort: str | None, api_key: str | None, log,
                  vision: bool = False, image_rows: int = 4096, image_min_rows: int = 8, voices=None):
         self.voices = Path(voices) if voices else None  # where `surgery.voice` names a file
         self._surgeries: OrderedDict[str, object] = OrderedDict()
         self._surgery_lock = threading.Lock()
+        self._vocab = None
+        self._vocab_lock = threading.Lock()
+        self.metrics = Metrics()
         self.vision, self.image_rows, self.image_min_rows = vision, image_rows, image_min_rows  # whether messages may hold images, and row bounds
         self.tok = tok
         self.model_id, self.max_tokens, self.effort, self.api_key, self.log = model_id, max_tokens, effort, api_key, log
         self.engine: Engine | None = None
+        self._unloading_engine: Engine | None = None
         self.state, self.memory = "loading", memory()  # what /health says while there is no engine
         self.inbox: queue.Queue = queue.Queue()  # outlives an engine: requests wait here while the model loads
         self.started = int(time.time())
+
+    def vocab_index(self):
+        """Lazily build and cache `json_fsm.VocabIndex` on first constrained JSON request."""
+        if self._vocab is None:
+            with self._vocab_lock:
+                if self._vocab is None:
+                    from .json_fsm import VocabIndex
+
+                    self._vocab = VocabIndex(self.tok)
+        return self._vocab
 
     def _picture(self, part: dict, at: int) -> Picture:
         """An image part's picture, sized as the encoder reads it."""
@@ -1564,10 +2148,71 @@ class App:
         if stop is not None and (not isinstance(stop, list) or len(stop) > 16 or not all(isinstance(x, str) and len(x) <= 256 for x in stop)):
             raise BadRequest("`stop` must be a string or a list of at most 16 strings, each at most 256 characters")
         job.stop = [x for x in stop or [] if x]
+        job.stop_id = self.tok.im_end
+        if body.get("parallel_tool_calls") is False:
+            job.no_parallel_tools = True
+        # Unified tool_choice (OpenAI string/dict)
+        tc = body.get("tool_choice")
+        if tc is not None:
+            known_tools = tool_params(job.tools)
+            if tc == "auto":
+                pass
+            elif tc == "none":
+                job.ban_tokens = [self.tok.tool_o]
+            elif tc == "required":
+                if not known_tools:
+                    raise BadRequest("`tool_choice` is `required` but no `tools` were provided")
+                job.force_after_think = [self.tok.tool_o]
+            elif isinstance(tc, dict) and tc.get("type") == "function" and isinstance(tc.get("function"), dict) and isinstance(tc["function"].get("name"), str):
+                tname = tc["function"]["name"]
+                if tname not in known_tools:
+                    raise BadRequest(f"`tool_choice` names unknown tool {tname!r}")
+                job.force_after_think = self.tok.encode(f"{TOOL_CALL_O}\n", special=True) + self.tok.encode(f"<function={tname}>\n", special=False)
+            else:
+                raise BadRequest("`tool_choice` must be `auto`, `none`, `required`, or `{type: \"function\", function: {name}}`")
+        # Constrained response_format (`text` | `json_object` | `json_schema`)
+        rf = body.get("response_format")
+        if rf is not None:
+            if not isinstance(rf, dict) or not isinstance(rf.get("type"), str):
+                raise BadRequest("`response_format` must be an object with string `type`")
+            rft = rf["type"]
+            if rft == "text":
+                pass
+            elif rft in ("json_object", "json_schema"):
+                if job.force_after_think:
+                    raise BadRequest("cannot combine JSON `response_format` with a forced `tool_choice`")
+                schema = None
+                if rft == "json_schema":
+                    js = rf.get("json_schema")
+                    if not isinstance(js, dict) or not isinstance(js.get("schema"), dict):
+                        raise BadRequest("`response_format.json_schema` must contain a `schema` object")
+                    schema = js["schema"]
+                from .json_fsm import JsonFsm, compile_schema
+
+                try:
+                    compiled = compile_schema(schema)
+                except ValueError as e:
+                    raise BadRequest(f"invalid JSON schema in `response_format`: {e}") from None
+                fsm = JsonFsm(self.vocab_index(), compiled, self.tok.im_end)
+                if job.state == "content" and job.before[1]:
+                    if not fsm.advance_bytes(job.before[1].encode("utf-8")):
+                        raise BadRequest("`continue_final_message` content does not match `response_format`")
+                job.fsm = fsm
+            else:
+                raise BadRequest(f"unsupported `response_format.type`: {rft!r}")
         if body.get("surgery") is not None:
             if guest:
                 raise BadRequest("`surgery` is the host's")
             job.surgery, job.mark = self.surgery(body["surgery"])
+        return job
+
+    def anthropic_job(self, body, guest: bool = False) -> Job:
+        oa, meta = _anthropic_to_openai(body, self.effort)
+        job = self.job(oa, guest)
+        job.id = "msg_" + uuid.uuid4().hex[:24]
+        job.endpoint = "anthropic"
+        job.had_cache_control = meta["had_cache_control"]
+        job.thinking_budget = meta["thinking_budget"]
         return job
 
 
@@ -1591,13 +2236,33 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_text(self, status: int, content_type: str, text: str) -> None:
+        data = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def _fail(self, status: int, message: str) -> None:
         self.close_connection = True
         self._send(status, {"error": {"message": message, "type": "invalid_request_error" if status < 500 else "server_error", "param": None, "code": None}})
 
+    def _fail_anthropic(self, status: int, message: str) -> None:
+        self.close_connection = True
+        err_type = {401: "authentication_error", 404: "not_found_error", 429: "rate_limit_error", 503: "overloaded_error"}.get(
+            status, "invalid_request_error" if status < 500 else "api_error")
+        self._send(status, {"type": "error", "error": {"type": err_type, "message": message}})
+
     def _authorized(self) -> bool:
         key = self.app.api_key
-        return not key or hmac.compare_digest(self.headers.get("Authorization", "").encode(), f"Bearer {key}".encode())
+        if not key:
+            return True
+        auth = self.headers.get("Authorization", "")
+        if auth and hmac.compare_digest(auth.encode(), f"Bearer {key}".encode()):
+            return True
+        xkey = self.headers.get("x-api-key", "")
+        return bool(xkey) and hmac.compare_digest(xkey.encode(), key.encode())
 
     def _gone(self) -> bool:
         try:
@@ -1607,7 +2272,8 @@ class Handler(BaseHTTPRequestHandler):
             return True
 
     def do_GET(self):
-        path = self.path.split("?")[0].rstrip("/")
+        parsed = urlsplit(self.path)
+        path = parsed.path.rstrip("/")
         app = self.app
         if path == "/health":
             engine = app.engine
@@ -1616,6 +2282,13 @@ class Handler(BaseHTTPRequestHandler):
             if app.state in ("unloaded", "unloading"):  # up: a request (waits for the unload to finish and) loads the model
                 return self._send(200, {"status": "ok", "state": app.state, "model": app.model_id, "waiting": app.inbox.qsize(), "memory": app.memory})
             return self._send(503, {"status": "loading model", "state": "loading", "waiting": app.inbox.qsize(), "memory": app.memory})
+        if path == "/metrics":
+            qs = parse_qs(parsed.query)
+            accept = self.headers.get("Accept", "")
+            want_json = qs.get("format", [""])[0].lower() == "json" or ("application/json" in accept and "text/plain" not in accept)
+            if want_json:
+                return self._send(200, app.metrics.snapshot(app))
+            return self._send_text(200, "text/plain; version=0.0.4; charset=utf-8", app.metrics.to_prometheus(app))
         if not self._authorized():
             return self._fail(401, "missing or wrong API key")
         if path in ("/v1/models", "/models"):
@@ -1684,10 +2357,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?")[0].rstrip("/")
         app = self.app
-        if path not in ("/v1/chat/completions", "/chat/completions", "/unload"):
+        is_anthropic = path in ("/v1/messages", "/messages")
+        fail = self._fail_anthropic if is_anthropic else self._fail
+        if not is_anthropic and path not in ("/v1/chat/completions", "/chat/completions", "/unload"):
             return self._fail(404, f"no such endpoint: POST {path}")
         if not self._authorized():
-            return self._fail(401, "missing or wrong API key")
+            return fail(401, "missing or wrong API key")
         if path == "/unload":
             # drop the model now instead of after --idle-unload minutes (once what is in flight has finished)
             if self.server.guest or not app.lazy:
@@ -1699,14 +2374,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             raw = self._read_body()
             body = json.loads(raw)
-            job = app.job(body, self.server.guest)
+            job = app.anthropic_job(body, self.server.guest) if is_anthropic else app.job(body, self.server.guest)
         except BadRequest as e:
-            return self._fail(e.status, str(e))
+            return fail(e.status, str(e))
         except ValueError:
-            return self._fail(400, "the request body is not valid JSON")
+            return fail(400, "the request body is not valid JSON")
         app.inbox.put(job)
         try:
-            self._respond(job, bool(body.get("stream")), bool((body.get("stream_options") or {}).get("include_usage")))
+            if is_anthropic:
+                self._respond_anthropic(job, bool(body.get("stream")))
+            else:
+                self._respond(job, bool(body.get("stream")), bool((body.get("stream_options") or {}).get("include_usage")))
         except (BrokenPipeError, ConnectionError, TimeoutError):
             self.close_connection = True
         finally:
@@ -1740,6 +2418,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return app.log(f"{job.id[-6:]} client went away")
             if ev[0] == "error":
+                app.metrics.record_error(job.endpoint, job.guest)
                 if not started:
                     return self._fail(ev[1], ev[2])
                 self.wfile.write(b"data: " + json.dumps({"error": {"message": ev[2], "type": "server_error", "param": None, "code": None}}).encode() + b"\n\n")
@@ -1785,6 +2464,171 @@ class Handler(BaseHTTPRequestHandler):
                 return app.log(f"{job.id[-6:]} {who}prompt {usage['prompt_tokens']} tok ({info['cached_tokens']} cached, {info['cache']}{waited}) "
                                f"{timings['prompt_ms'] / 1e3:.2f}s | generated {usage['completion_tokens']} tok at "
                                f"{timings['predicted_per_second'] or 0:.1f} tok/s{drafts} | {finish} ({info['stop']})")
+
+    def _respond_anthropic(self, job: Job, stream: bool) -> None:
+        app = self.app
+        started = False
+        open_kind: str | None = None
+        block_idx = -1
+        had_tool_use = False
+        tool_ids: dict[int, str] = {}
+        # Non-streaming accumulators
+        blocks: list[dict] = []
+        think_buf: list[str] = []
+        text_buf: list[str] = []
+
+        def sse(event: str, payload: dict) -> None:
+            self.wfile.write(f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
+
+        def close_stream_block() -> None:
+            nonlocal open_kind
+            if open_kind is not None:
+                sse("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                open_kind = None
+
+        def open_stream_block(kind: str, content_block: dict) -> None:
+            nonlocal open_kind, block_idx
+            if open_kind != kind:
+                close_stream_block()
+                block_idx += 1
+                open_kind = kind
+                sse("content_block_start", {"type": "content_block_start", "index": block_idx, "content_block": content_block})
+
+        def flush_non_stream() -> None:
+            if think_buf:
+                s = "".join(think_buf)
+                think_buf.clear()
+                if s:
+                    blocks.append({"type": "thinking", "thinking": s})
+            if text_buf:
+                s = "".join(text_buf)
+                text_buf.clear()
+                if s:
+                    blocks.append({"type": "text", "text": s})
+
+        while True:
+            ev = self._next(job)
+            if ev is None:
+                self.close_connection = True
+                return app.log(f"{job.id[-6:]} client went away")
+            if ev[0] == "error":
+                app.metrics.record_error(job.endpoint, job.guest)
+                if not started:
+                    return self._fail_anthropic(ev[1], ev[2])
+                sse("error", {"type": "error", "error": {"type": "api_error", "message": ev[2]}})
+                self.wfile.flush()
+                return
+            if ev[0] == "start":
+                start_info = ev[1] if len(ev) > 1 else {"prompt_tokens": len(job.tokens), "cached_tokens": 0, "head": job.head}
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    usage0 = _anthropic_usage(start_info["prompt_tokens"], start_info["cached_tokens"], start_info["head"],
+                                              job.use_cache, job.had_cache_control, 0)
+                    sse("message_start", {"type": "message_start", "message": {
+                        "id": job.id, "type": "message", "role": "assistant", "content": [],
+                        "model": app.model_id, "stop_reason": None, "stop_sequence": None, "usage": usage0,
+                    }})
+                    self.wfile.flush()
+                started = stream
+            elif ev[0] == "event":
+                kind, val = ev[1]
+                if kind == "reasoning":
+                    if stream:
+                        open_stream_block("thinking", {"type": "thinking", "thinking": ""})
+                        sse("content_block_delta", {"type": "content_block_delta", "index": block_idx,
+                                                    "delta": {"type": "thinking_delta", "thinking": val}})
+                        self.wfile.flush()
+                    else:
+                        if text_buf:
+                            flush_non_stream()
+                        think_buf.append(val)
+                elif kind == "content":
+                    if stream:
+                        open_stream_block("text", {"type": "text", "text": ""})
+                        sse("content_block_delta", {"type": "content_block_delta", "index": block_idx,
+                                                    "delta": {"type": "text_delta", "text": val}})
+                        self.wfile.flush()
+                    else:
+                        if think_buf:
+                            flush_non_stream()
+                        text_buf.append(val)
+                elif kind == "tool_call_start":
+                    tid = "toolu_" + uuid.uuid4().hex[:24]
+                    tool_ids[val["index"]] = tid
+                    if stream:
+                        close_stream_block()
+                        block_idx += 1
+                        open_kind = "tool_use"
+                        sse("content_block_start", {"type": "content_block_start", "index": block_idx,
+                                                    "content_block": {"type": "tool_use", "id": tid, "name": val["name"], "input": {}}})
+                        self.wfile.flush()
+                elif kind == "tool_call_delta":
+                    if stream:
+                        sse("content_block_delta", {"type": "content_block_delta", "index": block_idx,
+                                                    "delta": {"type": "input_json_delta", "partial_json": val["delta"]}})
+                        self.wfile.flush()
+                elif kind == "tool_call_end":
+                    tid = tool_ids.pop(val["index"], "toolu_" + uuid.uuid4().hex[:24])
+                    if stream:
+                        close_stream_block()
+                        self.wfile.flush()
+                    if val["call"] is not None:
+                        had_tool_use = True
+                        if not stream:
+                            flush_non_stream()
+                            blocks.append({"type": "tool_use", "id": tid, "name": val["call"]["name"], "input": val["call"]["arguments"]})
+                    elif not stream and val.get("raw"):
+                        text_buf.append(val["raw"])
+                elif kind == "tool_call":
+                    tid = "toolu_" + uuid.uuid4().hex[:24]
+                    had_tool_use = True
+                    if stream:
+                        close_stream_block()
+                        block_idx += 1
+                        sse("content_block_start", {"type": "content_block_start", "index": block_idx,
+                                                    "content_block": {"type": "tool_use", "id": tid, "name": val["name"], "input": {}}})
+                        sse("content_block_delta", {"type": "content_block_delta", "index": block_idx,
+                                                    "delta": {"type": "input_json_delta",
+                                                              "partial_json": json.dumps(val["arguments"], ensure_ascii=False)}})
+                        sse("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                        self.wfile.flush()
+                    else:
+                        flush_non_stream()
+                        blocks.append({"type": "tool_use", "id": tid, "name": val["name"], "input": val["arguments"]})
+            elif ev[0] == "done":
+                info = ev[1]
+                _, timings = usage_of(info)
+                stop = info["stop"]
+                stop_reason = ("max_tokens" if stop in ("max tokens", "context") else "stop_sequence" if stop == "stop string"
+                               else "tool_use" if had_tool_use else "end_turn")
+                stop_seq = info.get("stop_sequence")
+                usage = _anthropic_usage(info["prompt_tokens"], info["cached_tokens"], job.head, job.use_cache,
+                                         job.had_cache_control, info["completion_tokens"])
+                if stream:
+                    close_stream_block()
+                    sse("message_delta", {"type": "message_delta",
+                                          "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq},
+                                          "usage": {"output_tokens": info["completion_tokens"]}})
+                    sse("message_stop", {"type": "message_stop"})
+                    self.wfile.flush()
+                else:
+                    flush_non_stream()
+                    if not blocks:
+                        blocks.append({"type": "text", "text": ""})
+                    self._send(200, {"id": job.id, "type": "message", "role": "assistant", "model": app.model_id,
+                                     "content": blocks, "stop_reason": stop_reason, "stop_sequence": stop_seq, "usage": usage})
+                drafts = f", {info['accepted']}/{info['drafted']} drafts kept" if info["drafted"] else ""
+                drafts += f", {info['batch']:.1f} lanes on average" if info["batch"] > 1.05 else ""
+                who = {True: "guest ", "pool": "pool "}.get(job.guest, "")
+                waited = f", waited {info['queue_seconds']:.1f}s" if info["queue_seconds"] >= 1 else ""
+                return app.log(f"{job.id[-6:]} {who}anthropic prompt {info['prompt_tokens']} tok ({info['cached_tokens']} cached, {info['cache']}{waited}) "
+                               f"{timings['prompt_ms'] / 1e3:.2f}s | generated {info['completion_tokens']} tok at "
+                               f"{timings['predicted_per_second'] or 0:.1f} tok/s{drafts} | {stop_reason} ({stop})")
 
 
 class Server(ThreadingHTTPServer):
@@ -1891,8 +2735,10 @@ def serve(args) -> None:
                                 pool_parallel=args.pool_parallel if getattr(args, "pool_port", None) is not None else None,
                                 guest_cache_gb=args.guest_cache_gb, pool_cache_gb=getattr(args, "pool_cache_gb", None),
                                 cache_dir=args.cache_dir, cache_dir_gb=args.cache_dir_gb,
-                                cache_dir_min_tokens=args.cache_dir_min_tokens, cache_dir_on_unload=args.cache_dir_on_unload, mmproj=getattr(args, "mmproj", None))
+                                cache_dir_min_tokens=args.cache_dir_min_tokens, cache_dir_on_unload=args.cache_dir_on_unload,
+                                mmproj=getattr(args, "mmproj", None), metrics=app.metrics)
                 engine.warm()
+                app.metrics.record_load()
             except Exception as e:  # noqa: BLE001
                 if not lazy:
                     raise
@@ -1933,12 +2779,13 @@ def serve(args) -> None:
             print(f"qwen4: loaded in {time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 2**30:.1f} GB"
                   f"{' (' + '; '.join(notes) + ')' if notes else ''}; {listening}", file=sys.stderr, flush=True)
             while True:
-                app.engine, app.state = engine, "ready"
+                app.engine, app._unloading_engine, app.state = engine, None, "ready"
                 engine._publish_health()
                 idle = engine.run(idle_exit, idle_trim)
                 asked = engine.asked
                 if idle and not asked and not stopping.is_set() and not app.inbox.empty():
                     continue  # a request arrived right as idle expired: stay loaded
+                app._unloading_engine = engine
                 app.engine = None
                 if idle:
                     app.memory, app.state = memory(), "unloading"  # a request from here on waits in the inbox
@@ -1958,7 +2805,10 @@ def serve(args) -> None:
                     continue
                 break
             if not idle:
+                app.metrics.fold_engine(engine, app)
                 break
+            app.metrics.fold_engine(engine, app)
+            app.metrics.record_unload()
             engine.close()
             model.close()
             del engine, stepper, model, dflash_model
