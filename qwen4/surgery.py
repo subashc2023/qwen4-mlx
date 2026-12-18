@@ -33,6 +33,10 @@ from dataclasses import dataclass, field
 import mlx.core as mx
 import numpy as np
 
+from . import init_mlx
+
+init_mlx()
+
 
 @dataclass(eq=False)
 class Surgery:
@@ -41,7 +45,26 @@ class Surgery:
     blocks: np.ndarray | None = None
     ple_gain: float = 1.0
     ngram_gain: dict = field(default_factory=dict)  # {(t1, t2) or (t1, t2, t3): gain}
+    apply_prefill: bool = False  # offline/eval only: also apply router bias during prefill (`from_expert_mask`)
     _mx: dict = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_expert_mask(cls, keep_mask: np.ndarray, *, min_keep: int = 8, apply_prefill: bool = True) -> "Surgery":
+        """Build a router-mask Surgery from a boolean keep mask `[n_layer, n_expert]`.
+
+        Pruned experts receive `-inf` router logits (exact match to structural expert removal); the shared expert
+        column (`n_expert`) stays `0.0`.
+        """
+        mask = np.asarray(keep_mask, dtype=bool)
+        if mask.ndim != 2:
+            raise ValueError(f"keep_mask must be 2D [n_layer, n_expert], got shape {mask.shape}")
+        kept_per_layer = mask.sum(axis=-1)
+        if int(kept_per_layer.min()) < min_keep:
+            raise ValueError(f"keep_mask retains only {int(kept_per_layer.min())} experts on a layer (< min_keep={min_keep})")
+        L, E = mask.shape
+        router = np.zeros((L, E + 1), dtype=np.float32)
+        router[:, :E] = np.where(mask, 0.0, -np.inf)
+        return cls(router=router, apply_prefill=apply_prefill)
 
     def router_mx(self, cfg) -> mx.array:
         if "router" not in self._mx:
@@ -99,21 +122,41 @@ def rows_of(surgeries: list, nts: tuple, cfg, caps: list[int]):
 
 
 class Tap:
-    """Sums over the tokens of prompt passes: set as `model.tap`, read with `stats`."""
+    """Sums over the tokens of prompt passes: set as `model.tap`, read with `stats`.
 
-    def __init__(self, cfg, skip: int = 0):
-        self.cfg, self.skip = cfg, skip  # skip: leave out the first tokens of each pass (a document's opening is its own thing)
+    With `reap=True`, also accumulates per-layer per-expert REAP saliency (`g_{l,e}(x) * ||E_{l,e}(x)||_2`)
+    and unweighted expert activation norms (`||E_{l,e}(x)||_2`) in float64 for structural expert pruning.
+    """
+
+    def __init__(self, cfg, skip: int = 0, reap: bool = False):
+        self.cfg, self.skip, self.reap = cfg, skip, reap
         L, E = cfg.n_layer, cfg.n_expert
         self.n = 0
         self.picked = mx.zeros((L, E))
         self.prob = mx.zeros((L, E))
         self.resid = mx.zeros((L, cfg.hc, cfg.d))
         self._p, self._k, self._r = [], [], []
+        if reap:
+            self.reap_sum = np.zeros((L, E), dtype=np.float64)
+            self.norm_sum = np.zeros((L, E), dtype=np.float64)
+            self.prob_sum = np.zeros((L, E), dtype=np.float64)
+            self.count = np.zeros((L, E), dtype=np.int64)
+            self._reap, self._norm = [], []
 
     def router(self, i: int, probs: mx.array, idx: mx.array) -> None:
         probs, idx = probs[self.skip :], idx[self.skip :]
         self._p.append(probs.sum(0))
         self._k.append(mx.zeros(self.cfg.n_expert).at[idx.reshape(-1)].add(1.0))
+
+    def expert_norms(self, i: int, norms: mx.array, w: mx.array, idx: mx.array) -> None:
+        """Accumulate per-selected-expert L2 norms `[T, k]` and router-weighted REAP saliency for layer `i`."""
+        norms, w, idx = norms[self.skip :], w[self.skip :], idx[self.skip :]
+        flat_idx = idx.reshape(-1)
+        flat_n = norms.astype(mx.float32).reshape(-1)
+        flat_wn = (w.astype(mx.float32) * norms.astype(mx.float32)).reshape(-1)
+        E = self.cfg.n_expert
+        self._reap.append(mx.zeros(E, dtype=mx.float32).at[flat_idx].add(flat_wn))
+        self._norm.append(mx.zeros(E, dtype=mx.float32).at[flat_idx].add(flat_n))
 
     def residual(self, i: int, R: mx.array) -> None:
         self._r.append(R[self.skip :].astype(mx.float32).sum(0))
@@ -122,15 +165,40 @@ class Tap:
         """After a pass of T tokens: fold its sums in (evaluated, so the pass's activations are let go)."""
         if T <= self.skip:
             self._p, self._k, self._r = [], [], []
+            if self.reap:
+                self._reap, self._norm = [], []
             return
-        self.prob, self.picked, self.resid = self.prob + mx.stack(self._p), self.picked + mx.stack(self._k), self.resid + mx.stack(self._r)
+        p_pass, k_pass, r_pass = mx.stack(self._p), mx.stack(self._k), mx.stack(self._r)
+        self.prob, self.picked, self.resid = self.prob + p_pass, self.picked + k_pass, self.resid + r_pass
         self.n += T - self.skip
         self._p, self._k, self._r = [], [], []
-        mx.eval(self.prob, self.picked, self.resid)
+        if self.reap:
+            reap_pass, norm_pass = mx.stack(self._reap), mx.stack(self._norm)
+            self._reap, self._norm = [], []
+            mx.eval(self.prob, self.picked, self.resid, p_pass, k_pass, reap_pass, norm_pass)
+            self.prob_sum += np.asarray(p_pass, dtype=np.float64)
+            self.count += np.rint(np.asarray(k_pass, dtype=np.float64)).astype(np.int64)
+            self.reap_sum += np.asarray(reap_pass, dtype=np.float64)
+            self.norm_sum += np.asarray(norm_pass, dtype=np.float64)
+        else:
+            mx.eval(self.prob, self.picked, self.resid)
 
     def stats(self) -> dict:
         n = max(self.n, 1)
-        return {"n": self.n, "picked": np.array(self.picked) / n, "prob": np.array(self.prob) / n, "resid": np.array(self.resid) / n}
+        out = {"n": self.n, "picked": np.array(self.picked) / n, "prob": np.array(self.prob) / n, "resid": np.array(self.resid) / n}
+        if self.reap:
+            denom = np.maximum(self.count, 1)
+            out.update(
+                {
+                    "count": self.count.copy(),
+                    "reap_sum": self.reap_sum.copy(),
+                    "norm_sum": self.norm_sum.copy(),
+                    "prob_sum": self.prob_sum.copy(),
+                    "reap_mean": (self.reap_sum / denom).astype(np.float32),
+                    "ean_mean": (self.norm_sum / denom).astype(np.float32),
+                }
+            )
+        return out
 
 
 def contrast(a: dict, b: dict, min_rate: float = 0.002) -> dict:

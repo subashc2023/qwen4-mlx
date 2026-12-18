@@ -25,6 +25,10 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from . import init_mlx
+
+init_mlx()
+
 from .dflash import DFlash2, EPS, rms
 
 # Expected weight key names for a standard 5-layer DFlash2DraftModel (81 tensors total).

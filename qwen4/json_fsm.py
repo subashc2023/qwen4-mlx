@@ -26,6 +26,10 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from . import init_mlx
+
+init_mlx()
+
 from .tokenizer import Qwen4Tokenizer
 
 MAX_DEPTH = 64

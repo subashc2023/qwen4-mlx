@@ -25,6 +25,10 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from . import init_mlx
+
+init_mlx()
+
 from . import kernels_step as K
 
 EPS = 1e-6

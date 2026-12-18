@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import mlx.core as mx
 
+from . import init_mlx
+
+init_mlx()
+
 # Gated delta rule, one (value column j, value head h) per simdgroup; lane l keeps S[4l:4l+4, j].
 # The state is stored value-major, [HV, DV (j), DK (i)], so a column is contiguous.
 # Per token: S *= exp(g); delta = (v - S^T k) * beta; S += k delta^T; out = S^T q / sqrt(Dk).

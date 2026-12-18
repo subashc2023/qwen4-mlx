@@ -113,6 +113,8 @@ def _resolve(args) -> None:
         args.mtp = None if args.no_mtp else (args.mtp or find_mtp())
         if args.draft is None:
             args.draft = 2
+    if getattr(args, "lora", None) is not None and getattr(args, "lora_dir", None) is not None:
+        raise SystemExit("qwen4: pass either --lora (static merge) or --lora-dir (runtime adapters), not both")
     if getattr(args, "image_min_rows", None) is not None and not (1 <= args.image_min_rows <= args.image_rows):
         raise SystemExit(f"qwen4: --image-min-rows ({args.image_min_rows}) must be in [1, --image-rows ({args.image_rows})]")
     if hasattr(args, "mmproj"):
@@ -219,6 +221,8 @@ def main(argv=None) -> None:
     s.add_argument("--cache-dir-on-unload", action="store_true", help="write the kept sessions only as the model is dropped, not after every prompt")
     s.add_argument("--voices", type=Path, default=Path.home() / ".config" / "qwen4" / "voices",
                    help="where a request's `surgery.voice` names a .npz (scripts/qwen4_calibrate.py); default ~/.config/qwen4/voices")
+    s.add_argument("--lora-dir", type=Path, default=None,
+                   help="directory of PEFT LoRA adapter subdirs (<dir>/<name>/adapter_model.safetensors) for hot-swappable per-request runtime LoRA")
     s.add_argument("--guest-port", type=int, default=None, help="a second listener for guests (Director): host requests go first, guests keep sessions of their own")
     s.add_argument("--guest-parallel", type=int, default=2, help="most guest requests in flight (default 2)")
     s.add_argument("--guest-cache-gb", type=float, default=8.0, help="memory for the guests' kept sessions (default 8)")

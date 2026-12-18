@@ -460,7 +460,7 @@ def test_server_hardening() -> None:
     saved = []
 
     class FakeDisk:
-        def wants(self, tokens, nbytes):
+        def wants(self, tokens, nbytes, adapter_tag=None):
             return True
 
         def put(self, session, logits):

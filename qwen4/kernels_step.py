@@ -23,6 +23,10 @@ from dataclasses import dataclass
 
 import mlx.core as mx
 
+from . import init_mlx
+
+init_mlx()
+
 EPS = 1e-6
 
 _HEADER = """
@@ -585,8 +589,9 @@ def route(logits: mx.array, k: int) -> tuple[mx.array, mx.array, mx.array]:
     uint e = thread_position_in_threadgroup.x;
     uint tok = threadgroup_position_in_grid.y;
     uint sg = e / 32, lane = e % 32;
-    threadgroup float ps[{E}], red[8], tot[2];
+    threadgroup float ps[{E}], lgs[{E}], red[8], tot[2];
     float lg = logits[tok * {E1} + e];
+    lgs[e] = lg;
     float m = simd_max(lg);
     if (lane == 0) red[sg] = m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -603,7 +608,11 @@ def route(logits: mx.array, k: int) -> tuple[mx.array, mx.array, mx.array]:
     ps[e] = p;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint rank = 0;
-    for (uint j = 0; j < {E}; ++j) {{ float pj = ps[j]; rank += (pj > p || (pj == p && j < e)) ? 1u : 0u; }}
+    for (uint j = 0; j < {E}; ++j) {{
+        float pj = ps[j];
+        bool better = (pj > p) || (pj == p && (p == 0.0f ? (lgs[j] > lg || (lgs[j] == lg && j < e)) : (j < e)));
+        rank += better ? 1u : 0u;
+    }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (rank < {k}) {{ ps[rank] = p; ids[tok * {k} + rank] = e; }}
     threadgroup_barrier(mem_flags::mem_threadgroup);

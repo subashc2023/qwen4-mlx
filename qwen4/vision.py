@@ -26,6 +26,10 @@ import io
 import mlx.core as mx
 import numpy as np
 
+from . import init_mlx
+
+init_mlx()
+
 from .gguf import BF16, F16, F32, GGUF
 from .model import read_mx
 

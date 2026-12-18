@@ -19,6 +19,10 @@ from dataclasses import dataclass, field
 import mlx.core as mx
 import numpy as np
 
+from . import init_mlx
+
+init_mlx()
+
 from pathlib import Path
 
 from .gguf import BF16, F16, F32, GGUF, Q8_0
@@ -1232,7 +1236,7 @@ class Qwen4:
 
     # --- token mixers -----------------------------------------------------
 
-    def linear_attn(self, L: dict, x: mx.array, st: LinState) -> mx.array:
+    def linear_attn(self, L: dict, x: mx.array, st: LinState, lora: tuple | None = None) -> mx.array:
         c = self.cfg
         T = x.shape[0]
         nk, nv, D = c.lin_k_heads, c.lin_v_heads, c.lin_dim
@@ -1241,6 +1245,8 @@ class Qwen4:
             qkvz = L["attn_qkv_gate"].mm(xh)  # float16 [T, 2 kd + 2 nv D] (float32 from a float matrix)
             kd = nk * D
             qkv, z = qkvz[:, : 2 * kd + nv * D], qkvz[:, 2 * kd + nv * D :]
+            if lora is not None:
+                qkv = qkv.astype(mx.float32) + (x @ lora[0]) @ lora[1]
             beta, g = _beta_g(L["ssm_beta_alpha"] @ xh, L["ssm_dt"], L["ssm_a"])
             xx = mx.concatenate([st.conv.astype(qkv.dtype), qkv], axis=0)
             st.conv = _tail(xx, st.conv.shape[0]).astype(mx.float32)
@@ -1249,10 +1255,16 @@ class Qwen4:
             k = _l2(conv[:, kd : 2 * kd].reshape(T, nk, D))
             v = conv[:, 2 * kd :].reshape(T, nv, D)
             o, st.S = gated_delta(q, k, v, g, beta, st.S)
-            return L["ssm_out"].mm(_norm_gate16(o, L["ssm_norm"], z.reshape(T, nv, D)).reshape(T, nv * D))
+            o_ng = _norm_gate16(o, L["ssm_norm"], z.reshape(T, nv, D)).reshape(T, nv * D)
+            out = L["ssm_out"].mm(o_ng)
+            if lora is not None:
+                out = out.astype(mx.float32) + (o_ng.astype(mx.float32) @ lora[2]) @ lora[3]
+            return out
         qkvz = L["attn_qkv_gate"] @ x
         kd = nk * D
         qkv, z = qkvz[:, : 2 * kd + nv * D], qkvz[:, 2 * kd + nv * D :]
+        if lora is not None:
+            qkv = qkv + (x @ lora[0]) @ lora[1]
         beta, g = _beta_g(L["ssm_beta_alpha"] @ x, L["ssm_dt"], L["ssm_a"])
         xx = mx.concatenate([st.conv, qkv], axis=0)
         st.conv = _tail(xx, st.conv.shape[0])
@@ -1261,11 +1273,14 @@ class Qwen4:
         k = _l2(conv[:, kd : 2 * kd].reshape(T, nk, D))
         v = conv[:, 2 * kd :].reshape(T, nv, D)
         o, st.S = gated_delta(q, k, v, g, beta, st.S)
-        o = _norm_gate(o, L["ssm_norm"], z.reshape(T, nv, D))
-        return L["ssm_out"] @ o.reshape(T, nv * D)
+        o_flat = _norm_gate(o, L["ssm_norm"], z.reshape(T, nv, D)).reshape(T, nv * D)
+        out = L["ssm_out"] @ o_flat
+        if lora is not None:
+            out = out + (o_flat @ lora[2]) @ lora[3]
+        return out
 
     def sparse_attn(self, L: dict, x: mx.array, st: AttnState, pos0: int, tail: mx.array, rope_off: int = 0, f16: bool = False,
-                    cache: Cache | None = None) -> tuple[mx.array, mx.array]:
+                    cache: Cache | None = None, lora: tuple | None = None) -> tuple[mx.array, mx.array]:
         """Sparse attention of T tokens written at cache rows pos0..pos0+T-1 and rotated to the position of row
         + rope_off (`cache.rope_at`; the row itself without a cache). tail [kpool - 1, idx_dim] holds the raw
         indexer keys of the unfinished block before pos0; returns (output, new_tail).
@@ -1280,13 +1295,24 @@ class Qwen4:
         at = (lambda rows: mx.array(cache.rope_at(rows))) if cache is not None and cache.images else mx.array
         pos = at(np.arange(pos0, n) + rope_off)
 
+        x32 = x
         if _x16:
             x = x.astype(mx.float16)  # once, for the layer's products
-        qg = (L["attn_q"] @ x).reshape(T, H, 2 * D)
+        qg_flat = L["attn_q"] @ x
+        k_flat = L["attn_k"] @ x
+        v_flat = L["attn_v"] @ x
+        if lora is not None:
+            qkv_A, q_B, k_B, v_B, out_A, out_B = lora
+            r = q_B.shape[0]
+            h = x32 @ qkv_A
+            qg_flat = qg_flat + h[:, :r] @ q_B
+            k_flat = k_flat + h[:, r : 2 * r] @ k_B
+            v_flat = v_flat + h[:, 2 * r :] @ v_B
+        qg = qg_flat.reshape(T, H, 2 * D)
         q, gate = qg[..., :D], qg[..., D:]
         q = rope(rms_norm(q, L["attn_q_norm"]), pos, c.rope_dims, c.rope_base)
-        k = rope(rms_norm((L["attn_k"] @ x).reshape(T, Hkv, D), L["attn_k_norm"]), pos, c.rope_dims, c.rope_base)
-        v = (L["attn_v"] @ x).reshape(T, Hkv, D)
+        k = rope(rms_norm(k_flat.reshape(T, Hkv, D), L["attn_k_norm"]), pos, c.rope_dims, c.rope_base)
+        v = v_flat.reshape(T, Hkv, D)
         q8, q4 = st.kv.dtype == mx.int8, st.kv.dtype == mx.uint8
         kvn = mx.stack([k, v], axis=1)
         st.kv[pos0 - pn : n - pn] = K.kv8(kvn) if q8 else K.kv4(kvn) if q4 else kvn.astype(st.kv.dtype)
@@ -1332,7 +1358,11 @@ class Qwen4:
                                 st.prefix_kv, mx.array([pn], dtype=mx.uint32), fast=f16)
             else:
                 o = K.attn_many(q, st.kv, mx.array([pos0], dtype=mx.uint32), qg.reshape(T, H * 2 * D), sel, H, Hkv, D, kp, budget, fast=f16)
-        return L["attn_output"].mm(o.reshape(T, H * D)), new_tail
+        o_flat = o.reshape(T, H * D)
+        out = L["attn_output"].mm(o_flat)
+        if lora is not None:
+            out = out.astype(mx.float32) + (o_flat @ out_A) @ out_B
+        return out, new_tail
 
     def _select(self, L: dict, x: mx.array, st: AttnState, pos0: int, T: int, pos: mx.array, pn: int = 0, fast: bool = False) -> mx.array:
         """The top blocks by indexer score for each of T tokens [T, budget] (uint32; blocks a token cannot see yet
@@ -1359,19 +1389,30 @@ class Qwen4:
 
     # --- MoE ----------------------------------------------------------------
 
-    def moe(self, L: dict, x: mx.array, tap=None, pick: mx.array | None = None, diff: bool = False) -> mx.array:
+    def moe(self, L: dict, x: mx.array, tap=None, pick: mx.array | None = None, diff: bool = False,
+            router_bias: mx.array | None = None, reap_tap=None) -> mx.array:
         """pick: the experts to use [T, k] in place of the k the router ranks first (train.py's gradient check).
-        diff: keep pure differentiable MLX ops (no custom Metal kernels lacking VJP; used by train.py)."""
+        diff: keep pure differentiable MLX ops (no custom Metal kernels lacking VJP; used by train.py).
+        router_bias: optional [E] or [E + 1] router logit bias (e.g. `-inf` pruned-expert mask); last entry biases shared gate.
+        reap_tap: optional callback `(norms [T, k], w [T, k], idx [T, k])` for REAP saliency profiling."""
         c = self.cfg
         T = x.shape[0]
-        probs = mx.softmax(x @ L["router"].T, axis=-1)
+        logits = x @ L["router"].T
+        if router_bias is not None:
+            logits = logits + router_bias[: c.n_expert]
+        probs = mx.softmax(logits, axis=-1)
         k = c.n_expert_used
-        # the choice is a constant to a gradient (train.py)
-        idx = mx.stop_gradient(mx.argpartition(-probs, k - 1, axis=-1)[:, :k]) if pick is None else pick
+        # the choice is a constant to a gradient (train.py); rank on logits when biased so `-inf` never wins ties
+        if pick is None:
+            rank_src = logits if router_bias is not None else probs
+            idx = mx.stop_gradient(mx.argpartition(-rank_src, k - 1, axis=-1)[:, :k])
+        else:
+            idx = pick
         if tap is not None:
             tap(probs, idx)
         w = mx.take_along_axis(probs, idx, axis=-1)
         w = w / w.sum(-1, keepdims=True)
+        sh_bias = router_bias[c.n_expert] if (router_bias is not None and router_bias.shape[0] > c.n_expert) else None
 
         if _x16:  # as below with the rows in expert order, float16 between the products
             flat = idx.reshape(-1)
@@ -1387,9 +1428,15 @@ class Qwen4:
             y = gq16(L["exp_down"], _silu_mul16(gq16(L["exp_gate"], xe), gq16(L["exp_up"], xe)))
             sh = L["sh_down"].mm(_silu_mul16(L["sh_gate"].mm(xh), L["sh_up"].mm(xh)))
             sh_g = x @ L["sh_gate_inp"]
+            if sh_bias is not None:
+                sh_g = sh_g + sh_bias
+            inv = K.invert_perm(order) if use_k else mx.argsort(order)
+            if reap_tap is not None:
+                yf = y.reshape(T * k, c.d).astype(mx.float32)
+                reap_tap(mx.sqrt((yf * yf).sum(axis=-1))[inv].reshape(T, k), w, idx)
             if use_k:
-                return K.moe_unperm_out(y, K.invert_perm(order), w, sh, sh_g)
-            return _moe_out(y[mx.argsort(order)].reshape(T, k, c.d), w, sh, sh_g)
+                return K.moe_unperm_out(y, inv, w, sh, sh_g)
+            return _moe_out(y[inv].reshape(T, k, c.d), w, sh, sh_g)
 
         sort = T * k >= 64
         use_k = sort and not diff and not MOE_LHS and c.d % 4 == 0
@@ -1421,6 +1468,16 @@ class Qwen4:
         y = gq(L["exp_down"], h, None)
         sh = L["sh_down"] @ _silu_mul(L["sh_gate"] @ x, L["sh_up"] @ x)
         sh_g = x @ L["sh_gate_inp"]
+        if sh_bias is not None:
+            sh_g = sh_g + sh_bias
+        if reap_tap is not None:
+            if sort:
+                yf = y.reshape(T * k, c.d)
+                norms = mx.sqrt((yf * yf).sum(axis=-1))[inv].reshape(T, k)
+            else:
+                yf = y.reshape(T, k, c.d)
+                norms = mx.sqrt((yf * yf).sum(axis=-1))
+            reap_tap(norms, w, idx)
         if use_k:
             return K.moe_unperm_out(y, inv, w, sh, sh_g)
         y = (y[inv] if sort else y).reshape(T, k, c.d)
@@ -1429,17 +1486,20 @@ class Qwen4:
     # --- whole model --------------------------------------------------------
 
     def __call__(self, tokens: list[int], cache: Cache, last_only: bool = True, e: mx.array | None = None, f16_attn: bool = False,
-                 rows: list | None = None, x16: bool = False, tap_at: dict | None = None) -> mx.array:
+                 rows: list | None = None, x16: bool = False, tap_at: dict | None = None, lora=None,
+                 router_bias: mx.array | None = None) -> mx.array:
         """Run tokens after what cache holds. Returns logits [T, vocab] (or [1, vocab]). e: their n-gram rows, if
         already fetched (`ple_fetch`). f16_attn: the trunk's attention in float16 where that is faster.
         rows: [(i, array [n, d])], the vision encoder's rows for tokens i .. i + n - 1, which are image rows (their
         images already in `cache.images`). x16: a chunk's 8-bit products on float16 inputs (see `_x16`; the head's
         stay float32), and `cache.finite` set for the caller to check. tap_at: optional dict `{layer_idx: None}`
-        populated with each requested layer's attention-input `hc_mix` `[T, d]` in float32 (zero extra compute)."""
+        populated with each requested layer's attention-input `hc_mix` `[T, d]` in float32 (zero extra compute).
+        lora: optional `RuntimeLora` applied unmerged to attention projections.
+        router_bias: optional `[n_layer, E (+1)]` router logit bias applied during prefill."""
         global _x16
         was, _x16 = _x16, x16 and len(tokens) >= 64  # a prompt chunk, not a few tokens
         try:
-            R = self._trunk(tokens, cache, e, f16_attn, rows, tap_at)
+            R = self._trunk(tokens, cache, e, f16_attn, rows, tap_at, lora=lora, router_bias=router_bias)
             cache.finite = mx.isfinite(R).all() if _x16 else None
         finally:
             _x16 = was
@@ -1449,11 +1509,13 @@ class Qwen4:
         return self.w.output @ h
 
     def _trunk(self, tokens: list[int], cache: Cache, e: mx.array | None, f16_attn: bool, rows: list | None,
-               tap_at: dict | None = None) -> mx.array:
+               tap_at: dict | None = None, lora=None, router_bias: mx.array | None = None) -> mx.array:
         """The layers over tokens (and the MTP block over the pairs they complete); the residual streams [T, hc, d]."""
         c = self.cfg
         T = len(tokens)
         tap = getattr(self, "tap", None)  # a `surgery.Tap` recording this pass, if set
+        reap_on = tap is not None and getattr(tap, "reap", False)
+        active_lora = lora if (lora is not None and lora.packed is not None) else None
         self.ensure_room(cache, cache.pos + T)
         cache.tokens.extend(tokens)
         x = self.w.tok_embd.rows(mx.array(self.real_ids(tokens)))  # [T, d]
@@ -1465,7 +1527,7 @@ class Qwen4:
             x = mx.concatenate(parts + [x[at:]])
             assert x.shape[0] == T
         R = mx.broadcast_to(x[:, None, :], (T, c.hc, c.d))
-        ai = 0
+        li = ai = 0
         for i, L in enumerate(self.w.layers):
             if i == c.ple_layer:
                 if e is None:
@@ -1476,13 +1538,23 @@ class Qwen4:
                 tap_at[i] = y.astype(mx.float32)
             st = cache.layers[i]
             if c.recurrent[i]:
-                y = self.linear_attn(L, y, st)
+                y = self.linear_attn(L, y, st, lora=None if active_lora is None else active_lora.lin_layer(li))
+                li += 1
             else:
-                y, cache.kidx_tail[ai] = self.sparse_attn(L, y, st, cache.pos, cache.kidx_tail[ai], f16=f16_attn, cache=cache)
+                y, cache.kidx_tail[ai] = self.sparse_attn(
+                    L, y, st, cache.pos, cache.kidx_tail[ai], f16=f16_attn, cache=cache,
+                    lora=None if active_lora is None else active_lora.att_layer(ai),
+                )
                 ai += 1
             R = self.hc_combine(R, y, inj)
             y, inj = self.hc_mix(R, L["hc_ffn"])
-            R = self.hc_combine(R, self.moe(L, y, None if tap is None else (lambda p, k, i=i: tap.router(i, p, k))), inj)
+            rb_i = None if router_bias is None else router_bias[i]
+            rtap = (lambda n, w, idx, i=i: tap.expert_norms(i, n, w, idx)) if reap_on else None
+            R = self.hc_combine(
+                R,
+                self.moe(L, y, None if tap is None else (lambda p, k, i=i: tap.router(i, p, k)), router_bias=rb_i, reap_tap=rtap),
+                inj,
+            )
             if tap is not None:
                 tap.residual(i, R)
         if tap is not None:

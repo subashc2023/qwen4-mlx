@@ -24,6 +24,10 @@ import weakref
 
 import mlx.core as mx
 
+from . import init_mlx
+
+init_mlx()
+
 from . import kernels_step as K
 from . import surgery as surgery_
 from .model import AttnState, Cache, Qwen4
@@ -120,13 +124,31 @@ class Stepper:
         else:
             self.taps: tuple = ()  # layers k for which the step also returns what layer k + 1 reads of the residual streams (`dflash.tap_of`)
 
-    def fn(self, nts: tuple, sparse: tuple, surgery: bool = False):
+    MAX_COMPILED = 128
+
+    def fn(self, nts: tuple, sparse: tuple, surgery: bool = False, lora_rank: int = 0):
         """The step for len(nts) sessions feeding nts[b] tokens each (sparse[b]: past the dense length). With
-        `surgery` it takes three more inputs (`surgery.rows_of`); without, it is the graph it always was."""
-        key = (nts, sparse, surgery, self.taps) if (surgery or self.taps) else (nts, sparse)
+        `surgery` it takes three more inputs (`surgery.rows_of`); with `lora_rank > 0` it takes the 10-tuple
+        of packed runtime LoRA arrays as an explicit dynamic input (zero recompiles across same-rank adapters)."""
+        key = (nts, sparse, surgery, self.taps, lora_rank) if (surgery or self.taps or lora_rank) else (nts, sparse)
         if key not in self._fns:
-            def step(ids, e, pos, shift, pref_n, states, rb=None, sv=None, bb=None, nts=nts, sparse=sparse):
-                return self.forward(ids, e, pos, shift, pref_n, states, nts, sparse, rb, sv, bb)
+            if lora_rank and len(self._fns) >= self.MAX_COMPILED:
+                for old_k in list(self._fns):
+                    if isinstance(old_k, tuple) and len(old_k) == 5 and old_k[4] > 0:
+                        del self._fns[old_k]
+                        break
+            if surgery and lora_rank:
+                def step(ids, e, pos, shift, pref_n, states, rb, sv, bb, lw, nts=nts, sparse=sparse):
+                    return self.forward(ids, e, pos, shift, pref_n, states, nts, sparse, rb, sv, bb, lw)
+            elif surgery:
+                def step(ids, e, pos, shift, pref_n, states, rb, sv, bb, nts=nts, sparse=sparse):
+                    return self.forward(ids, e, pos, shift, pref_n, states, nts, sparse, rb, sv, bb)
+            elif lora_rank:
+                def step(ids, e, pos, shift, pref_n, states, lw, nts=nts, sparse=sparse):
+                    return self.forward(ids, e, pos, shift, pref_n, states, nts, sparse, lw=lw)
+            else:
+                def step(ids, e, pos, shift, pref_n, states, nts=nts, sparse=sparse):
+                    return self.forward(ids, e, pos, shift, pref_n, states, nts, sparse)
 
             self._fns[key] = mx.compile(step) if self.compile else step
         return self._fns[key]
@@ -164,19 +186,42 @@ class Stepper:
         lo, fac = K.hc_pre(R, norm, down)
         return K.hc_post(R, normf, fac, lo, up, self.cfg.hc_rank), lo
 
-    def _attn(self, L, R, sts: list, pos: list, shift: list, pref_n: list, nts: tuple, sparse: tuple, rope_off: int = 0, bias: list | None = None):
+    def _attn(self, L, R, sts: list, pos: list, shift: list, pref_n: list, nts: tuple, sparse: tuple, rope_off: int = 0,
+              bias: list | None = None, att_lw: tuple | None = None):
         """Hyper-connection mixer, the projections of every row, each session's sparse attention over its own
         buffers sts[b] = [kv, kidx_tail, pooled, pref_kv, pref_pooled], then the output projection and residual."""
         c = self.cfg
         y, lo = self._mix(R, L["hc_attn"])
         proj = K.matvec(L["proj"], y)
+        if att_lw is not None:
+            qkv_A, q_B, k_B, v_B, out_A, out_B = att_lw
+            r = q_B.shape[0]
+            oq = c.n_head * 2 * c.head_dim
+            ok = oq + c.n_kv_head * c.head_dim
+            ov = ok + c.n_kv_head * c.head_dim
+            h = y @ qkv_A
+            proj = mx.concatenate(
+                [
+                    proj[:, :oq] + h[:, :r] @ q_B,
+                    proj[:, oq:ok] + h[:, r : 2 * r] @ k_B,
+                    proj[:, ok:ov] + h[:, 2 * r :] @ v_B,
+                    proj[:, ov:],
+                ],
+                axis=-1,
+            )
         B = len(nts)
         outs, new = [], []
         for b, span in enumerate(self._spans(nts)):
             o, st = self._attn_core(L, self._part(proj, span, B), sts[b], pos[b], shift[b], pref_n[b], sparse[b], rope_off, None if bias is None else bias[b])
             outs.append(o)
             new.append(st)
-        return K.out_combine(L["out"], self._join(outs), R, lo, c.hc_rank), new
+        x_out = self._join(outs)
+        R = K.out_combine(L["out"], x_out, R, lo, c.hc_rank)
+        if att_lw is not None:
+            dout = (x_out @ out_A) @ out_B
+            inj = lo[:, c.hc_rank : c.hc_rank + c.hc]
+            R = R + (2.0 * mx.sigmoid(inj))[:, :, None] * dout[:, None, :]
+        return R, new
 
     def _attn_core(self, L, proj, st, pos, shift, pref_n, sparse: bool, rope_off: int, bias=None):
         """One session's attention: its rows of the projections in, the attention output of those rows out."""
@@ -226,7 +271,8 @@ class Stepper:
 
     # --- the passes -----------------------------------------------------------------
 
-    def forward(self, ids: mx.array, e: mx.array, pos: list, shift: list, pref_n: list, states: list, nts: tuple, sparse: tuple, rb=None, sv=None, bb=None):
+    def forward(self, ids: mx.array, e: mx.array, pos: list, shift: list, pref_n: list, states: list, nts: tuple, sparse: tuple,
+                rb=None, sv=None, bb=None, lw=None):
         """B sessions' tokens as the rows of one pass: session b feeds nts[b] tokens, its rows following the
         previous session's. ids [N] uint32; e [N, 2048] the n-gram rows; pos[b] [1] uint32 the cache row of
         session b's first token, shift[b] [1] uint32 how far its rotary position is below the row (`Cache.shift`:
@@ -247,6 +293,7 @@ class Stepper:
         x = self.model.w.tok_embd.rows(ids)
         R = mx.contiguous(mx.broadcast_to(x[:, None, :], (N, c.hc, c.d)))
         li = ai = 0
+        nq = 2 * c.lin_k_heads * c.lin_dim + c.lin_v_heads * c.lin_dim
         tapped = []
         for i, L in enumerate(self.sw.layers):
             if i == c.ple_layer:
@@ -261,16 +308,25 @@ class Stepper:
                 if i - 1 in self.taps:
                     tapped.append(y)
                 proj = K.matvec(L["proj"], y)
+                if lw is not None:
+                    dqkv = (y @ lw[0][li]) @ lw[1][li]
+                    proj = mx.concatenate([proj[:, :nq] + dqkv, proj[:, nq:]], axis=-1)
                 outs = []
                 for b, span in enumerate(spans):
                     hist, S = lin[b][li]
                     o, S, hist = K.gdn(self._part(proj, span, B), hist, L["conv_w"], L["dt"], L["A"], L["ssm_norm"], S, c.lin_k_heads, c.lin_v_heads)
                     lin[b][li] = [hist, S]
                     outs.append(o)
+                x_out = self._join(outs)
+                R = K.out_combine(L["out"], x_out, R, lo, c.hc_rank)
+                if lw is not None:
+                    dout = (x_out @ lw[2][li]) @ lw[3][li]
+                    inj = lo[:, c.hc_rank : c.hc_rank + c.hc]
+                    R = R + (2.0 * mx.sigmoid(inj))[:, :, None] * dout[:, None, :]
                 li += 1
-                R = K.out_combine(L["out"], self._join(outs), R, lo, c.hc_rank)
             else:
-                R, new = self._attn(L, R, [a[ai] for a in att], pos, shift, pref_n, nts, sparse, bias=bb)
+                att_lw = None if lw is None else (lw[4][ai], lw[5][ai], lw[6][ai], lw[7][ai], lw[8][ai], lw[9][ai])
+                R, new = self._attn(L, R, [a[ai] for a in att], pos, shift, pref_n, nts, sparse, bias=bb, att_lw=att_lw)
                 for b in range(B):
                     att[b][ai] = new[b]
                 ai += 1
@@ -321,6 +377,7 @@ class Session:
         self.last_residual = None
         self.last_taps = None  # with `Stepper.taps`: the last verify's taps [NT, len(taps) * D]
         self.surgery = None  # a `surgery.Surgery`: what this session's decode steps do differently (forks take it along)
+        self.lora = None  # an optional `lora.RuntimeLora`: unmerged per-session adapter (forks take it along)
         self._pending = None
         self._ahead = None  # (position, tokens, future of their n-gram rows): fetched while the chunk before ran
         self._hinted = (-1, 0)  # (i, n): the n-gram rows of the n tokens to go in at cache.tokens[i] were just hinted
@@ -368,6 +425,7 @@ class Session:
             self.stepper.dflash.eval_state(self.dflash)
             s.dflash = DFlashState(self.dflash.ctx, self.dflash.n)
         s.surgery = self.surgery
+        s.lora = self.lora
         return s
 
     def compact_states(self) -> None:
@@ -489,7 +547,9 @@ class Session:
                           cache.mtp_n, list(cache.mtp_hs), cache.mtp_kidx_tail,
                           (self.dflash.ctx, self.dflash.n) if self.dflash is not None else None) if x16 else None
                 tap_at = {k + 1: None for k in self.stepper.taps} if self.dflash is not None else None
-                logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows, x16=x16, tap_at=tap_at)  # runs the chunk (with the MTP block, inside)
+                rb = self.surgery.router_mx(self.cfg) if (self.surgery is not None and self.surgery.apply_prefill and self.surgery.router is not None) else None
+                logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows, x16=x16, tap_at=tap_at,
+                               lora=self.lora, router_bias=rb)  # runs the chunk (with the MTP block, inside)
                 if tap_at is not None:
                     W = self.stepper.dflash.W
                     skip = max(0, len(ch) - W)
@@ -516,7 +576,8 @@ class Session:
                         self.dflash.buf_n = 0
                     self.stepper.x16_overflows += 1
                     tap_at = {k + 1: None for k in self.stepper.taps} if self.dflash is not None else None
-                    logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows, tap_at=tap_at)
+                    logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows, tap_at=tap_at,
+                                   lora=self.lora, router_bias=rb)
                     if tap_at is not None:
                         W = self.stepper.dflash.W
                         skip = max(0, len(ch) - W)
@@ -669,6 +730,9 @@ def verify_many(sessions: list[Session], tokens: list[list[int]], choose: list |
     evaluation as the pass (one wait for the GPU, not two), and (logits, picks as a list of ints, sessions' rows
     one after another) is returned."""
     stepper = sessions[0].stepper
+    tags = [None if (s.lora is None or s.lora.packed is None) else s.lora.tag for s in sessions]
+    if len(set(tags)) > 1:
+        raise ValueError(f"verify_many requires all sessions in a batch to share one RuntimeLora adapter, got tags {tags}")
     for s, toks in zip(sessions, tokens):  # before any takes its buffers out: one that shares another's copies its rows from them
         s.model.own(s.cache, s.cache.pos + len(toks))
     if len(sessions) > 1:  # every session's n-gram rows asked for before any is read: their pages come in together
@@ -702,9 +766,18 @@ def verify_many(sessions: list[Session], tokens: list[list[int]], choose: list |
     ids = mx.array([t for toks in s_tokens for t in toks], dtype=mx.uint32)
     shift = [s._shift(s.cache.pos) for s in s_sessions]
     pref_n = [stepper._zero_u32 if s.cache.prefix_n == 0 else mx.array([s.cache.prefix_n], dtype=mx.uint32) for s in s_sessions]
-    if any(s.surgery is not None for s in s_sessions):
+    lora0 = s_sessions[0].lora
+    lw = None if (lora0 is None or lora0.packed is None) else lora0.packed
+    lrank = 0 if lw is None else lora0.rank
+    has_surgery = any(s.surgery is not None for s in s_sessions)
+    if has_surgery:
         extra = surgery_.rows_of([s.surgery for s in s_sessions], nts, stepper.cfg, [st[2][0][2].shape[0] + st[2][0][4].shape[0] for st in states])
-        logits, R, new, F = stepper.fn(nts, tuple(sparse), True)(ids, Stepper._join(es), pos, shift, pref_n, states, *extra)
+        if lrank:
+            logits, R, new, F = stepper.fn(nts, tuple(sparse), True, lrank)(ids, Stepper._join(es), pos, shift, pref_n, states, *extra, lw)
+        else:
+            logits, R, new, F = stepper.fn(nts, tuple(sparse), True)(ids, Stepper._join(es), pos, shift, pref_n, states, *extra)
+    elif lrank:
+        logits, R, new, F = stepper.fn(nts, tuple(sparse), False, lrank)(ids, Stepper._join(es), pos, shift, pref_n, states, lw)
     else:
         logits, R, new, F = stepper.fn(nts, tuple(sparse))(ids, Stepper._join(es), pos, shift, pref_n, states)
     del states  # the old buffers must have no other owner, or their updates copy instead of writing in place

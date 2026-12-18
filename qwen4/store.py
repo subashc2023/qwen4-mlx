@@ -32,6 +32,10 @@ from typing import NamedTuple
 import mlx.core as mx
 import numpy as np
 
+from . import init_mlx
+
+init_mlx()
+
 from . import kernels_step as K
 from .model import AttnState, LinState, empty
 
@@ -178,6 +182,9 @@ def save(session, path, meta: dict | None = None, logits: mx.array | None = None
     }
     if getattr(session, "dflash", None) is not None:
         info_d["dflash"] = session.stepper.dflash.fingerprint
+    sess_lora = getattr(session, "lora", None)
+    if sess_lora is not None and getattr(sess_lora, "tag", None) is not None:
+        info_d["runtime_lora"] = sess_lora.tag
     header["__metadata__"] = {"format": FORMAT, "version": str(VERSION), "info": json.dumps(info_d)}
     head = json.dumps(header, separators=(",", ":")).encode()
     head += b" " * (-len(head) % 8)
@@ -229,7 +236,7 @@ def peek(path) -> tuple[dict, list[int]]:
     return info, info.get("tokens")
 
 
-def check(stepper, info: dict) -> None:
+def check(stepper, info: dict, lora=None, any_runtime_lora: bool = False) -> None:
     """Raise ValueError unless a session of this info can be loaded into this model and step form."""
     model = stepper.model
     if info["model"] != fingerprint(model):
@@ -245,9 +252,13 @@ def check(stepper, info: dict) -> None:
         raise ValueError("saved with" + ("" if info["mtp"] else "out") + " the MTP block")
     if df is not None and info.get("dflash") != df.fingerprint:
         raise ValueError("saved without matching DFlash2 state")
+    if not any_runtime_lora:
+        want_tag = None if lora is None else (lora if isinstance(lora, str) else getattr(lora, "tag", None))
+        if info.get("runtime_lora") != want_tag:
+            raise ValueError(f"saved with runtime_lora={info.get('runtime_lora')!r}, expected {want_tag!r}")
 
 
-def load(stepper, path) -> Loaded:
+def load(stepper, path, lora=None) -> Loaded:
     """Read a session saved by `save` into a new `step.Session` of `stepper`."""
     from .step import Session
 
@@ -255,7 +266,7 @@ def load(stepper, path) -> Loaded:
     c = model.cfg
     with open(path, "rb") as f:
         entries, info, base = read_header(f)
-        check(stepper, info)
+        check(stepper, info, lora=lora)
         size, pending = os.fstat(f.fileno()).st_size, []
 
         def read(name, rows=0):
@@ -328,6 +339,7 @@ def load(stepper, path) -> Loaded:
             return out
 
         sess = Session(stepper)
+        sess.lora = lora if not isinstance(lora, str) else None
         cache = sess.cache
         cache.pos, cache.cap, cache.mtp_n = info["pos"], info["cap"], info["mtp_n"]
         cache.tokens = list(info["tokens"])

@@ -29,6 +29,10 @@ import math
 import mlx.core as mx
 import numpy as np
 
+from . import init_mlx
+
+init_mlx()
+
 from . import kernels_step as K
 from . import model as M
 from .lora import TARGETS, target_rows
@@ -354,10 +358,12 @@ class Forward:
                 R = m.hc_combine(R, y, inj)
                 y, inj = m.hc_mix(R, L["hc_ffn"])
                 if fill_pick:
-                    m.moe(L, y, tap=lambda p, idx: picks.append(idx), diff=True)
+                    out_moe = m.moe(L, y, tap=lambda p, idx: picks.append(idx), diff=True)
                     mx.eval(picks[i])
-                pick_i = picks[i] if picks is not None else None
-                R = m.hc_combine(R, m.moe(L, y, pick=pick_i, diff=True), inj)
+                    R = m.hc_combine(R, out_moe, inj)
+                else:
+                    pick_i = picks[i] if picks is not None else None
+                    R = m.hc_combine(R, m.moe(L, y, pick=pick_i, diff=True), inj)
                 continue
             pick = picks[i] if picks is not None else None
             sel = sels[i] if sels is not None else None

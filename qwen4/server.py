@@ -91,6 +91,7 @@ import gc
 import hashlib
 import hmac
 import json
+import math
 import os
 import queue
 import re
@@ -109,10 +110,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import NamedTuple
 
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import mlx.core as mx
 import numpy as np
+
+from . import init_mlx
+
+init_mlx()
 
 from .tokenizer import TOOL_CALL_O, ChatEncoder, Qwen4Tokenizer, ResponseParser, _reasoning_text, _reorder_tool_results, normalize_effort, tool_params
 
@@ -294,6 +299,10 @@ class Job:
         self.before = ("", "")  # the reasoning and content the prompt holds after it
         self.surgery = None  # a `surgery.Surgery` for this request's decode steps
         self.mark: str | None = None  # what names that surgery: sessions that decoded under it are kept under this mark
+        self.adapter_name: str | None = None  # runtime LoRA adapter name (None: base model)
+        self.adapter_tag: str | None = None  # strict KV/DFlash2 isolation key for runtime LoRA (None: base model)
+        self.lora = None  # optional materialized `lora.RuntimeLora`
+        self.response_model: str = ""  # echoed in OpenAI/Anthropic responses (`model_id` or `model_id:adapter`)
         self.endpoint = "openai"  # "openai" | "anthropic"
         self.had_cache_control = False
         self.thinking_budget: int | None = None
@@ -306,12 +315,33 @@ class Job:
         self.cancel = threading.Event()
 
 
+class _Ctl:
+    """Host admin RPC dispatched from HTTP threads onto the Engine main thread (single-thread MLX safety)."""
+
+    def __init__(self, op: str, payload: dict):
+        self.op = op
+        self.payload = payload
+        self.done = threading.Event()
+        self._lock = threading.Lock()
+        self._claimed = False
+        self.result = None
+        self.error: tuple[int, str] | None = None
+
+    def try_claim(self) -> bool:
+        with self._lock:
+            if self._claimed:
+                return False
+            self._claimed = True
+            return True
+
+
 class Kept:
-    def __init__(self, kind, tokens, session, logits, nbytes, mark=None):
+    def __init__(self, kind, tokens, session, logits, nbytes, mark=None, adapter_tag=None):
         self.kind, self.tokens, self.session, self.logits, self.nbytes = kind, tokens, session, logits, nbytes
         self.mark = mark  # the surgery its turns were written under (None: the model as it is); only such a request starts from it
+        self.adapter_tag = adapter_tag  # strict runtime LoRA tag (None: base); LoRA alters prefill so never shared across adapters
         self.np = np.asarray(tokens, dtype=np.int32)
-        self.key = (mark, tuple(tokens))  # its key on a shelf, built once (a tuple does not keep its hash: 0.2 ms at 150k tokens)
+        self.key = (adapter_tag, mark, tuple(tokens))  # its key on a shelf, built once (a tuple does not keep its hash: 0.2 ms at 150k tokens)
         self.own = max(0, nbytes - session.attn_nbytes())  # without the attention buffers, which kept sessions may share
         self.suffix_attn = session.suffix_attn_nbytes() if hasattr(session, "suffix_attn_nbytes") else (nbytes - self.own)
         self.under: list[Kept] = []  # the other kept sessions a request extending this one could start from instead
@@ -319,8 +349,8 @@ class Kept:
     def extends(self, o: "Kept") -> bool:
         """Whether `o` is a shorter kept session that a request extending this one could start from."""
         n = len(o.np)
-        return (0 < n < len(self.np) and o.mark in (None, self.mark) and o.session.n_tokens == n
-                and o.np[-1] == self.np[n - 1] and np.array_equal(o.np, self.np[:n]))
+        return (0 < n < len(self.np) and o.adapter_tag == self.adapter_tag and o.mark in (None, self.mark)
+                and o.session.n_tokens == n and o.np[-1] == self.np[n - 1] and np.array_equal(o.np, self.np[:n]))
 
 
 def prefix(a: np.ndarray, b: np.ndarray) -> bool:
@@ -374,30 +404,31 @@ class Shelf:
         """Tokens to read to have `e` again without it: past the longest other kept session it extends."""
         return len(e.np) - max((len(u.np) for u in e.under), default=0)
 
-    def best(self, tokens, mark=None) -> Kept | None:
-        """The longest kept session whose tokens are a prefix of `tokens`: of those written by the model as it is, or
-        under the surgery `mark` names."""
+    def best(self, tokens, mark=None, adapter_tag=None) -> Kept | None:
+        """The longest kept session whose tokens are a prefix of `tokens`: matching `adapter_tag` strictly, and
+        written by the model as it is or under the surgery `mark` names."""
         t = tokens if isinstance(tokens, np.ndarray) else np.asarray(tokens, dtype=np.int32)
         best = None
         for e in self.items.values():
-            if e.mark in (None, mark) and (best is None or len(e.np) > len(best.np)) and prefix(e.np, t):
+            if e.adapter_tag == adapter_tag and e.mark in (None, mark) and (best is None or len(e.np) > len(best.np)) and prefix(e.np, t):
                 best = e
         if best is not None:
             self.items[best.key] = self.items.pop(best.key)  # to the end: the most recently used
         return best
 
-    def longest(self, tokens: np.ndarray, mark=None) -> int:
+    def longest(self, tokens: np.ndarray, mark=None, adapter_tag=None) -> int:
         """The length of the longest kept whole prefix of `tokens` (as `best`, without counting as a use)."""
-        return max((len(e.np) for e in self.items.values() if e.mark in (None, mark) and prefix(e.np, tokens)), default=0)
+        return max((len(e.np) for e in self.items.values()
+                    if e.adapter_tag == adapter_tag and e.mark in (None, mark) and prefix(e.np, tokens)), default=0)
 
-    def shared(self, tokens: np.ndarray) -> int:
-        """The most tokens `tokens` begins with alike with any kept session."""
-        return max((common(e.np, tokens) for e in self.items.values()), default=0)
+    def shared(self, tokens: np.ndarray, adapter_tag=None) -> int:
+        """The most tokens `tokens` begins with alike with any kept session of the same `adapter_tag`."""
+        return max((common(e.np, tokens) for e in self.items.values() if e.adapter_tag == adapter_tag), default=0)
 
-    def put(self, kind, tokens, session, logits, mark=None) -> None:
+    def put(self, kind, tokens, session, logits, mark=None, adapter_tag=None) -> None:
         if hasattr(session, "compact_states"):
             session.compact_states()
-        new = Kept(kind, list(tokens), session, logits, session.nbytes(), mark)
+        new = Kept(kind, list(tokens), session, logits, session.nbytes(), mark, adapter_tag)
         if new.key in self.items:
             self._remove(new.key)
         for o in self.items.values():
@@ -410,6 +441,13 @@ class Shelf:
         # dropped, every turn of it would be read again from its start, minutes each); the memory limit still holds
         while len(self.items) > 1 and (len(self.items) > self.max_entries or self.nbytes() > self.max_bytes):
             self.evict_one(keep=new)
+
+    def purge_adapter(self, adapter_tag: str) -> int:
+        """Remove all kept sessions tagged with `adapter_tag` (on adapter unload/replace); returns count removed."""
+        keys = [k for k, e in self.items.items() if e.adapter_tag == adapter_tag]
+        for k in keys:
+            self._remove(k)
+        return len(keys)
 
     def _remove(self, key) -> Kept:
         e = self.items.pop(key)
@@ -433,15 +471,18 @@ def memory() -> dict:
     return {"active": mx.get_active_memory(), "cache": mx.get_cache_memory(), "peak": mx.get_peak_memory()}
 
 
-def _key(tokens) -> str:
-    return hashlib.sha256(np.asarray(tokens, dtype=np.int32).tobytes()).hexdigest()[:32]
+def _key(tokens, adapter_tag: str | None = None) -> str:
+    h = hashlib.sha256(np.asarray(tokens, dtype=np.int32).tobytes())
+    if adapter_tag is not None:
+        h.update(b"\x00lora:" + adapter_tag.encode("ascii"))
+    return h.hexdigest()[:32]
 
 
 class DiskCache:
     """Kept sessions on disk (`store.save`), found again by their tokens after an unload or a restart.
 
     Only files this class wrote are indexed, and so only those are ever evicted: named by the hash of their
-    tokens and marked in their header. Files of another model or cache form are left alone.
+    tokens (plus runtime adapter tag when adapted) and marked in their header. Files of another model or cache form are left alone.
     """
 
     SUFFIX = ".qwen4"
@@ -454,7 +495,7 @@ class DiskCache:
         self.store, self.stepper = store, stepper
         self.root, self.max_bytes, self.min_tokens, self.log = Path(root), max_bytes, min_tokens, log
         self.root.mkdir(parents=True, exist_ok=True)
-        self.items: dict[str, list] = {}  # key -> [tokens (int32), bytes, last used]
+        self.items: dict[str, list] = {}  # key -> [tokens (int32), bytes, last used, adapter_tag]
         self.reads = self.writes = self.evictions = 0
         skipped = 0
         for p in self.root.glob("*" + self.SUFFIX + ".tmp*"):  # a write that was cut short
@@ -463,13 +504,14 @@ class DiskCache:
             key = p.name[: -len(self.SUFFIX)]
             try:
                 info, tokens = store.peek(p)
-                store.check(stepper, info)
+                store.check(stepper, info, any_runtime_lora=True)
             except (OSError, ValueError, KeyError):
                 skipped += 1
                 continue
             t = np.asarray(tokens, dtype=np.int32)
-            if info["meta"].get("server") == self.MARK and _key(t) == key:
-                self.items[key] = [t, p.stat().st_size, p.stat().st_mtime]
+            tag = info.get("runtime_lora")
+            if info["meta"].get("server") == self.MARK and _key(t, tag) == key:
+                self.items[key] = [t, p.stat().st_size, p.stat().st_mtime, tag]
         self.log(f"cache dir {self.root}: {len(self.items)} sessions, {self.nbytes / 1e9:.2f} GB"
                  + (f" ({skipped} files not usable with this model and cache form, left alone)" if skipped else ""))
 
@@ -480,37 +522,42 @@ class DiskCache:
     def path(self, key: str) -> Path:
         return self.root / (key + self.SUFFIX)
 
-    def best(self, tokens: np.ndarray, more_than: int = 0) -> str | None:
-        """Key of the longest stored whole prefix of `tokens`, if it beats what is in memory (`more_than` tokens) by
-        enough to pay for reading the file (about 100 tokens of reading per GB, and 32 at least)."""
+    def best(self, tokens: np.ndarray, more_than: int = 0, adapter_tag: str | None = None) -> str | None:
+        """Key of the longest stored whole prefix of `tokens` for `adapter_tag`, if it beats what is in memory
+        (`more_than` tokens) by enough to pay for reading the file (about 100 tokens of reading per GB, and 32 at least)."""
         best, n_best = None, more_than
-        for k, (t, size, _) in self.items.items():
+        for k, (t, size, _, tag) in self.items.items():
+            if tag != adapter_tag:
+                continue
             n = len(t)
             if n <= len(tokens) and n > n_best and n - more_than >= max(32, size // 10_000_000) and np.array_equal(t, tokens[:n]):
                 best, n_best = k, n
         return best
 
-    def wants(self, tokens, nbytes: int) -> bool:
-        """Whether a session of these tokens is worth a file: long enough, and `min_tokens` past the nearest stored prefix."""
+    def wants(self, tokens, nbytes: int, adapter_tag: str | None = None) -> bool:
+        """Whether a session of these tokens (and `adapter_tag`) is worth a file: long enough, and `min_tokens` past the nearest stored prefix."""
         t = np.asarray(tokens, dtype=np.int32)
-        if len(t) < self.min_tokens or nbytes > self.max_bytes or _key(t) in self.items:
+        if len(t) < self.min_tokens or nbytes > self.max_bytes or _key(t, adapter_tag) in self.items:
             return False
-        near = max((len(x) for x, _, _ in self.items.values() if len(x) <= len(t) and np.array_equal(x, t[: len(x)])), default=0)
+        near = max((len(x) for x, _, _, tag in self.items.values()
+                    if tag == adapter_tag and len(x) <= len(t) and np.array_equal(x, t[: len(x)])), default=0)
         return len(t) - near >= self.min_tokens
 
     def put(self, session, logits) -> bool:
         t = np.asarray(session.cache.tokens, dtype=np.int32)
+        sess_lora = getattr(session, "lora", None)
+        tag = None if sess_lora is None else getattr(sess_lora, "tag", None)
         size = session.nbytes()
         if shutil.disk_usage(self.root).free < size + self.RESERVE:
             self.log(f"cache dir: not writing a {size / 1e9:.1f} GB session, the volume is nearly full")
             return False
-        k = _key(t)
+        k = _key(t, tag)
         try:
             done = self.store.save(session, self.path(k), meta={"server": self.MARK}, logits=logits)
         except OSError as e:
             self.log(f"cache dir: could not write a session: {e}")
             return False
-        self.items[k] = [t, done["bytes"], time.time()]
+        self.items[k] = [t, done["bytes"], time.time(), tag]
         self.writes += 1
         while self.nbytes > self.max_bytes and len(self.items) > 1:
             self._drop(min((x for x in self.items if x != k), key=lambda x: self.items[x][2]))
@@ -526,10 +573,10 @@ class DiskCache:
         except OSError:
             pass
 
-    def load(self, key: str):
+    def load(self, key: str, lora=None):
         """The stored session as `store.Loaded`, or None if the file has gone bad (it is then forgotten)."""
         try:
-            got = self.store.load(self.stepper, self.path(key))
+            got = self.store.load(self.stepper, self.path(key), lora=lora)
         except (OSError, ValueError, KeyError) as e:
             self.log(f"cache dir: dropping {key}: {e}")
             self._drop(key)
@@ -874,10 +921,13 @@ class Engine:
     def __init__(self, stepper, tok: Qwen4Tokenizer, inbox: queue.Queue, cache_entries: int = 16, cache_gb: float = 8.0, log=print,
                  n_draft: int = 1, parallel: int = 4, memory_gb: float | None = None, guest_parallel: int | None = None, guest_cache_gb: float = 8.0, pool_parallel: int | None = None,
                  cache_dir=None, cache_dir_gb: float = 64.0, cache_dir_min_tokens: int = 2048, cache_dir_on_unload: bool = False, mmproj=None,
-                 pool_cache_gb: float | None = None, metrics=None):
+                 pool_cache_gb: float | None = None, metrics=None, loras=None, ctl: queue.Queue | None = None, model_id: str = "qwen4-35b-a3b"):
         from . import step
 
         self.metrics = metrics
+        self.loras = loras
+        self.ctl = ctl
+        self.model_id = model_id
         self.unload = threading.Event()  # set (POST /unload) to drop the model as soon as nothing is in flight or waiting
         self.mmproj, self.vision = mmproj, None  # the vision encoder: loaded at the first image
         self.rows: OrderedDict[bytes, mx.array] = OrderedDict()  # encoded images by digest, least recently used first out
@@ -990,13 +1040,16 @@ class Engine:
         trimmed = False
         self.asked = False
         while not self.stopping.is_set():
+            self._drain_ctl()
             self._collect(block=not self.streams and not self.waiting)
+            self._drain_ctl()
             self.waiting = [j for j in self.waiting if not j.cancel.is_set()]
             if self.streams or self.waiting:
                 busy, trimmed = time.perf_counter(), False
             elif idle_exit is not None and (time.perf_counter() - busy >= idle_exit or self.unload.is_set()):
                 self.asked = self.unload.is_set()
                 self.unload.clear()
+                self._drain_ctl()
                 self._publish_health()
                 return True
             elif idle_trim is not None and not trimmed and time.perf_counter() - busy >= idle_trim:
@@ -1050,12 +1103,12 @@ class Engine:
         items = list(self.shelf.items.values())
         prompts = [o for o in items if o.kind == "prompt"]
         ends = [e for e in items if e.mark is None and e.session.n_tokens == len(e.tokens)
-                and not any(len(o.np) > len(e.np) and prefix(e.np, o.np) for o in prompts)]
+                and not any(o.adapter_tag == e.adapter_tag and len(o.np) > len(e.np) and prefix(e.np, o.np) for o in prompts)]
         written = nbytes = 0
         for e in ends:
             if abort is not None and abort():
                 break
-            if self.disk.wants(e.tokens, e.nbytes) and self.disk.put(e.session, e.logits):
+            if self.disk.wants(e.tokens, e.nbytes, adapter_tag=e.adapter_tag) and self.disk.put(e.session, e.logits):
                 written, nbytes = written + 1, nbytes + e.nbytes
         return written, nbytes
 
@@ -1080,9 +1133,63 @@ class Engine:
         self.rows.clear()
         self.vision = self.disk = self.stepper = None
 
+    def _purge_adapter_shelves(self, adapter_tag: str | None) -> int:
+        if not adapter_tag:
+            return 0
+        return (self.shelf.purge_adapter(adapter_tag)
+                + self.guest_shelf.purge_adapter(adapter_tag)
+                + self.pool_shelf.purge_adapter(adapter_tag))
+
+    def _drain_ctl(self) -> None:
+        if self.ctl is None or self.loras is None:
+            return
+        from .lora import RuntimeLora
+
+        for stale_tag in self.loras.pop_purge_tags():
+            self._purge_adapter_shelves(stale_tag)
+        while True:
+            try:
+                ctl = self.ctl.get_nowait()
+            except queue.Empty:
+                return
+            if not ctl.try_claim():
+                continue
+            try:
+                if ctl.op == "lora_load":
+                    spec = ctl.payload["spec"]
+                    lora_obj = ctl.payload["lora"]
+                    replace = bool(ctl.payload.get("replace", False))
+                    if not replace and self.loras.has(spec.name):
+                        ctl.error = (409, f"adapter {spec.name!r} is already loaded (pass replace=true to replace)")
+                    else:
+                        rt = RuntimeLora.from_lora(lora_obj, self.stepper.cfg, name=spec.name)
+                        old, still_used = self.loras.install(spec, runtime=rt, replace=replace)
+                        if old is not None and old.tag and not still_used:
+                            self._purge_adapter_shelves(old.tag)
+                        ctl.result = self.loras.info_of(spec.name, self.model_id)
+                elif ctl.op == "lora_delete":
+                    name = ctl.payload["name"]
+                    old, still_used = self.loras.remove(name)
+                    if old is None:
+                        ctl.error = (404, f"no such adapter: {name!r}")
+                    else:
+                        purged = 0 if (still_used or not old.tag) else self._purge_adapter_shelves(old.tag)
+                        ctl.result = {"deleted": name, "tag": old.tag, "purged_sessions": purged}
+                else:
+                    ctl.error = (400, f"unknown control op: {ctl.op}")
+            except FileExistsError as e:
+                ctl.error = (409, str(e))
+            except (ValueError, OSError, KeyError, TypeError) as e:
+                ctl.error = (400, str(e))
+            except Exception as e:  # noqa: BLE001
+                self.log("".join(traceback.format_exception(e)).rstrip())
+                ctl.error = (500, f"{type(e).__name__}: {e}")
+            finally:
+                ctl.done.set()
+
     def _collect(self, block: bool) -> None:
         try:
-            self.waiting.append(self.inbox.get(timeout=0.5) if block else self.inbox.get_nowait())
+            self.waiting.append(self.inbox.get(timeout=0.05) if block else self.inbox.get_nowait())
             while True:
                 self.waiting.append(self.inbox.get_nowait())
         except queue.Empty:
@@ -1125,11 +1232,11 @@ class Engine:
             return False
         best, at = None, 0
         for st in self.streams:
-            if st.lane is None and st.job.guest == job.guest and st.job.use_cache:
+            if st.lane is None and st.job.guest == job.guest and st.job.adapter_tag == job.adapter_tag and st.job.use_cache:
                 p = common(job.np, st.job.np)
                 if p > st.at and p > at:
                     best, at = st, p
-        if best is None or at - self._shelf(job).longest(job.np, job.mark) < self.HEAD_MIN:
+        if best is None or at - self._shelf(job).longest(job.np, job.mark, job.adapter_tag) < self.HEAD_MIN:
             return False
         if at < len(best.job.tokens) and at not in best.cuts:
             best.cuts.append(at)
@@ -1171,17 +1278,34 @@ class Engine:
     # --- a request's prompt ------------------------------------------------------------------
 
     def _begin(self, job: Job) -> None:
+        if job.adapter_name is not None:
+            rt = self.loras.get(job.adapter_name) if self.loras is not None else job.lora
+            if rt is None and self.loras is not None and self.loras.has(job.adapter_name):
+                try:
+                    rt = self.loras.materialize_one(job.adapter_name, self.stepper.cfg)
+                    for stale_tag in self.loras.pop_purge_tags():
+                        self._purge_adapter_shelves(stale_tag)
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    job.out.put(("error", 400, f"adapter {job.adapter_name!r} could not be loaded: {e}"))
+                    self.served += 1
+                    return
+            if rt is None:
+                job.out.put(("error", 404, f"adapter {job.adapter_name!r} is no longer loaded"))
+                self.served += 1
+                return
+            job.lora = rt
+            job.adapter_tag = rt.tag
         shelf = self._shelf(job)
-        kept = shelf.best(job.np, job.mark) if job.use_cache else None
+        kept = shelf.best(job.np, job.mark, job.adapter_tag) if job.use_cache else None
         from_disk = False
         if job.use_cache and self.disk is not None and not job.guest:
-            key = self.disk.best(job.np, len(kept.tokens) if kept is not None else 0)
-            got = self.disk.load(key) if key is not None else None
+            key = self.disk.best(job.np, len(kept.tokens) if kept is not None else 0, adapter_tag=job.adapter_tag)
+            got = self.disk.load(key, lora=job.lora) if key is not None else None
             if got is not None:
-                shelf.put("prompt", got.tokens, got.session, got.logits)
-                kept = shelf.best(job.np, job.mark)
+                shelf.put("prompt", got.tokens, got.session, got.logits, adapter_tag=job.adapter_tag)
+                kept = shelf.best(job.np, job.mark, job.adapter_tag)
                 if kept is None or len(kept.tokens) < len(got.tokens):  # too large to keep on the shelf: this request takes it
-                    kept = Kept("prompt", got.tokens, got.session, got.logits, 0)
+                    kept = Kept("prompt", got.tokens, got.session, got.logits, 0, adapter_tag=job.adapter_tag)
                 from_disk = True
         if kept is not None and len(kept.tokens) == len(job.tokens):
             st = Stream(job, kept.session.fork(), len(kept.tokens), kept.kind, [], kept.logits)
@@ -1194,7 +1318,9 @@ class Engine:
             # session and subagent with the same ~8k tokens): keep the session after every message but the last
             cuts = [job.head] if job.use_cache and job.head - cached >= self.HEAD_MIN and job.head < len(job.tokens) else []
             if job.use_cache:  # and where it parts from another prompt that begins alike: the next such prompt starts there
-                p = max([shelf.shared(job.np)] + [common(job.np, o.job.np) for o in self.streams if o.job.guest == job.guest])
+                p = max([shelf.shared(job.np, job.adapter_tag)]
+                        + [common(job.np, o.job.np) for o in self.streams
+                           if o.job.guest == job.guest and o.job.adapter_tag == job.adapter_tag])
                 if p - cached >= self.HEAD_MIN and p < len(job.tokens) and p not in cuts:
                     cuts.append(p)
             st = Stream(job, sess, cached, how, cuts, None)
@@ -1202,6 +1328,7 @@ class Engine:
             st.how = "disk"
         st.mark = kept.mark if kept is not None and st.cached else None
         st.sess.surgery = job.surgery  # a fork has its source's
+        st.sess.lora = job.lora
         self.streams.append(st)
         if st.at == len(job.tokens):
             self._guard(st, self._start, st)
@@ -1226,7 +1353,7 @@ class Engine:
         st.logits = st.sess.prefill(job.tokens[st.at : end], ahead=job.tokens[end:nxt] or None, images=images)  # the next chunk's n-gram rows read meanwhile
         st.at = end
         if end in st.cuts:
-            self._shelf(job).put("head", job.tokens[:end], st.sess.snapshot(apart=True), st.logits, st.mark)  # its own rows: many conversations start from it
+            self._shelf(job).put("head", job.tokens[:end], st.sess.snapshot(apart=True), st.logits, st.mark, job.adapter_tag)  # its own rows: many conversations start from it
         if end == len(job.tokens):
             self._start(st)
 
@@ -1239,8 +1366,8 @@ class Engine:
     def _start(self, st: Stream) -> None:
         job = st.job
         if job.use_cache:
-            self._shelf(job).put("prompt", job.tokens, st.sess.snapshot(), st.logits, st.mark)
-            if st.mark is None and self.disk is not None and not self.disk_on_unload and not job.guest and self.disk.wants(job.tokens, st.sess.nbytes()):
+            self._shelf(job).put("prompt", job.tokens, st.sess.snapshot(), st.logits, st.mark, job.adapter_tag)
+            if st.mark is None and self.disk is not None and not self.disk_on_unload and not job.guest and self.disk.wants(job.tokens, st.sess.nbytes(), adapter_tag=job.adapter_tag):
                 self.disk.put(st.sess, st.logits)
         st.t_prompt = time.perf_counter()
         job.out.put(("start", {"prompt_tokens": len(job.tokens), "cached_tokens": st.cached, "head": job.head}))
@@ -1279,30 +1406,34 @@ class Engine:
                 if st.parser.state == "reasoning" and st.job.thinking_budget is not None:
                     cap = min(cap, max(0, st.job.thinking_budget - st.reasoning_n - 1))
                 st.lane.n_draft = cap
-        use_draft = len(live) <= self.DRAFT_LANES
-        extra_stops = []
-        if any(st.needs_think_stop for st in live):
-            extra_stops.append(self.tok.think_c)
-        if any(st.job.no_parallel_tools and not st.parser.tool_calls for st in live):
-            extra_stops.append(self.tok.tool_c)
-        stop_ids = (*self.tok.stop_ids, *extra_stops) if extra_stops else self.tok.stop_ids
-        try:
-            got = self.step.advance([st.lane for st in live], stop_ids, draft=use_draft)
-        except Exception as e:  # noqa: BLE001  (the sessions of a failed pass are not usable)
-            self.log("".join(traceback.format_exception(e)).rstrip())
-            for st in live:
-                st.job.out.put(("error", 500, f"{type(e).__name__}: {e}"))
-                self._drop(st)
-            return
-        for st, toks in zip(live, got):
-            st.rounds += 1
-            st.lanes_seen += len(live)
-            st.row = len(toks) - 1
-            rows = st.choose.rows(len(toks)) or [None] * len(toks)
-            n_toks = len(toks)
-            for idx, (t, row) in enumerate(zip(toks, rows)):
-                if self._emit(st, t, row, rem=n_toks - 1 - idx):
-                    break
+        groups: dict[str | None, list[Stream]] = {}
+        for st in live:
+            groups.setdefault(st.job.adapter_tag, []).append(st)
+        for grp in groups.values():
+            use_draft = len(grp) <= self.DRAFT_LANES
+            extra_stops = []
+            if any(st.needs_think_stop for st in grp):
+                extra_stops.append(self.tok.think_c)
+            if any(st.job.no_parallel_tools and not st.parser.tool_calls for st in grp):
+                extra_stops.append(self.tok.tool_c)
+            stop_ids = (*self.tok.stop_ids, *extra_stops) if extra_stops else self.tok.stop_ids
+            try:
+                got = self.step.advance([st.lane for st in grp], stop_ids, draft=use_draft)
+            except Exception as e:  # noqa: BLE001  (the sessions of a failed pass are not usable)
+                self.log("".join(traceback.format_exception(e)).rstrip())
+                for st in grp:
+                    st.job.out.put(("error", 500, f"{type(e).__name__}: {e}"))
+                    self._drop(st)
+                continue
+            for st, toks in zip(grp, got):
+                st.rounds += 1
+                st.lanes_seen += len(grp)
+                st.row = len(toks) - 1
+                rows = st.choose.rows(len(toks)) or [None] * len(toks)
+                n_toks = len(toks)
+                for idx, (t, row) in enumerate(zip(toks, rows)):
+                    if self._emit(st, t, row, rem=n_toks - 1 - idx):
+                        break
 
     def _entry(self, t: int | None, row: tuple, top: int) -> dict:
         """A token as OpenAI's `logprobs.content` holds it, with the entropy of the distribution it was drawn from; without
@@ -1400,7 +1531,7 @@ class Engine:
         is the turn so far; at max_tokens the turn less its last token, which was chosen and never fed (or the turn)."""
         logits = st.choose.lg[st.row]
         mx.eval(logits)
-        self._shelf(st.job).put("partial", list(st.sess.cache.tokens), st.sess, logits, st.job.mark)
+        self._shelf(st.job).put("partial", list(st.sess.cache.tokens), st.sess, logits, st.job.mark, st.job.adapter_tag)
 
     def _keep_turn(self, job: Job, sess, parser: ResponseParser) -> None:
         """Keep the finished turn if a client sending it back would render exactly what the session holds."""
@@ -1413,7 +1544,7 @@ class Engine:
         if expect != held:
             return
         logits = sess.step([tok.im_end] + self.nl)[-1]
-        self._shelf(job).put("turn", held, sess, logits, job.mark)
+        self._shelf(job).put("turn", held, sess, logits, job.mark, job.adapter_tag)
 
 
 # --------------------------------------------------------------------------- HTTP
@@ -1915,7 +2046,7 @@ def _anthropic_to_openai(body: dict, default_effort: str | None) -> tuple[dict, 
         oa["parallel_tool_calls"] = False
     if body.get("stop_sequences") is not None:
         oa["stop"] = body["stop_sequences"]
-    for k in ("temperature", "top_p", "top_k", "seed", "cache_prompt"):
+    for k in ("temperature", "top_p", "top_k", "seed", "cache_prompt", "model", "lora"):
         if body.get(k) is not None:
             oa[k] = body[k]
     meta = {"had_cache_control": had_cc, "thinking_budget": thinking_budget}
@@ -1939,8 +2070,14 @@ def _anthropic_usage(prompt_tokens: int, cached_tokens: int, head: int, use_cach
 
 class App:
     def __init__(self, tok: Qwen4Tokenizer, model_id: str, max_tokens: int, effort: str | None, api_key: str | None, log,
-                 vision: bool = False, image_rows: int = 4096, image_min_rows: int = 8, voices=None):
+                 vision: bool = False, image_rows: int = 4096, image_min_rows: int = 8, voices=None, lora_dir=None,
+                 static_lora: bool = False):
+        from .lora import LoraRegistry
+
         self.voices = Path(voices) if voices else None  # where `surgery.voice` names a file
+        self.loras = LoraRegistry(root=lora_dir)
+        self.static_lora = static_lora
+        self.ctl: queue.Queue = queue.Queue()
         self._surgeries: OrderedDict[str, object] = OrderedDict()
         self._surgery_lock = threading.Lock()
         self._vocab = None
@@ -1954,6 +2091,65 @@ class App:
         self.state, self.memory = "loading", memory()  # what /health says while there is no engine
         self.inbox: queue.Queue = queue.Queue()  # outlives an engine: requests wait here while the model loads
         self.started = int(time.time())
+        self.lazy = False
+
+    def resolve_lora(self, body: dict) -> tuple[str | None, str | None, object | None, str]:
+        """Resolve per-request runtime adapter from `model: "<model_id>:<adapter>"` and/or `lora: "<adapter>"`."""
+        explicit = body.get("lora")
+        if explicit is not None and not isinstance(explicit, str):
+            raise BadRequest("`lora` must be a string adapter name")
+        model_str = body.get("model")
+        prefix_s = self.model_id + ":"
+        from_model = model_str[len(prefix_s) :] if (isinstance(model_str, str) and model_str.startswith(prefix_s)) else None
+        if explicit is not None and from_model is not None and explicit != from_model:
+            raise BadRequest(f"conflicting adapter selection: `model` selects {from_model!r} but `lora` selects {explicit!r}")
+        name = explicit if explicit is not None else from_model
+        if name is None:
+            return None, None, None, self.model_id
+        if not name:
+            raise BadRequest("adapter name cannot be empty")
+        spec = self.loras.get_spec(name)
+        if spec is None:
+            have = self.loras.names()
+            raise BadRequest(f"unknown adapter {name!r}" + (f"; available: {', '.join(have)}" if have else " (no runtime adapters loaded)"))
+        return name, spec.tag, self.loras.get(name), f"{self.model_id}:{name}"
+
+    def ctl_call(self, op: str, payload: dict, timeout: float = 30.0) -> tuple[int, dict]:
+        """Execute a host-only runtime LoRA admin op safely on the Engine thread (or directly while unloaded)."""
+        if self.static_lora and op == "lora_load":
+            raise BadRequest("cannot hot-load runtime LoRA adapters when server was started with static --lora", 409)
+        if self.engine is not None:
+            ctl = _Ctl(op, payload)
+            self.ctl.put(ctl)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if ctl.done.wait(timeout=0.1):
+                    if ctl.error is not None:
+                        raise BadRequest(ctl.error[1], ctl.error[0])
+                    return 200, ctl.result
+                if self.engine is None:
+                    if ctl.try_claim():
+                        break
+            else:
+                if not ctl.try_claim():
+                    raise BadRequest("timed out waiting for engine to complete adapter operation", 504)
+                raise BadRequest("timed out waiting for engine to complete adapter operation", 504)
+        # Unloaded / loading / spilling fallback: atomic metadata update (materialized & purged before Engine resumes)
+        if op == "lora_load":
+            spec = payload["spec"]
+            replace = bool(payload.get("replace", False))
+            try:
+                self.loras.install(spec, runtime=None, replace=replace)
+            except FileExistsError as e:
+                raise BadRequest(str(e), 409) from None
+            return 200, self.loras.info_of(spec.name, self.model_id)
+        if op == "lora_delete":
+            name = payload["name"]
+            old, _ = self.loras.remove(name, record_purge=True)
+            if old is None:
+                raise BadRequest(f"no such adapter: {name!r}", 404)
+            return 200, {"deleted": name, "tag": old.tag, "purged_sessions": 0}
+        raise BadRequest(f"unknown control op: {op}", 400)
 
     def vocab_index(self):
         """Lazily build and cache `json_fsm.VocabIndex` on first constrained JSON request."""
@@ -2232,6 +2428,7 @@ class App:
             if guest:
                 raise BadRequest("`surgery` is the host's")
             job.surgery, job.mark = self.surgery(body["surgery"])
+        job.adapter_name, job.adapter_tag, job.lora, job.response_model = self.resolve_lora(body)
         return job
 
     def anthropic_job(self, body, guest: bool = False) -> Job:
@@ -2320,8 +2517,37 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             return self._fail(401, "missing or wrong API key")
         if path in ("/v1/models", "/models"):
-            return self._send(200, {"object": "list", "data": [{"id": app.model_id, "object": "model", "created": app.started, "owned_by": "qwen4"}]})
+            models = [{"id": app.model_id, "object": "model", "created": app.started, "owned_by": "qwen4"}] + app.loras.model_entries(app.model_id)
+            return self._send(200, {"object": "list", "data": models})
+        if path in ("/v1/loras", "/loras"):
+            if self.server.guest:
+                return self._fail(403, "adapter management is host-only")
+            return self._send(200, {"object": "list", "data": app.loras.list_info(app.model_id)})
         self._fail(404, f"no such endpoint: GET {path}")
+
+    def do_DELETE(self):
+        path = urlsplit(self.path).path.rstrip("/")
+        app = self.app
+        if not self._authorized():
+            return self._fail(401, "missing or wrong API key")
+        for prefix_s in ("/v1/loras/", "/loras/"):
+            if path.startswith(prefix_s):
+                if self.server.guest:
+                    return self._fail(403, "adapter management is host-only")
+                name = unquote(path[len(prefix_s) :])
+                if not name or "/" in name:
+                    return self._fail(400, f"invalid adapter name: {name!r}")
+                try:
+                    from .lora import validate_adapter_name
+
+                    validate_adapter_name(name)
+                    status, res = app.ctl_call("lora_delete", {"name": name})
+                    return self._send(status, res)
+                except ValueError as e:
+                    return self._fail(400, str(e))
+                except BadRequest as e:
+                    return self._fail(e.status, str(e))
+        self._fail(404, f"no such endpoint: DELETE {path}")
 
     def _read_body(self) -> bytes:
         """Read POST body via Transfer-Encoding: chunked or Content-Length, enforcing MAX_BODY."""
@@ -2387,10 +2613,37 @@ class Handler(BaseHTTPRequestHandler):
         app = self.app
         is_anthropic = path in ("/v1/messages", "/messages")
         fail = self._fail_anthropic if is_anthropic else self._fail
-        if not is_anthropic and path not in ("/v1/chat/completions", "/chat/completions", "/unload"):
+        if not is_anthropic and path not in ("/v1/chat/completions", "/chat/completions", "/unload", "/v1/loras/load", "/loras/load"):
             return self._fail(404, f"no such endpoint: POST {path}")
         if not self._authorized():
             return fail(401, "missing or wrong API key")
+        if path in ("/v1/loras/load", "/loras/load"):
+            if self.server.guest:
+                return self._fail(403, "adapter management is host-only")
+            try:
+                raw = self._read_body()
+                body = json.loads(raw)
+                if not isinstance(body, dict):
+                    raise BadRequest("request body must be a JSON object")
+                name = body.get("name")
+                adapter_path = body.get("path")
+                if not isinstance(name, str) or not isinstance(adapter_path, str):
+                    raise BadRequest("`name` and `path` strings are required")
+                scale = body.get("scale", 1.0)
+                if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(float(scale)):
+                    raise BadRequest("`scale` must be a finite number")
+                replace = body.get("replace", False)
+                if not isinstance(replace, bool):
+                    raise BadRequest("`replace` must be true or false")
+                spec, lora_obj = app.loras.validate_spec(name, adapter_path, scale=float(scale))
+                status, res = app.ctl_call("lora_load", {"spec": spec, "lora": lora_obj, "replace": replace})
+                return self._send(status, res)
+            except BadRequest as e:
+                return self._fail(e.status, str(e))
+            except FileExistsError as e:
+                return self._fail(409, str(e))
+            except (ValueError, OSError, KeyError, TypeError) as e:
+                return self._fail(400, str(e))
         if path == "/unload":
             # drop the model now instead of after --idle-unload minutes (once what is in flight has finished)
             if self.server.guest or not app.lazy:
@@ -2428,7 +2681,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _respond(self, job: Job, stream: bool, with_usage: bool) -> None:
         app, reply = self.app, Reply(raw=job.resumable or job.state is not None)
-        base = {"id": job.id, "created": int(job.created), "model": app.model_id}
+        base = {"id": job.id, "created": int(job.created), "model": job.response_model or app.model_id}
         probs: list[dict] = []  # tokens' log-probabilities: streamed with the next piece of text, or all in the one reply
         pause = None
 
@@ -2559,7 +2812,7 @@ class Handler(BaseHTTPRequestHandler):
                                               job.use_cache, job.had_cache_control, 0)
                     sse("message_start", {"type": "message_start", "message": {
                         "id": job.id, "type": "message", "role": "assistant", "content": [],
-                        "model": app.model_id, "stop_reason": None, "stop_sequence": None, "usage": usage0,
+                        "model": job.response_model or app.model_id, "stop_reason": None, "stop_sequence": None, "usage": usage0,
                     }})
                     self.wfile.flush()
                 started = stream
@@ -2648,7 +2901,7 @@ class Handler(BaseHTTPRequestHandler):
                     flush_non_stream()
                     if not blocks:
                         blocks.append({"type": "text", "text": ""})
-                    self._send(200, {"id": job.id, "type": "message", "role": "assistant", "model": app.model_id,
+                    self._send(200, {"id": job.id, "type": "message", "role": "assistant", "model": job.response_model or app.model_id,
                                      "content": blocks, "stop_reason": stop_reason, "stop_sequence": stop_seq, "usage": usage})
                 drafts = f", {info['accepted']}/{info['drafted']} drafts kept" if info["drafted"] else ""
                 drafts += f", {info['batch']:.1f} lanes on average" if info["batch"] > 1.05 else ""
@@ -2705,9 +2958,13 @@ def serve(args) -> None:
         raise SystemExit("qwen4 serve: --cache-dir-on-unload needs --cache-dir and --idle-unload")
     stopping = threading.Event()
     tok = Qwen4Tokenizer()
+    lora_dir = getattr(args, "lora_dir", None)
     app = App(tok, args.model_id, args.max_tokens, args.effort, args.api_key, log, vision=bool(getattr(args, "mmproj", None)),
               image_rows=getattr(args, "image_rows", 4096), image_min_rows=getattr(args, "image_min_rows", 8),
-              voices=getattr(args, "voices", None))
+              voices=getattr(args, "voices", None), lora_dir=lora_dir, static_lora=bool(getattr(args, "lora", None)))
+    if lora_dir is not None:
+        specs = app.loras.register_dir(lora_dir, default_scale=getattr(args, "lora_scale", 1.0))
+        log(f"lora dir {lora_dir}: registered {len(specs)} runtime adapter(s): {', '.join(s.name for s in specs) or '(none)'}")
     app.state = "unloaded" if lazy else "loading"
     app.lazy = lazy
 
@@ -2758,13 +3015,15 @@ def serve(args) -> None:
                                   dflash=dflash_model, dflash_sure=getattr(args, "dflash_sure", 0.5))
                 stepper.set_draft_vocab(getattr(args, "draft_vocab", Stepper.DRAFT_VOCAB))
                 n_draft = args.draft if (args.mtp or dflash_model is not None) else 0
+                app.loras.materialize_all(model.cfg, log=log)
                 engine = Engine(stepper, tok, app.inbox, args.cache_entries, args.cache_gb, log, n_draft=n_draft,
                                 parallel=args.parallel, memory_gb=args.memory_gb, guest_parallel=args.guest_parallel if args.guest_port is not None else None,
                                 pool_parallel=args.pool_parallel if getattr(args, "pool_port", None) is not None else None,
                                 guest_cache_gb=args.guest_cache_gb, pool_cache_gb=getattr(args, "pool_cache_gb", None),
                                 cache_dir=args.cache_dir, cache_dir_gb=args.cache_dir_gb,
                                 cache_dir_min_tokens=args.cache_dir_min_tokens, cache_dir_on_unload=args.cache_dir_on_unload,
-                                mmproj=getattr(args, "mmproj", None), metrics=app.metrics)
+                                mmproj=getattr(args, "mmproj", None), metrics=app.metrics, loras=app.loras, ctl=app.ctl,
+                                model_id=app.model_id)
                 engine.warm()
                 app.metrics.record_load()
             except Exception as e:  # noqa: BLE001
@@ -2781,6 +3040,7 @@ def serve(args) -> None:
                         stepper.dflash = None
                 if model is not None:
                     model.close()
+                app.loras.drop_weights()
                 model = stepper = engine = dflash_model = None
                 if e.__traceback__ is not None:
                     traceback.clear_frames(e.__traceback__)
@@ -2807,6 +3067,9 @@ def serve(args) -> None:
             print(f"qwen4: loaded in {time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 2**30:.1f} GB"
                   f"{' (' + '; '.join(notes) + ')' if notes else ''}; {listening}", file=sys.stderr, flush=True)
             while True:
+                app.loras.materialize_all(model.cfg, log=log)
+                for stale_tag in app.loras.pop_purge_tags():
+                    engine._purge_adapter_shelves(stale_tag)
                 app.engine, app._unloading_engine, app.state = engine, None, "ready"
                 engine._publish_health()
                 idle = engine.run(idle_exit, idle_trim)
@@ -2837,6 +3100,7 @@ def serve(args) -> None:
                 break
             app.metrics.fold_engine(engine, app)
             app.metrics.record_unload()
+            app.loras.drop_weights()
             engine.close()
             model.close()
             del engine, stepper, model, dflash_model
