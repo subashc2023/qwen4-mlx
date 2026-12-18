@@ -745,26 +745,102 @@ class DFlashRunner:
         h = D._hidden_batched(x, pos, layer_ctxs, masks)
         return D.lattice_batched(h, ids[:, 0], self._head_fn)
 
-    def _walk_spec(self, cand: np.ndarray, score: np.ndarray, width: int, pick, uniforms: np.ndarray) -> list[int]:
-        """Sample drafts from the 16-candidate lattice for exact Leviathan rejection sampling (`Chooser._spec_verify`).
+    MIN_VALID_MASS = 0.05  # stop constrained drafting when valid top-16 probability mass drops below this
 
-        The cumulative confidence cutoff is evaluated *before* drawing slot `e` (using only `max(q_e)` from prior
-        drafts), so conditional on drafting slot `e`, `d_e ~ q_e` unconditionally and target marginals remain exact.
-        """
-        s = pick.sampling
-        out, q_ds, q_ids_list, q_p_list, p_idx, prod = [], [], [], [], 0, 1.0
+    def _walk_greedy(self, cand: np.ndarray, score: np.ndarray, width: int, fsm=None, ban=None) -> list[int]:
+        """Greedy lattice walk constrained by an optional `JsonFsm` and/or `ban` token set."""
+        out, p_idx, prod = [], 0, 1.0
+        spec_states = fsm.states if fsm is not None else None
+        K = cand.shape[1]
         for e in range(width):
+            if fsm is not None and fsm.is_done_states(spec_states):
+                break
+            c_ids = cand[e]
             raw = score[e, p_idx].astype(np.float64)
-            # Pre-draw cutoff uses unscaled selector certainty (same scale as `DFlash2.walk`, independent of
-            # request temperature) and depends only on prior drafts d_0..d_{e-1}, preserving exact target marginals.
+            valid = fsm.mask_np(spec_states)[c_ids].copy() if fsm is not None else np.ones(K, dtype=np.bool_)
+            if ban:
+                for j in range(K):
+                    if int(c_ids[j]) in ban:
+                        valid[j] = False
+            if not valid.any():
+                break
             raw_ex = np.exp(raw - raw.max())
-            c_e = float(raw_ex.max() / raw_ex.sum())
+            u_probs = raw_ex / raw_ex.sum()
+            v_mass = float(u_probs[valid].sum())
+            if v_mass < self.MIN_VALID_MASS:
+                break
+            c_e = float(u_probs[valid].max() / v_mass)
             if not (prod * c_e >= self.min_sure):
                 break
             prod *= c_e
-            lg = raw / s.temperature
-            order = np.argsort(-lg, kind="stable")
-            lg_s = lg[order]
+            v_idx = np.flatnonzero(valid)
+            c_idx = int(v_idx[int(np.argmax(raw[v_idx]))])
+            d_tok = int(c_ids[c_idx])
+            if fsm is not None:
+                if d_tok == fsm.stop_id:
+                    break
+                nxt = fsm.next_states(spec_states, d_tok)
+                out.append(d_tok)
+                p_idx = c_idx
+                if nxt is None:
+                    break
+                spec_states = nxt
+            else:
+                out.append(d_tok)
+                p_idx = c_idx
+        return out
+
+    def _walk_spec(self, cand: np.ndarray, score: np.ndarray, width: int, pick, uniforms: np.ndarray,
+                   fsm=None, ban=None) -> list[int]:
+        """Sample drafts from the 16-candidate lattice for exact Leviathan rejection sampling (`Chooser._spec_verify`).
+
+        The cumulative confidence cutoff is evaluated *before* drawing slot `e` (using only prior drafts d_0..d_{e-1}),
+        so conditional on drafting slot `e`, `d_e ~ q_e` unconditionally and target marginals remain exact (including
+        under `JsonFsm` / `ban` masking, where `q_e` is strictly normalized over the valid subset of `cand[e]`).
+        """
+        s = pick.sampling
+        out, q_ds, q_ids_list, q_p_list, p_idx, prod = [], [], [], [], 0, 1.0
+        spec_states = fsm.states if fsm is not None else None
+        K = cand.shape[1]
+        constrained = fsm is not None or bool(ban)
+        for e in range(width):
+            if fsm is not None and fsm.is_done_states(spec_states):
+                break
+            c_ids = cand[e]
+            raw = score[e, p_idx].astype(np.float64)
+            if constrained:
+                valid = fsm.mask_np(spec_states)[c_ids].copy() if fsm is not None else np.ones(K, dtype=np.bool_)
+                if ban:
+                    for j in range(K):
+                        if int(c_ids[j]) in ban:
+                            valid[j] = False
+                if not valid.any():
+                    break
+                raw_ex = np.exp(raw - raw.max())
+                u_probs = raw_ex / raw_ex.sum()
+                v_mass = float(u_probs[valid].sum())
+                if v_mass < self.MIN_VALID_MASS:
+                    break
+                c_e = float(u_probs[valid].max() / v_mass)
+                if not (prod * c_e >= self.min_sure):
+                    break
+                prod *= c_e
+                v_idx = np.flatnonzero(valid)
+                lg = raw[v_idx] / s.temperature
+                loc = np.argsort(-lg, kind="stable")
+                order = v_idx[loc]
+                lg_s = lg[loc]
+            else:
+                # Pre-draw cutoff uses unscaled selector certainty (same scale as `DFlash2.walk`, independent of
+                # request temperature) and depends only on prior drafts d_0..d_{e-1}, preserving exact target marginals.
+                raw_ex = np.exp(raw - raw.max())
+                c_e = float(raw_ex.max() / raw_ex.sum())
+                if not (prod * c_e >= self.min_sure):
+                    break
+                prod *= c_e
+                lg = raw / s.temperature
+                order = np.argsort(-lg, kind="stable")
+                lg_s = lg[order]
             if 0 < s.top_k < len(lg_s):
                 order = order[: s.top_k]
                 lg_s = lg_s[: s.top_k]
@@ -784,14 +860,21 @@ class DFlashRunner:
             cdf /= cdf[-1]
             j = int(nz[min(int(np.searchsorted(cdf, float(uniforms[e]), side="right")), len(nz) - 1)])
             c_idx = int(order[j])
-            q_p = np.zeros(cand.shape[1], dtype=np.float32)
+            q_p = np.zeros(K, dtype=np.float32)
             q_p[order] = p32
-            d_tok = int(cand[e, c_idx])
+            d_tok = int(c_ids[c_idx])
             out.append(d_tok)
             q_ds.append(float(q_p[c_idx]))
-            q_ids_list.append(cand[e])
+            q_ids_list.append(c_ids)
             q_p_list.append(q_p)
             p_idx = c_idx
+            if fsm is not None:
+                if d_tok == fsm.stop_id:
+                    break
+                nxt = fsm.next_states(spec_states, d_tok)
+                if nxt is None:
+                    break
+                spec_states = nxt
         if out:
             if hasattr(pick, "draft_record_batch"):
                 pick.draft_record_batch(out, q_ds, np.stack(q_ids_list), np.stack(q_p_list))
@@ -800,7 +883,8 @@ class DFlashRunner:
                     pick.draft_record(d_tok, q_d, q_ids, q_p)
         return out
 
-    def draft_many(self, states: list[DFlashState], anchors: list[int], widths: list[int], picks: list | None = None) -> list[list[int]]:
+    def draft_many(self, states: list[DFlashState], anchors: list[int], widths: list[int], picks: list | None = None,
+                   fsms: list | None = None, bans: list | None = None) -> list[list[int]]:
         """Draft up to `widths[i]` tokens for each lane in one batched weight pass (strict per-lane isolation)."""
         D = self.D
         if picks is not None:
@@ -831,8 +915,12 @@ class DFlashRunner:
         out: list[list[int]] = [[] for _ in widths]
         for b, i in enumerate(act):
             w = clamped[i]
+            fsm_i = None if fsms is None else fsms[i]
+            ban_i = None if bans is None else bans[i]
             if b in u_map:
-                out[i] = self._walk_spec(cand_np[b], score_np[b], w, picks[i], np.array(u_map[b]))
+                out[i] = self._walk_spec(cand_np[b], score_np[b], w, picks[i], np.array(u_map[b]), fsm=fsm_i, ban=ban_i)
+            elif fsm_i is not None or ban_i:
+                out[i] = self._walk_greedy(cand_np[b], score_np[b], w, fsm=fsm_i, ban=ban_i)
             else:
                 ds, sure = D.walk(cand_np[b], score_np[b])
                 chosen, prod = [], 1.0
@@ -845,9 +933,14 @@ class DFlashRunner:
         self.seconds += time.perf_counter() - t0
         return out
 
-    def draft(self, state: DFlashState, anchor: int, width: int, pick=None) -> list[int]:
+    def draft(self, state: DFlashState, anchor: int, width: int, pick=None, fsm=None, ban=None) -> list[int]:
         """Up to `width` guesses following `anchor`, stopping once cumulative confidence drops below `min_sure`."""
-        return self.draft_many([state], [anchor], [width], [pick] if pick is not None else None)[0]
+        return self.draft_many(
+            [state], [anchor], [width],
+            picks=[pick] if pick is not None else None,
+            fsms=[fsm] if fsm is not None else None,
+            bans=[ban] if ban is not None else None,
+        )[0]
 
     def close(self) -> None:
         self._fns.clear()

@@ -583,11 +583,16 @@ class Chooser:
         self._dirty_pen: list[int] = list(self.counts)
         self._dirty_cnt: list[int] = list(self.counts)
         self._spec_q: list | _SpecBatch | None = None
+        self._verify_drafts: list[int] | None = None
 
     @property
     def constrained(self) -> bool:
-        """True when active per-token FSM masking or forced token emission requires single-row (no-draft) decode."""
-        return bool(self.fsm_active or self.force_seq)
+        """True when forced token emission or a completed JSON FSM requires single-row (no-draft) decode."""
+        return bool(self.force_seq or (self.fsm_active and self.fsm is not None and self.fsm.is_done()))
+
+    def set_drafts(self, drafts: list[int]) -> None:
+        """Record the drafted token IDs `[d_0, ..., d_{k-1}]` verified alongside row 0 for per-row FSM masking."""
+        self._verify_drafts = list(drafts) if drafts else None
 
     def draft_reset(self) -> None:
         self._spec_q = []
@@ -738,7 +743,9 @@ class Chooser:
         answer so far plus the picks of rows 0..j-1: when row j is kept, those picks are the drafts it followed, so the
         tokens are the ones plain steps would have drawn."""
         spec, self._spec_q = self._spec_q, None
+        drafts, self._verify_drafts = self._verify_drafts, None
         raw_lg = lg
+        n_rows = lg.shape[0]
         picks, self._keys = [], [self.key]
         spec_k = spec.d_toks.shape[0] if isinstance(spec, _SpecBatch) else (len(spec) if spec else 0)
         if self.force_seq:
@@ -749,18 +756,38 @@ class Chooser:
             if self.penalized:
                 self._fold()
                 self._last = (picks, 1)
-        elif self.fsm_active and self.fsm is not None and self.fsm.is_done() and self.stop_id is not None:
+        elif n_rows == 1 and self.fsm_active and self.fsm is not None and self.fsm.is_done() and self.stop_id is not None:
             self.key, _ = mx.random.split(self.key)
             self._keys.append(self.key)
             picks = mx.array([self.stop_id], dtype=mx.uint32)
         else:
-            if self.fsm_active and self.fsm is not None:
-                lg = mx.where(self.fsm.allowed_mask()[None, :], lg, -mx.inf)
             if self.ban_tokens:
                 ban_idx = mx.array(sorted(self.ban_tokens), dtype=mx.int32)
-                lg = mx.put_along_axis(lg, mx.broadcast_to(ban_idx[None, :], (lg.shape[0], ban_idx.shape[0])),
+                lg = mx.put_along_axis(lg, mx.broadcast_to(ban_idx[None, :], (n_rows, ban_idx.shape[0])),
                                        mx.array(-mx.inf, dtype=lg.dtype), axis=-1)
-            if spec_k and spec_k == lg.shape[0] - 1 and not self.fsm_active and not self.ban_tokens:
+            if self.fsm_active and self.fsm is not None:
+                if n_rows == 1:
+                    lg = mx.where(self.fsm.allowed_mask()[None, :], lg, -mx.inf)
+                else:
+                    if drafts is None and spec:
+                        d_arr = spec.d_toks if isinstance(spec, _SpecBatch) else mx.stack([t[0] for t in spec])
+                        drafts = d_arr.tolist()
+                    assert drafts is not None and len(drafts) == n_rows - 1, (
+                        f"Chooser requires {n_rows - 1} draft tokens for per-row FSM masking, got {drafts!r}"
+                    )
+                    row_masks, done_rows, st_e = [], [], self.fsm.states
+                    for e in range(n_rows):
+                        is_done = st_e is None or (self.stop_id is not None and self.fsm.is_done_states(st_e))
+                        row_masks.append(self.fsm.stop_only_mask() if is_done else self.fsm.mask_mx(st_e))
+                        done_rows.append(is_done)
+                        if e < n_rows - 1:
+                            st_e = None if st_e is None else self.fsm.next_states(st_e, drafts[e])
+                    mask_2d = mx.stack(row_masks, axis=0)
+                    lg = mx.where(mask_2d, lg, -mx.inf)
+                    if any(done_rows):
+                        done_mx = mx.array(done_rows)[:, None]
+                        lg = mx.where(done_mx, mx.where(mask_2d, mx.array(0.0, dtype=lg.dtype), -mx.inf), lg)
+            if spec_k and spec_k == n_rows - 1 and not self.ban_tokens:
                 picks = self._spec_verify(lg, spec)
             elif not self.penalized:
                 subs = []
@@ -1228,7 +1255,8 @@ class Engine:
         st.needs_think_stop = (job.fsm is not None or bool(job.force_after_think)) and st.parser.state == "reasoning"
         # a request that may pause decodes without drafts: a kept draft cannot be taken back, and the pause must fall before its token
         st.base_draft = 0 if job.pause_entropy is not None else self.n_draft
-        st.lane = self.step.Lane(st.sess, st.choose, 0 if st.choose.constrained else st.base_draft)
+        no_draft = st.choose.constrained or (st.choose.fsm_active and st.sess.dflash is None)
+        st.lane = self.step.Lane(st.sess, st.choose, 0 if no_draft else st.base_draft)
         t = st.lane.start(st.logits)
         self._emit(st, t, (st.choose.rows(1) or [None])[0])
 
@@ -1243,8 +1271,8 @@ class Engine:
                 live.append(st)
         if not live:
             return
-        for st in live:  # never draft past max_tokens, MAX_CONTEXT, thinking_budget, or active FSM/forced constraints
-            if st.choose.constrained:
+        for st in live:  # never draft past max_tokens, MAX_CONTEXT, thinking_budget, or non-DFlash FSM/forced constraints
+            if st.choose.constrained or (st.choose.fsm_active and st.sess.dflash is None):
                 st.lane.n_draft = 0
             else:
                 cap = min(st.base_draft, max(0, st.job.max_tokens - len(st.generated) - 1), max(0, MAX_CONTEXT - st.sess.n_tokens - 3))

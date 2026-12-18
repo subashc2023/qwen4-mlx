@@ -715,7 +715,11 @@ def verify_many(sessions: list[Session], tokens: list[list[int]], choose: list |
         out[b] = s_out[k_i]
     picks, extra_eval = None, []
     if choose is not None:
-        ps = [ch(lg) for ch, lg in zip(choose, out)]
+        ps = []
+        for ch, lg, toks in zip(choose, out, tokens):
+            if hasattr(ch, "set_drafts"):
+                ch.set_drafts(toks[1:])
+            ps.append(ch(lg))
         picks = ps[0] if len(ps) == 1 else mx.concatenate(ps)
         for ch in choose:
             if hasattr(ch, "pending_eval"):
@@ -832,11 +836,21 @@ def advance(lanes: list[Lane], stop_ids=(), draft: bool = True) -> list[list[int
     if drafting and drafting[0].sess.dflash is not None:
         runner = drafting[0].sess.stepper.dflash
         cap = runner.D.block - 1 if len(lanes) == 1 else max(1, 5 - len(lanes))
+        fsm_of = lambda ln: ln.choose.fsm if (getattr(ln.choose, "fsm_active", False) and getattr(ln.choose, "fsm", None) is not None) else None
+        ban_of = lambda ln: ln.choose.ban_tokens if getattr(ln.choose, "ban_tokens", None) else None
+        fsms = [fsm_of(ln) for ln in drafting]
+        bans = [ban_of(ln) for ln in drafting]
+        kw = {}
+        if any(f is not None for f in fsms):
+            kw["fsms"] = fsms
+        if any(bans):
+            kw["bans"] = bans
         got_d = runner.draft_many(
             [ln.sess.dflash for ln in drafting],
             [ln.t for ln in drafting],
             [min(ln.n_draft, cap) for ln in drafting],
             picks=[spec(ln) for ln in drafting],
+            **kw,
         )
         for ln, d in zip(drafting, got_d):
             drafts[id(ln)] = d

@@ -263,16 +263,16 @@ class Forward:
         pos_t = mx.tile(mx.arange(T), B)
         qi = (L["indexer.q_proj"] @ x_det).reshape(B * T, c.idx_heads, c.idx_dim)
         qi = rope(rms_norm(qi, L["indexer.q_norm"]), pos_t, c.rope_dims, c.rope_base).reshape(B, T, c.idx_heads, c.idx_dim)
-        rows = max(1, min(T, (1 << 28) // (c.idx_heads * nb)))
-        scale = math.sqrt(c.idx_dim)
+        rows = max(1, min(T, (1 << 26) // nb))
+        if 64 < rows < T:
+            rows = (rows // 64) * 64
         sels = []
         for b in range(B):
             pooled_b = rope(rms_norm(blocks[b], L["indexer.k_norm"])[:, None, :], pos_b, c.rope_dims, c.rope_base)[:, 0]
-            keys = pooled_b.T
             parts = []
             for s in range(0, T, rows):
                 e = min(s + rows, T)
-                sc = K.head_scores(qi[b, s:e].reshape(-1, c.idx_dim) @ keys, c.idx_heads, scale)
+                sc = K.index_scores_many(qi[b, s:e], pooled_b, nb, pos0=s, KPOOL=kp, fast=False)
                 parts.append(K.top_blocks(sc, s, kp, budget))
                 if allow_eval and rows < T:
                     mx.eval(parts[-1])

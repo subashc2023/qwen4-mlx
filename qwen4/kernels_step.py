@@ -36,6 +36,27 @@ inline float4 ld4(const device float* p) { return *(const device float4*)p; }
 """
 
 _SG_HEADER = "#include <metal_simdgroup_matrix>\n" + _HEADER
+_NAX_HEADER = (
+    "#include <metal_stdlib>\n"
+    "#include <metal_tensor>\n"
+    "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+    "using namespace metal;\n"
+    "using namespace mpp::tensor_ops;\n"
+)
+_NAX_OK: bool | None = None
+
+
+def _has_nax() -> bool:
+    """True on Apple GPUs with Metal 4 MPP matmul2d (M5+ / applegpu_g17+). Cached after first check."""
+    global _NAX_OK
+    if _NAX_OK is None:
+        try:
+            arch = str(mx.device_info().get("architecture", ""))
+            m = re.search(r"applegpu_g(\d+)", arch)
+            _NAX_OK = bool(m and int(m.group(1)) >= 17)
+        except Exception:
+            _NAX_OK = False
+    return _NAX_OK
 
 _F32 = mx.float32
 _KERNELS: dict = {}
@@ -1515,14 +1536,359 @@ def head_scores(d: mx.array, IH: int, div: float) -> mx.array:
     uint b = thread_position_in_grid.x, t = thread_position_in_grid.y;
     size_t nb = dims[0];
     if (b >= nb) return;
-    const device float* p = d + (size_t)t * {IH} * nb + b;
+    size_t base = (size_t)t * {IH} * nb + b;
     float tot = 0.0f;
-    for (uint h = 0; h < {IH}; ++h) tot += metal::max(p[h * nb], 0.0f);
+    for (uint h = 0; h < {IH}; ++h) tot += metal::max(d[base + h * nb], 0.0f);
     out[(size_t)t * nb + b] = tot / {div!r}f;
 """
     kern = _kernel(("headscores", IH, div), ["d", "dims"], ["out"], src)
     grid = ((nb + 255) // 256 * 256, NT, 1)
     return kern(inputs=[d, mx.array([nb], dtype=mx.uint32)], grid=grid, threadgroup=(256, 1, 1), output_shapes=[(NT, nb)], output_dtypes=[_F32])[0]
+
+
+def _index_scores_nax(
+    iq: mx.array,
+    pooled: mx.array,
+    nb: int,
+    pos0: int,
+    KPOOL: int,
+    pref_pooled: mx.array | None,
+    pb: int,
+    two_seg: bool,
+    fast: bool,
+) -> mx.array:
+    """Metal 4 MPP matmul2d (M5 NAX) fused indexer scoring: [T, IH, ID] x [nb, ID] -> [T, nb] float32.
+
+    fast=True uses BM=64, BN=64, 8 simdgroups with a 16 KB threadgroup half K tile (zero pooled f16 copy,
+    zero two-seg concat). fast=False uses BM=64, BN=64, 4 simdgroups directly on device float (0 B SRAM,
+    IEEE f32 accuracy; requires pb % 64 == 0 when two_seg)."""
+    T, IH, ID = iq.shape
+    div = math.sqrt(ID)
+    nsg = 8 if fast else 4
+    nt = nsg * 32
+    ty = "half" if fast else "float"
+    if KPOOL > 0:
+        causal_skip = f"""
+    uint max_nvis = (pos0 + t_end) / {KPOOL}u;
+    if (b0 >= max_nvis) {{
+        uint nb_tile = metal::min(64u, nb - b0);
+        for (uint i = tid; i < (t_end - t0) * nb_tile; i += {nt}u) {{
+            uint r = i / nb_tile, c = i % nb_tile;
+            out[(size_t)(t0 + r) * nb + (b0 + c)] = 0.0f;
+        }}
+        return;
+    }}"""
+        k_vis = "gb < nb && gb < max_nvis"
+        full_cond = f"b0 + 64u <= nb && b0 + 64u <= ((pos0 + t0 + 1u) / {KPOOL}u) && t0 + 64u <= T"
+        nvis_expr = f"(pos0 + gt + 1u) / {KPOOL}u"
+    else:
+        causal_skip = ""
+        k_vis = "gb < nb"
+        full_cond = "b0 + 64u <= nb && t0 + 64u <= T"
+        nvis_expr = "nb"
+
+    if fast:
+        if two_seg:
+            load_k = f"""
+            float4 v = (gb < pb)
+                ? ((const device float4*)pref_pooled)[(size_t)gb * {ID // 4}u + c4]
+                : ((const device float4*)pooled)[(size_t)(gb - pb) * {ID // 4}u + c4];"""
+        else:
+            load_k = f"float4 v = ((const device float4*)pooled)[(size_t)gb * {ID // 4}u + c4];"
+        k_setup = f"""
+    threadgroup half sk[64 * {ID}];
+    for (uint i = tid; i < 64u * {ID // 4}u; i += {nt}u) {{
+        uint r = i / {ID // 4}u, c4 = i % {ID // 4}u;
+        uint gb = b0 + r;
+        threadgroup half4* dst = (threadgroup half4*)(&sk[r * {ID}u + c4 * 4u]);
+        if ({k_vis}) {{
+            {load_k}
+            *dst = half4(metal::clamp(v, float4(-65504.0f), float4(65504.0f)));
+        }} else {{
+            *dst = half4(0.0h);
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto tK = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(sk, dextents<int, 2>({ID}, 64));"""
+    else:
+        if two_seg:
+            k_setup = f"""
+    device float* k_base = (b0 < pb) ? const_cast<device float*>(pref_pooled) : const_cast<device float*>(pooled);
+    int k_rows = (b0 < pb) ? (int)pb : (int)(nb - pb);
+    int k_off = (b0 < pb) ? (int)b0 : (int)(b0 - pb);
+    auto tKfull = tensor<device float, dextents<int, 2>, tensor_inline>(k_base, dextents<int, 2>({ID}, k_rows));
+    auto tK = tKfull.slice<dynamic_extent, dynamic_extent>(0, k_off);"""
+        else:
+            k_setup = f"""
+    auto tKfull = tensor<device float, dextents<int, 2>, tensor_inline>(
+        const_cast<device float*>(pooled), dextents<int, 2>({ID}, (int)nb));
+    auto tK = tKfull.slice<dynamic_extent, dynamic_extent>(0, (int)b0);"""
+
+    src = f"""
+    uint T = dims[0], nb = dims[1], pos0 = dims[2], pb = dims[3];
+    uint tx = threadgroup_position_in_grid.x, by = threadgroup_position_in_grid.y;
+    uint tid = thread_index_in_threadgroup;
+    uint t0 = tx * 64u, b0 = by * 64u;
+    uint t_end = metal::min(t0 + 64u, T);
+    {causal_skip}
+    {k_setup}
+
+    constexpr auto desc = matmul2d_descriptor(64, 64, {ID}, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<{nsg}>> mm;
+    device {ty}* iq_ptr = const_cast<device {ty}*>(iq_t);
+    auto tQ0 = tensor<device {ty}, dextents<int, 2>, tensor_inline>(iq_ptr, dextents<int, 2>({ID}, (int)T));
+    auto tot = mm.get_destination_cooperative_tensor<decltype(tQ0), decltype(tK), float>();
+    auto c = mm.get_destination_cooperative_tensor<decltype(tQ0), decltype(tK), float>();
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < tot.get_capacity(); ++i) {{
+        if (tot.is_valid_element(i)) tot[i] = 0.0f;
+    }}
+
+    for (uint h = 0; h < {IH}u; ++h) {{
+        auto tQh = tensor<device {ty}, dextents<int, 2>, tensor_inline>(
+            iq_ptr + (size_t)h * T * {ID}u, dextents<int, 2>({ID}, (int)T));
+        auto sQ = tQh.slice<dynamic_extent, dynamic_extent>(0, (int)t0);
+        mm.run(sQ, tK, c);
+        #pragma clang loop unroll(full)
+        for (unsigned short i = 0; i < c.get_capacity(); ++i) {{
+            if (c.is_valid_element(i)) tot[i] += metal::max(c[i], 0.0f);
+        }}
+    }}
+
+    if ({full_cond}) {{
+        #pragma clang loop unroll(full)
+        for (unsigned short i = 0; i < tot.get_capacity(); ++i) {{
+            if (tot.is_valid_element(i)) tot[i] /= {div!r}f;
+        }}
+        auto tOut = tensor<device float, dextents<int, 2>, tensor_inline>(out, dextents<int, 2>((int)nb, (int)T));
+        auto sOut = tOut.slice<64, 64>((int)b0, (int)t0);
+        tot.store(sOut);
+    }} else {{
+        #pragma clang loop unroll(full)
+        for (unsigned short i = 0; i < tot.get_capacity(); ++i) {{
+            if (tot.is_valid_element(i)) {{
+                auto idx = tot.get_multidimensional_index(i);
+                uint gb = b0 + (uint)idx[0];
+                uint gt = t0 + (uint)idx[1];
+                if (gt < T && gb < nb) {{
+                    uint nvis = {nvis_expr};
+                    out[(size_t)gt * nb + gb] = (gb < nvis) ? (tot[i] / {div!r}f) : 0.0f;
+                }}
+            }}
+        }}
+    }}
+"""
+    iq_t = (mx.clip(iq, -65504.0, 65504.0).astype(mx.float16) if fast else iq).transpose(1, 0, 2)
+    names = ["iq_t", "pooled", "dims"] + (["pref_pooled"] if two_seg else [])
+    dims = mx.array([T, nb, pos0, pb], dtype=mx.uint32)
+    inputs = [iq_t, pooled, dims] + ([pref_pooled] if two_seg else [])
+    kern = _kernel(("iscore_nax", IH, ID, KPOOL, two_seg, fast), names, ["out"], src, header=_NAX_HEADER)
+    grid = (((T + 63) // 64) * nt, (nb + 63) // 64, 1)
+    return kern(inputs=inputs, grid=grid, threadgroup=(nt, 1, 1), output_shapes=[(T, nb)], output_dtypes=[_F32])[0]
+
+
+def index_scores_many(
+    iq: mx.array,
+    pooled: mx.array,
+    nb: int,
+    pos0: int = 0,
+    KPOOL: int = 0,
+    pref_pooled: mx.array | None = None,
+    pb: int = 0,
+    fast: bool = False,
+) -> mx.array:
+    """Fused multi-token indexer scores: iq [T, IH, ID], pooled [cap, ID] -> [T, nb] float32.
+
+    Computes sum_h max(dot(iq[t, h], K[b]), 0) / sqrt(ID) directly in tiled matrix registers without
+    materializing the [T * IH, nb] dot-product intermediate or concatenating two-segment prefix/suffix pooled keys.
+    When KPOOL > 0, blocks with b >= (pos0 + t + 1) // KPOOL are skipped/zeroed.
+    Uses Metal 4 MPP matmul2d (NAX) on M5+ GPUs when buffer sizes exceed Metal's 4 KB inline constant limit,
+    and falls back to tiled simdgroup_matrix on M1-M4 or tiny inputs."""
+    T, IH, ID = iq.shape
+    if T == 0 or nb == 0:
+        return mx.zeros((T, nb), dtype=_F32)
+    two_seg = False
+    if pref_pooled is not None:
+        if pb <= 0:
+            pref_pooled, pb = None, 0
+        elif pb >= nb:
+            pooled, pref_pooled, pb = pref_pooled, None, 0
+        else:
+            two_seg = True
+    div = math.sqrt(ID)
+    # Metal 4 MPP NAX fast path (M5+): requires float32 inputs >4 KB (device buffers) and (for f32 two-seg) 64-block aligned pb.
+    nax_q_bytes = T * IH * ID * (2 if fast else 4)
+    nax_ok = (
+        _has_nax()
+        and iq.dtype == _F32
+        and pooled.dtype == _F32
+        and (not two_seg or pref_pooled.dtype == _F32)
+        and ID > 0
+        and ID % 32 == 0
+        and nax_q_bytes > 4096
+        and pooled.nbytes > 4096
+        and (not two_seg or (pref_pooled.nbytes > 4096 and (fast or pb % 64 == 0)))
+        and (not fast or 64 * ID * 2 <= 28672)
+    )
+    if nax_ok:
+        try:
+            return _index_scores_nax(iq, pooled, nb, pos0, KPOOL, pref_pooled, pb, two_seg, fast)
+        except RuntimeError:
+            global _NAX_OK
+            _NAX_OK = False
+    elem_b = 2 if fast else 4
+    sk_stride = ID + (8 if fast else 4)
+    sq_stride = 32 + (8 if fast else 4)
+    sram_bytes = (32 * sk_stride + 64 * sq_stride) * elem_b + 4 * 8 * 8 * 4
+    if ID > 0 and ID % 32 == 0 and sram_bytes <= 28672:
+        t_ty = "half" if fast else "float"
+        sg_t = "simdgroup_half8x8" if fast else "simdgroup_float8x8"
+        zero = "half(0.0h)" if fast else "0.0f"
+        def _store4(dst: str) -> str:
+            if fast:
+                return (
+                    f"{dst}[c4 * 4u + 0u] = half(metal::clamp(v.x, -65504.0f, 65504.0f)); "
+                    f"{dst}[c4 * 4u + 1u] = half(metal::clamp(v.y, -65504.0f, 65504.0f)); "
+                    f"{dst}[c4 * 4u + 2u] = half(metal::clamp(v.z, -65504.0f, 65504.0f)); "
+                    f"{dst}[c4 * 4u + 3u] = half(metal::clamp(v.w, -65504.0f, 65504.0f));"
+                )
+            return (
+                f"{dst}[c4 * 4u + 0u] = v.x; {dst}[c4 * 4u + 1u] = v.y; "
+                f"{dst}[c4 * 4u + 2u] = v.z; {dst}[c4 * 4u + 3u] = v.w;"
+            )
+        if two_seg:
+            load_k_vec = f"""
+                float4 v;
+                if (gb < pb) {{
+                    size_t kb = (size_t)gb * {ID}u + c4 * 4u;
+                    v = float4(pref_pooled[kb], pref_pooled[kb + 1u], pref_pooled[kb + 2u], pref_pooled[kb + 3u]);
+                }} else {{
+                    size_t kb = (size_t)(gb - pb) * {ID}u + c4 * 4u;
+                    v = float4(pooled[kb], pooled[kb + 1u], pooled[kb + 2u], pooled[kb + 3u]);
+                }}"""
+        else:
+            load_k_vec = f"""
+                size_t kb = (size_t)gb * {ID}u + c4 * 4u;
+                float4 v = float4(pooled[kb], pooled[kb + 1u], pooled[kb + 2u], pooled[kb + 3u]);"""
+        if KPOOL > 0:
+            causal_skip = f"""
+    uint max_nvis = (pos0 + t_end) / {KPOOL}u;
+    if (b0 >= max_nvis) {{
+        uint nb_tile = metal::min(32u, nb - b0);
+        for (uint r = sg; r < (t_end - t0); r += 4u) {{
+            if (lane < nb_tile) out[(size_t)(t0 + r) * nb + (b0 + lane)] = 0.0f;
+        }}
+        return;
+    }}"""
+            k_cond = "gb < nb && gb < max_nvis"
+            nvis_expr = f"(pos0 + gt + 1u) / {KPOOL}u"
+        else:
+            causal_skip = ""
+            k_cond = "gb < nb"
+            nvis_expr = "nb"
+        src = f"""
+    uint T = dims[0], nb = dims[1], pos0 = dims[2], pb = dims[3];
+    uint tx = threadgroup_position_in_grid.x, by = threadgroup_position_in_grid.y;
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    uint t0 = tx * 64u, b0 = by * 32u;
+    uint t_end = metal::min(t0 + 64u, T);
+    {causal_skip}
+
+    threadgroup {t_ty} sk[32][{sk_stride}];
+    threadgroup {t_ty} sq[64][{sq_stride}];
+    threadgroup float stmp[4][8][8];
+
+    for (uint r = sg; r < 32u; r += 4u) {{
+        uint gb = b0 + r;
+        if ({k_cond}) {{
+            for (uint c4 = lane; c4 < {ID // 4}u; c4 += 32u) {{
+                {load_k_vec}
+                {_store4("sk[r]")}
+            }}
+        }} else {{
+            for (uint c4 = lane; c4 < {ID // 4}u; c4 += 32u) {{
+                sk[r][c4 * 4u + 0u] = {zero}; sk[r][c4 * 4u + 1u] = {zero};
+                sk[r][c4 * 4u + 2u] = {zero}; sk[r][c4 * 4u + 3u] = {zero};
+            }}
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_r = (sg >> 1u) * 32u, sg_c = (sg & 1u) * 16u;
+    uint my_r = lane >> 2u, my_c2 = (lane & 3u) << 1u;
+    float tot[4][2][2];
+    for (uint ri = 0; ri < 4u; ++ri)
+        for (uint cj = 0; cj < 2u; ++cj) {{ tot[ri][cj][0] = 0.0f; tot[ri][cj][1] = 0.0f; }}
+
+    for (uint h = 0; h < {IH}u; ++h) {{
+        simdgroup_float8x8 acc[4][2];
+        for (uint ri = 0; ri < 4u; ++ri)
+            for (uint cj = 0; cj < 2u; ++cj) acc[ri][cj] = simdgroup_float8x8(0.0f);
+        for (uint d0 = 0; d0 < {ID}u; d0 += 32u) {{
+            for (uint i = tid; i < 512u; i += 128u) {{
+                uint r = i >> 3u, c4 = i & 7u;
+                uint gt = t0 + r;
+                if (gt < T) {{
+                    size_t qb = ((size_t)gt * {IH}u + h) * {ID}u + d0 + c4 * 4u;
+                    float4 v = float4(iq[qb], iq[qb + 1u], iq[qb + 2u], iq[qb + 3u]);
+                    {_store4("sq[r]")}
+                }} else {{
+                    sq[r][c4 * 4u + 0u] = {zero}; sq[r][c4 * 4u + 1u] = {zero};
+                    sq[r][c4 * 4u + 2u] = {zero}; sq[r][c4 * 4u + 3u] = {zero};
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kk = 0; kk < 32u; kk += 8u) {{
+                {sg_t} mk0, mk1;
+                simdgroup_load(mk0, &sk[sg_c][d0 + kk], {sk_stride}, ulong2(0, 0), true);
+                simdgroup_load(mk1, &sk[sg_c + 8u][d0 + kk], {sk_stride}, ulong2(0, 0), true);
+                for (uint ri = 0; ri < 4u; ++ri) {{
+                    {sg_t} mq;
+                    simdgroup_load(mq, &sq[sg_r + ri * 8u][kk], {sq_stride});
+                    simdgroup_multiply_accumulate(acc[ri][0], mq, mk0, acc[ri][0]);
+                    simdgroup_multiply_accumulate(acc[ri][1], mq, mk1, acc[ri][1]);
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+        for (uint ri = 0; ri < 4u; ++ri) {{
+            for (uint cj = 0; cj < 2u; ++cj) {{
+                simdgroup_store(acc[ri][cj], &stmp[sg][0][0], 8);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                tot[ri][cj][0] += metal::max(stmp[sg][my_r][my_c2], 0.0f);
+                tot[ri][cj][1] += metal::max(stmp[sg][my_r][my_c2 + 1u], 0.0f);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+        }}
+    }}
+
+    for (uint ri = 0; ri < 4u; ++ri) {{
+        uint gt = t0 + sg_r + ri * 8u + my_r;
+        if (gt >= T) continue;
+        uint nvis = {nvis_expr};
+        for (uint cj = 0; cj < 2u; ++cj) {{
+            uint gb0 = b0 + sg_c + cj * 8u + my_c2;
+            if (gb0 < nb) out[(size_t)gt * nb + gb0] = (gb0 < nvis) ? (tot[ri][cj][0] / {div!r}f) : 0.0f;
+            if (gb0 + 1u < nb) out[(size_t)gt * nb + gb0 + 1u] = (gb0 + 1u < nvis) ? (tot[ri][cj][1] / {div!r}f) : 0.0f;
+        }}
+    }}
+"""
+        names = ["iq", "pooled", "dims"] + (["pref_pooled"] if two_seg else [])
+        dims = mx.array([T, nb, pos0, pb], dtype=mx.uint32)
+        inputs = [iq, pooled, dims] + ([pref_pooled] if two_seg else [])
+        kern = _kernel(("iscore_many", IH, ID, KPOOL, two_seg, fast), names, ["out"], src, header=_SG_HEADER)
+        grid = (((T + 63) // 64) * 128, (nb + 31) // 32, 1)
+        return kern(inputs=inputs, grid=grid, threadgroup=(128, 1, 1), output_shapes=[(T, nb)], output_dtypes=[_F32])[0]
+
+    # Generic fallback for arbitrary ID not supported by the tiled simdgroup kernel.
+    keys = mx.concatenate([pref_pooled[:pb], pooled[: nb - pb]], axis=0) if two_seg else pooled[:nb]
+    sc = head_scores(iq.reshape(-1, ID) @ keys.T, IH, div)
+    if KPOOL > 0:
+        nvis = (mx.arange(T, dtype=mx.uint32) + pos0 + 1) // KPOOL
+        vis = mx.arange(nb, dtype=mx.uint32)[None, :] < nvis[:, None]
+        sc = mx.where(vis, sc, mx.array(0.0, dtype=_F32))
+    return sc
 
 
 TOP_SAMPLE = 4096  # scores of a long row sampled for its bound

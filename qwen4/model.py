@@ -1313,7 +1313,7 @@ class Qwen4:
             # plain causal while no token sees more than `budget` complete blocks (every block is kept), then (float16
             # only) with a mask of each token's selected blocks: more work than reading only those keys, but faster up
             # to ~32k of context (at 12k, 13 ms a layer against attn_many's 28)
-            mask = "causal" if n // kp <= budget else _visible(self._select(L, x, st, pos0, T, pos, pn), pos0, n, kp)[None, None]
+            mask = "causal" if n // kp <= budget else _visible(self._select(L, x, st, pos0, T, pos, pn, fast=f16), pos0, n, kp)[None, None]
             dt = mx.float16 if f16 else mx.float32
             deq = (lambda a: K.kv8_floats(a, D, dt)) if q8 else (lambda a: K.kv4_floats(a, D, dt)) if q4 else (lambda a: a.astype(dt))
             if pn > 0:
@@ -1326,7 +1326,7 @@ class Qwen4:
             o = mx.fast.scaled_dot_product_attention(q.astype(dt).transpose(1, 0, 2)[None], kk, vv, scale=D**-0.5, mask=mask)
             o = o[0].transpose(1, 0, 2).astype(mx.float32) * mx.sigmoid(gate)
         else:
-            sel = self._select(L, x, st, pos0, T, pos, pn)
+            sel = self._select(L, x, st, pos0, T, pos, pn, fast=f16)
             if pn > 0:
                 o = K.attn_many(q, st.kv, mx.array([pos0], dtype=mx.uint32), qg.reshape(T, H * 2 * D), sel, H, Hkv, D, kp, budget,
                                 st.prefix_kv, mx.array([pn], dtype=mx.uint32), fast=f16)
@@ -1334,7 +1334,7 @@ class Qwen4:
                 o = K.attn_many(q, st.kv, mx.array([pos0], dtype=mx.uint32), qg.reshape(T, H * 2 * D), sel, H, Hkv, D, kp, budget, fast=f16)
         return L["attn_output"].mm(o.reshape(T, H * D)), new_tail
 
-    def _select(self, L: dict, x: mx.array, st: AttnState, pos0: int, T: int, pos: mx.array, pn: int = 0) -> mx.array:
+    def _select(self, L: dict, x: mx.array, st: AttnState, pos0: int, T: int, pos: mx.array, pn: int = 0, fast: bool = False) -> mx.array:
         """The top blocks by indexer score for each of T tokens [T, budget] (uint32; blocks a token cannot see yet
         rank last and are skipped by the attention). pos: the tokens' rotary positions."""
         c = self.cfg
@@ -1342,16 +1342,15 @@ class Qwen4:
         nb = (pos0 + T) // c.kpool
         qi = (L["indexer.q_proj"] @ x).reshape(T, c.idx_heads, c.idx_dim)
         qi = rope(rms_norm(qi, L["indexer.q_norm"]), pos, c.rope_dims, c.rope_base)
-        if pn > 0:
-            pb = pn // c.kpool
-            keys = (st.prefix_pooled if nb == pb else mx.concatenate([st.prefix_pooled, st.pooled[: nb - pb]], axis=0)).T
-        else:
-            keys = st.pooled[:nb].T
-        rows = max(1, min(T, (1 << 28) // (c.idx_heads * nb)))  # tokens per pass: dot products of at most ~1 GB
+        pb = pn // c.kpool if pn > 0 else 0
+        pref = st.prefix_pooled if pn > 0 else None
+        rows = max(1, min(T, (1 << 26) // nb))  # tokens per pass: scores of at most ~256 MB (no 4x intermediate)
+        if 64 < rows < T:
+            rows = (rows // 64) * 64
         out = []
         for s in range(0, T, rows):
             e = min(s + rows, T)
-            score = K.head_scores(qi[s:e].reshape(-1, c.idx_dim) @ keys, c.idx_heads, math.sqrt(c.idx_dim))
+            score = K.index_scores_many(qi[s:e], st.pooled, nb, pos0=pos0 + s, KPOOL=c.kpool, pref_pooled=pref, pb=pb, fast=fast)
             # in ascending order, so the attention walks each token's blocks through memory in order
             out.append(K.top_blocks(score, pos0 + s, c.kpool, budget))
             if rows < T:

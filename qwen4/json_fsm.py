@@ -1115,15 +1115,32 @@ class JsonFsm:
         self.nodes = compiled.nodes
         self.stop_id = stop_id
         self.states: tuple[tuple, ...] = tuple(_expand_val(self.nodes, compiled.root, ()))
-        self._mask_cache = lru_cache(maxsize=MASK_CACHE_SIZE)(self._compute_mask_cached)
+        self._mask_np_cache = lru_cache(maxsize=MASK_CACHE_SIZE)(self._compute_mask_np)
+        self._mask_mx_cache = lru_cache(maxsize=MASK_CACHE_SIZE)(self._compute_mask_mx)
+        self._stop_only_mx: mx.array | None = None
+
+    @staticmethod
+    def is_done_states(states: tuple[tuple, ...]) -> bool:
+        """True when every active branch in `states` is in a completed root state (e.g., after root `}` / `]`)."""
+        return bool(states) and all(st[0] == PH_DONE for st in states)
 
     def is_done(self) -> bool:
         """True when every active branch is in a completed root state (e.g., after root `}` / `]`)."""
-        return bool(self.states) and all(st[0] == PH_DONE for st in self.states)
+        return self.is_done_states(self.states)
 
     def can_stop(self) -> bool:
         """True when at least one active branch is a complete valid root JSON value."""
         return any(_branch_is_done(st) for st in self.states)
+
+    def next_states(self, states: tuple[tuple, ...], token_id: int) -> tuple[tuple, ...] | None:
+        """Pure non-mutating transition from `states` on `token_id`; returns None on stop/empty/invalid token."""
+        if token_id == self.stop_id or not (0 <= token_id < self.vocab.n_vocab):
+            return None
+        b = self.vocab.tok_bytes[token_id]
+        if not b:
+            return None
+        nxt = _step_bytes_from(self.nodes, states, b)
+        return nxt if nxt else None
 
     def advance_bytes(self, data: bytes) -> bool:
         """Advance the FSM by raw bytes (e.g. a token's bytes or a `continue_final_message` prefix).
@@ -1135,26 +1152,41 @@ class JsonFsm:
         return True
 
     def advance(self, token_id: int) -> None:
-        if token_id == self.stop_id:
-            return
-        b = self.vocab.tok_bytes[token_id]
-        if not b:
-            return
-        nxt = _step_bytes_from(self.nodes, self.states, b)
-        if nxt:
+        nxt = self.next_states(self.states, token_id)
+        if nxt is not None:
             self.states = nxt
+
+    def mask_np(self, states: tuple[tuple, ...]) -> np.ndarray:
+        """Return a cached read-only `np.ndarray` bool mask `[n_vocab]` for `states` (zero GPU syncs)."""
+        return self._mask_np_cache(states)
+
+    def mask_mx(self, states: tuple[tuple, ...]) -> mx.array:
+        """Return a cached `mx.array` bool mask `[n_vocab]` for `states`."""
+        return self._mask_mx_cache(states)
 
     def allowed_mask(self) -> mx.array:
         """Return a cached `mx.array` bool mask of shape `[n_vocab]` of tokens legal from the current state."""
-        return self._mask_cache(self.states)
+        return self.mask_mx(self.states)
 
-    def _compute_mask_cached(self, states: tuple[tuple, ...]) -> mx.array:
+    def stop_only_mask(self) -> mx.array:
+        """Return a cached one-hot `mx.array` bool mask `[n_vocab]` allowing only `self.stop_id`."""
+        if self._stop_only_mx is None:
+            m = np.zeros(self.vocab.n_vocab, dtype=np.bool_)
+            m[self.stop_id] = True
+            self._stop_only_mx = mx.array(m)
+        return self._stop_only_mx
+
+    def _compute_mask_np(self, states: tuple[tuple, ...]) -> np.ndarray:
         mask = np.zeros(self.vocab.n_vocab, dtype=np.bool_)
         for st in states:
             self._or_branch_mask(mask, st)
         if not mask.any():
             mask[self.stop_id] = True
-        return mx.array(mask)
+        mask.flags.writeable = False
+        return mask
+
+    def _compute_mask_mx(self, states: tuple[tuple, ...]) -> mx.array:
+        return mx.array(self._mask_np_cache(states))
 
     def _mark_target_bytes(self, mask: np.ndarray, targets: tuple[bytes, ...], st: tuple) -> None:
         """Mark all tokens in vocab matching a prefix of any target, or starting with a target + valid suffix."""

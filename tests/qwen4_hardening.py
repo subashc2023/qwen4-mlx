@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import queue
 import socket
 import struct
@@ -1699,6 +1700,382 @@ def test_wave6_moe_fusion() -> None:
             check(mxa == 0.0, f"K.moe_unperm_out ({y_dt}, {sh_dt}) bit-identical to _moe_out (maxdiff={mxa:.2e})")
 
 
+def test_wave7_indexer_and_constrained_spec() -> None:
+    """Verify Wave 7 fused indexer scoring (`K.index_scores_many`) and constrained DFlash2 speculative decoding."""
+    from qwen4.dflash import DFlashRunner
+    from qwen4.json_fsm import JsonFsm, VocabIndex, compile_schema
+    from qwen4.server import Chooser, Sampling
+
+    # --- 1. K.index_scores_many: NAX + simdgroup fallback + generic fallback ---
+    rng = np.random.default_rng(707)
+    cases = [
+        (0, 10, 4, 128, 0, 4, None, 0),
+        (10, 0, 4, 128, 0, 4, None, 0),
+        (1, 1, 4, 128, 3, 4, None, 0),
+        (3, 70, 4, 128, 0, 4, None, 0),           # causal_skip (max_nvis=0 < nb=70)
+        (7, 31, 4, 128, 0, 4, None, 0),
+        (130, 513, 4, 128, 0, 4, None, 0),        # causal_skip on NAX + simdgroup (max_nvis<=32 << nb=513)
+        (65, 513, 4, 128, 2048, 4, None, 0),
+        (130, 1024, 4, 128, 0, 0, None, 0),
+        (130, 1024, 4, 128, 4096, 4, 500, 317),   # unaligned 2-seg
+        (130, 1024, 4, 128, 4096, 4, 512, 320),   # 64-aligned 2-seg (NAX f32 2-seg)
+        (65, 513, 4, 128, 2048, 4, 513, 513),     # pb == nb
+        (65, 513, 4, 128, 2048, 4, 513, 0),       # pb == 0
+        (70, 100, 1, 128, 400, 4, None, 0),       # IH = 1
+        (70, 100, 4, 32, 400, 4, None, 0),        # ID = 32
+        (70, 100, 4, 48, 400, 4, None, 0),        # ID = 48 (generic fallback)
+    ]
+
+    def _run_iscore_cases(label: str) -> None:
+        for T, nb, IH, ID, pos0, kp, pre_cap, pb in cases:
+            iq = mx.array(rng.standard_normal((T, IH, ID), dtype=np.float32))
+            pooled = mx.array(rng.standard_normal((max(nb - pb, 0) + 11, ID), dtype=np.float32))
+            pref = mx.array(rng.standard_normal((pre_cap, ID), dtype=np.float32)) if pre_cap is not None else None
+            if T == 0 or nb == 0:
+                ref_np = np.zeros((T, nb), dtype=np.float32)
+            else:
+                if pref is not None and pb > 0:
+                    keys = pref[:nb] if pb >= nb else mx.concatenate([pref[:pb], pooled[: nb - pb]], axis=0)
+                else:
+                    keys = pooled[:nb]
+                ref = mx.maximum(iq.reshape(-1, ID) @ keys.T, 0.0).reshape(T, IH, nb).sum(axis=1) / math.sqrt(ID)
+                if kp > 0:
+                    nvis = (mx.arange(T, dtype=mx.uint32) + pos0 + 1) // kp
+                    ref = mx.where(mx.arange(nb, dtype=mx.uint32)[None, :] < nvis[:, None], ref, mx.array(0.0, dtype=mx.float32))
+                mx.eval(ref)
+                ref_np = np.array(ref)
+            for fast in (False, True):
+                got = K.index_scores_many(iq, pooled, nb, pos0=pos0, KPOOL=kp, pref_pooled=pref, pb=pb, fast=fast)
+                mx.eval(got)
+                got_np = np.array(got)
+                check(got_np.shape == ref_np.shape, f"index_scores_many[{label}] shape {(T, nb, fast)}")
+                if T == 0 or nb == 0:
+                    continue
+                check(not np.isnan(got_np).any(), f"index_scores_many[{label}] finite {(T, nb, fast)}")
+                if kp > 0:
+                    nvis_np = (np.arange(T) + pos0 + 1) // kp
+                    invis = np.arange(nb)[None, :] >= nvis_np[:, None]
+                    check(bool(np.all(got_np[invis] == 0.0)), f"index_scores_many[{label}] causal zero {(T, nb, fast)}")
+                max_abs = float(np.max(np.abs(got_np - ref_np)))
+                tol = 1e-4 if not fast else 3e-3 * max(1.0, float(np.max(np.abs(ref_np))))
+                check(max_abs <= tol, f"index_scores_many[{label}] parity {(T, nb, IH, ID, pb, fast)} err={max_abs:.2e}")
+
+    _run_iscore_cases("default")
+    # Also verify >65504 clamp finiteness on fast=True (NAX and simdgroup)
+    iq_big = mx.full((65, 4, 128), 1e5, dtype=mx.float32)
+    k_big = mx.full((128, 128), 1e5, dtype=mx.float32)
+    sc_big_nax = K.index_scores_many(iq_big, k_big, 128, pos0=512, KPOOL=4, fast=True)
+    mx.eval(sc_big_nax)
+    check(bool(mx.isfinite(sc_big_nax).all().item()), "index_scores_many[NAX fast=True] clamps >65504 cleanly (finite)")
+    saved_nax = K._NAX_OK
+    try:
+        K._NAX_OK = False
+        _run_iscore_cases("simdgroup")
+        sc_big_sg = K.index_scores_many(iq_big, k_big, 128, pos0=512, KPOOL=4, fast=True)
+        mx.eval(sc_big_sg)
+        check(bool(mx.isfinite(sc_big_sg).all().item()), "index_scores_many[simdgroup fast=True] clamps >65504 cleanly (finite)")
+    finally:
+        K._NAX_OK = saved_nax
+
+    # --- 2. Constrained Speculative Decoding (synthetic compact tokenizer + real JsonFsm) ---
+    # Vocab size V = 24, with stop_id = 23 (>= simulated V_d = 20 so stop_id & rare token >= V_d are tested).
+    tok_table = [
+        b"{", b"}", b'"', b":", b",", b" ", b"a", b"b", b"c", b"1", b"2", b"3",
+        b'{"', b'":', b'a"', b'b"', b'","', b'"}', b'1}', b'2}',  # 0..19 (within V_d=20)
+        b"9", b"9}", b"z", b"<|im_end|>",  # 20..23 (>= V_d=20; 23 is stop_id)
+    ]
+    STOP_ID = 23
+    V_SIM = len(tok_table)
+
+    class _MockEnc:
+        n_vocab = V_SIM
+        def decode_single_token_bytes(self, tid: int) -> bytes:
+            return tok_table[tid]
+
+    mock_tok = SimpleNamespace(enc=_MockEnc(), special={"<|im_end|>": STOP_ID}, im_end=STOP_ID)
+    vocab = VocabIndex(mock_tok)
+    schema = compile_schema({
+        "type": "object",
+        "properties": {"a": {"type": "integer"}, "b": {"type": "string", "enum": ["a", "b", "z"]}},
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    })
+
+    # 2a. JsonFsm pure transitions & split caches
+    fsm = JsonFsm(vocab, schema, STOP_ID)
+    st0 = fsm.states
+    m_np = fsm.mask_np(st0)
+    m_mx = fsm.mask_mx(st0)
+    check(not m_np.flags.writeable, "JsonFsm.mask_np returns read-only ndarray")
+    check(bool(np.array_equal(m_np, np.array(m_mx))), "JsonFsm.mask_np equals mask_mx")
+    st1 = fsm.next_states(st0, 12)  # '{"'
+    check(st1 is not None and fsm.states == st0, "JsonFsm.next_states is pure (does not mutate fsm.states)")
+    check(fsm.next_states(st0, STOP_ID) is None and fsm.next_states(st0, 1) is None, "JsonFsm.next_states returns None on stop/invalid")
+    sm = np.array(fsm.stop_only_mask())
+    check(int(sm.sum()) == 1 and bool(sm[STOP_ID]), "JsonFsm.stop_only_mask is one-hot at stop_id")
+
+    # 2b. DFlashRunner._walk_greedy and _walk_spec with JsonFsm & ban
+    runner = object.__new__(DFlashRunner)
+    runner.min_sure = 0.05
+    runner.MIN_VALID_MASS = DFlashRunner.MIN_VALID_MASS
+
+    # Construct a 5-slot lattice where invalid tokens have higher raw scores than valid tokens in some slots,
+    # and slot 4 follows a complete JSON value ('{"a":1,"b":"a"}') so is_done_states stops drafting.
+    # Valid chain: slot0='{"'(12), slot1='a"'(14), slot2=':'(3), slot3='1'(9), slot4=','(4)
+    cand = np.tile(np.arange(16, dtype=np.uint32), (5, 1))
+    score = np.full((5, 16, 16), -6.0, dtype=np.float32)
+    # Slot 0: invalid '}'(1) has score 1.5, valid '{"'(12) has score 1.0 (v_mass ~ 0.37 >= 0.05)
+    score[0, :, 1] = 1.5
+    score[0, :, 12] = 1.0
+    # Slot 1: valid 'a"'(14) has score 3.0, invalid 'b"'(15) (schema allows 'b' too! Let's ban 15 to test ban)
+    score[1, 12, 15] = 4.0
+    score[1, 12, 14] = 3.0
+    # Slot 2: valid ':'(3) has score 3.0
+    score[2, 14, 3] = 3.0
+    # Slot 3: valid '1'(9) has score 3.0
+    score[3, 3, 9] = 3.0
+    # Slot 4: invalid '}'(1) has huge score 10.0 so valid ','(4) at score 0.0 has v_mass << 0.05 -> early stop!
+    score[4, 9, 1] = 10.0
+    score[4, 9, 4] = 0.0
+
+    fsm_w = JsonFsm(vocab, schema, STOP_ID)
+    g_out = runner._walk_greedy(cand, score, 5, fsm=fsm_w, ban={15})
+    check(g_out == [12, 14, 3, 9], f"_walk_greedy respects FSM+ban+MIN_VALID_MASS (got {g_out})")
+    check(fsm_w.states == st0, "_walk_greedy does not mutate fsm.states")
+
+    # Test is_done_states early stop: craft complete JSON '{"a":1,"b":"a"}' -> advance to '{"a":1,"b":"' then draft 'a' + '"}'
+    fsm_done = JsonFsm(vocab, schema, STOP_ID)
+    check(fsm_done.advance_bytes(b'{"a":1,"b":"'), "advance_bytes to closing string")
+    cand_d = np.tile(np.arange(16, dtype=np.uint32), (3, 1))
+    cand_d[0, 0] = 6   # 'a'
+    cand_d[1, 0] = 17  # '"}' -> completes root JSON!
+    cand_d[2, 0] = 5   # ' ' (whitespace would be allowed by PH_DONE, must NOT be drafted!)
+    score_d = np.full((3, 16, 16), -5.0, dtype=np.float32)
+    score_d[0, :, 0] = 5.0
+    score_d[1, 0, 0] = 5.0
+    score_d[2, 0, 0] = 5.0
+    d_out = runner._walk_greedy(cand_d, score_d, 3, fsm=fsm_done)
+    check(d_out == [6, 17], f"_walk_greedy stops immediately on is_done_states (got {d_out})")
+
+    # Test _walk_spec proposal q_p strictly zero on invalid/banned & sums to 1.0 on valid
+    ch_sp = Chooser(Sampling(temperature=0.8, top_k=0, top_p=1.0, min_p=0.0), seed=None, fsm=fsm_w, stop_id=STOP_ID)
+    ch_sp.fsm_active = True
+    ch_sp.draft_reset()
+    sp_out = runner._walk_spec(cand, score, 5, ch_sp, np.array([0.2, 0.2, 0.2, 0.2, 0.2], dtype=np.float32), fsm=fsm_w, ban={15})
+    check(len(sp_out) == 4 and sp_out[0] == 12 and sp_out[1] != 15, f"_walk_spec drafts valid unbanned tokens (got {sp_out})")
+    sb = ch_sp._spec_q
+    mx.eval(sb.d_toks, sb.q_ds, sb.q_ids, sb.q_p)
+    q_p_np = np.array(sb.q_p)
+    st_chk = fsm_w.states
+    for e_i in range(len(sp_out)):
+        m_e = fsm_w.mask_np(st_chk)[cand[e_i]].copy()
+        m_e[cand[e_i] == 15] = False
+        check(bool(np.all(q_p_np[e_i, ~m_e] == 0.0)), f"_walk_spec slot {e_i} has zero q_p on invalid/banned tokens")
+        check(abs(float(q_p_np[e_i].sum()) - 1.0) < 1e-5, f"_walk_spec slot {e_i} q_p sums to 1.0")
+        st_chk = fsm_w.next_states(st_chk, sp_out[e_i])
+
+    # 2c. Chooser.__call__ bit-exact equivalence (greedy, seeded, penalized) vs n_draft=0, including is_done bonus row
+    # Deterministic synthetic target model: logits[t] depends only on token history hash
+    def _synth_logits(hist: list[int]) -> mx.array:
+        h_rng = np.random.default_rng(1000 + sum((i + 1) * (t + 7) for i, t in enumerate(hist)))
+        return mx.array(h_rng.standard_normal(V_SIM).astype(np.float32))
+
+    def _run_plain(samp: Sampling, seed: int | None, ban=()) -> list[int]:
+        f = JsonFsm(vocab, schema, STOP_ID)
+        ch = Chooser(samp, seed, fsm=f, ban_tokens=ban, stop_id=STOP_ID)
+        ch.fsm_active = True
+        hist = []
+        for _ in range(25):
+            lg = _synth_logits(hist)[None]
+            p = ch(lg)
+            mx.eval(p)
+            t = int(p.tolist()[0])
+            hist.append(t)
+            if t == STOP_ID:
+                break
+            f.advance(t)
+        return hist
+
+    def _run_spec_coupled(samp: Sampling, seed: int | None, ban=(), draft_k: int = 4) -> list[int]:
+        f = JsonFsm(vocab, schema, STOP_ID)
+        ch = Chooser(samp, seed, fsm=f, ban_tokens=ban, stop_id=STOP_ID)
+        ch.fsm_active = True
+        hist = []
+        dr_rng = np.random.default_rng(999)
+        while len(hist) < 25:
+            if ch.constrained:
+                drafts = []
+            else:
+                # Build synthetic valid drafts (mix of matching and mismatching to exercise partial acceptance & rollback)
+                drafts, st_s = [], f.states
+                for _ in range(draft_k):
+                    if f.is_done_states(st_s):
+                        break
+                    m = f.mask_np(st_s).copy()
+                    for bt in ban:
+                        m[bt] = False
+                    # Pick from valid tokens < 20 (simulated V_d=20)
+                    v_ids = np.flatnonzero(m[:20])
+                    if len(v_ids) == 0:
+                        break
+                    # 50% pick argmax of true logits (high accept), 50% pick random valid (forces reject+rollback)
+                    lg_sim = np.array(_synth_logits(hist + drafts))
+                    if dr_rng.random() < 0.6:
+                        d_t = int(v_ids[int(np.argmax(lg_sim[v_ids]))])
+                    else:
+                        d_t = int(dr_rng.choice(v_ids))
+                    drafts.append(d_t)
+                    st_s = f.next_states(st_s, d_t)
+                    if st_s is None:
+                        break
+            rows = [_synth_logits(hist + drafts[:i]) for i in range(len(drafts) + 1)]
+            lg_b = mx.stack(rows, axis=0)
+            ch.set_drafts(drafts)
+            ps = ch(lg_b)
+            mx.eval(ps)
+            ys = ps.tolist()
+            a = 0
+            while a < len(drafts) and ys[a] == drafts[a] and drafts[a] != STOP_ID:
+                a += 1
+            if a < len(drafts):
+                ch.used(a + 1)
+            emitted = drafts[:a] + [ys[a]]
+            stopped = False
+            for t in emitted:
+                hist.append(t)
+                if t == STOP_ID or len(hist) >= 25:
+                    stopped = True
+                    break
+                f.advance(t)
+            if stopped:
+                break
+        return hist
+
+    for label, samp, seed, ban in (
+        ("greedy", Sampling(0.0, 1.0, 0, 0.0), None, ()),
+        ("seeded", Sampling(0.9, 0.92, 8, 0.05), 12345, ()),
+        ("penalized+seeded", Sampling(0.8, 0.95, 10, 0.0, presence=0.8, frequency=0.5), 54321, ()),
+        ("banned+seeded", Sampling(0.8, 1.0, 0, 0.0), 777, (15,)),
+    ):
+        seq_plain = _run_plain(samp, seed, ban)
+        seq_spec = _run_spec_coupled(samp, seed, ban, draft_k=4)
+        check(seq_plain == seq_spec, f"constrained spec {label} bit-exact to n_draft=0 ({seq_plain} vs {seq_spec})")
+        decoded = b"".join(tok_table[t] for t in seq_spec if t != STOP_ID).decode("utf-8")
+        obj = json.loads(decoded)
+        check(isinstance(obj["a"], int) and obj["b"] in ("a", "b", "z"), f"constrained spec {label} valid schema JSON: {decoded!r}")
+
+    # Missing drafts assert guard on n_rows > 1 with fsm_active=True
+    f_err = JsonFsm(vocab, schema, STOP_ID)
+    ch_err = Chooser(Sampling(0.0, 1.0, 0, 0.0), None, fsm=f_err, stop_id=STOP_ID)
+    ch_err.fsm_active = True
+    try:
+        ch_err(mx.zeros((3, V_SIM), dtype=mx.float32))
+        check(False, "Chooser.__call__ must reject n_rows > 1 without drafts when fsm_active")
+    except AssertionError:
+        check(True, "Chooser.__call__ asserts when drafts missing on n_rows > 1 with fsm_active")
+
+    # 2d. Monte Carlo zero-bias check of constrained Leviathan _spec_verify (dense top_k=0 AND sparse top_k=8,
+    # including valid token >= V_d and 1-valid-token / is_done_states bonus row)
+    f_mc = JsonFsm(vocab, schema, STOP_ID)
+    check(f_mc.advance_bytes(b'{"a":1,"b":"'), "MC setup advance_bytes")
+    raw_row0 = mx.array(np.linspace(-1.0, 1.5, V_SIM, dtype=np.float32))  # token 22 ('z' >= V_d) has high logit!
+    raw_row1 = mx.array(np.linspace(1.0, -1.0, V_SIM, dtype=np.float32))
+    raw_row2 = mx.array(np.zeros(V_SIM, dtype=np.float32))
+    m0 = f_mc.mask_mx(f_mc.states)
+    lg0_masked = mx.where(m0[None, :], raw_row0[None, :], -mx.inf)
+    cand_mc = np.tile(np.arange(16, dtype=np.uint32), (2, 1))
+    cand_mc[1, 0] = 17  # '"}'
+    score_mc = np.full((2, 16, 16), -2.0, dtype=np.float32)
+    score_mc[0, :, 6] = 1.2   # 'a'
+    score_mc[0, :, 7] = 0.8   # 'b'
+    score_mc[0, :, 14] = 0.4  # 'a"'
+    score_mc[0, :, 15] = 0.2  # 'b"'
+    score_mc[1, :, 0] = 2.5   # '"}' (closes root JSON!)
+
+    for tk_label, top_k_val in (("dense top_k=0", 0), ("sparse top_k=8", 8)):
+        samp_mc = Sampling(temperature=0.9, top_k=top_k_val, top_p=0.95, min_p=0.05)
+        p_ids0, p_p0, _ = _filtered_dist(lg0_masked, samp_mc)
+        mx.eval(p_p0)
+        p0_ref = np.zeros(V_SIM, dtype=np.float64)
+        if p_ids0 is not None:
+            mx.eval(p_ids0)
+            p0_ref[np.array(p_ids0[0])] = np.array(p_p0[0])
+        else:
+            p0_ref[:] = np.array(p_p0[0])
+        check(p0_ref[22] > 0.1, f"MC ({tk_label}) ensures token >= V_d has significant mass ({p0_ref[22]:.3f})")
+
+        ch_mc = Chooser(samp_mc, seed=None, fsm=f_mc, stop_id=STOP_ID)
+        ch_mc.fsm_active = True
+        check(ch_mc.speculative and not ch_mc.constrained, f"constrained Leviathan ({tk_label}) speculative=True, constrained=False")
+        N_MC = 2500
+        counts0 = np.zeros(V_SIM, dtype=np.int64)
+        done_bonus_checked = invalid_cnt = bad_bonus_cnt = 0
+        for _ in range(N_MC):
+            ch_mc.draft_reset()
+            u = ch_mc.draft_uniforms(2)
+            mx.eval(u)
+            ds = runner._walk_spec(cand_mc, score_mc, 2, ch_mc, np.array(u), fsm=f_mc)
+            lg_stack = mx.stack([raw_row0, raw_row1, raw_row2][: len(ds) + 1], axis=0)
+            ch_mc.set_drafts(ds)
+            ps = ch_mc(lg_stack)
+            mx.eval(ps)
+            ys = ps.tolist()
+            t0 = ys[0]
+            if not bool(f_mc.mask_np(f_mc.states)[t0]):
+                invalid_cnt += 1
+            counts0[t0] += 1
+            if len(ds) == 2 and ds == [6, 17] and ys[0] == 6 and ys[1] == 17:
+                if ys[2] != STOP_ID:
+                    bad_bonus_cnt += 1
+                done_bonus_checked += 1
+        emp0 = counts0 / float(N_MC)
+        tv = 0.5 * float(np.abs(emp0 - p0_ref).sum())
+        check(invalid_cnt == 0 and bad_bonus_cnt == 0 and tv < 0.03 and done_bonus_checked > 0,
+              f"constrained Leviathan ({tk_label}) unbiased (TV={tv:.4f}, tok22 emp={emp0[22]:.3f} vs ref={p0_ref[22]:.3f}, done_bonus={done_bonus_checked}, invalid={invalid_cnt}, bad_bonus={bad_bonus_cnt})")
+
+    # 2e. Mixed B=2 (constrained + unconstrained) through step.advance plumbing
+    seen_draft_kw = {}
+    def _mock_draft_many(states, anchors, widths, picks=None, fsms=None, bans=None):
+        seen_draft_kw["fsms"] = fsms
+        seen_draft_kw["bans"] = bans
+        return [[12, 14], [7, 8]]
+    fake_runner = SimpleNamespace(D=SimpleNamespace(block=8), draft_many=_mock_draft_many, buf_flush=99)
+    fake_m = SimpleNamespace(ple_rows_after=lambda toks, add: [], ple_hint=lambda rows: None)
+    f_mix = JsonFsm(vocab, schema, STOP_ID)
+    ch_mix0 = Chooser(Sampling(0.0, 1.0, 0, 0.0), None, fsm=f_mix, stop_id=STOP_ID); ch_mix0.fsm_active = True
+    ch_mix1 = Chooser(Sampling(0.0, 1.0, 0, 0.0), None, stop_id=STOP_ID)
+    s_mix = [
+        SimpleNamespace(model=fake_m, cache=SimpleNamespace(tokens=[]), stepper=SimpleNamespace(dflash=fake_runner),
+                        dflash=SimpleNamespace(buf_n=0), accept=lambda a: None)
+        for _ in range(2)
+    ]
+    lns_mix = [step_mod.Lane(s_mix[0], ch_mix0, 7), step_mod.Lane(s_mix[1], ch_mix1, 7)]
+    lns_mix[0].t, lns_mix[1].t = 0, 0
+    orig_vm = step_mod.verify_many
+    try:
+        def _mock_vm(sessions, fed, chooses):
+            # Build logits favoring the drafted tokens for lane 0 & lane 1 and verify ch.set_drafts works
+            outs_l = []
+            for ch_i, toks_i in zip(chooses, fed):
+                lg_i = mx.full((len(toks_i), V_SIM), -5.0, dtype=mx.float32)
+                for r_idx, t_next in enumerate(toks_i[1:] + [3]):
+                    lg_i[r_idx, t_next] = 5.0
+                if hasattr(ch_i, "set_drafts"):
+                    ch_i.set_drafts(toks_i[1:])
+                outs_l.append(ch_i(lg_i))
+            ps = mx.concatenate(outs_l)
+            mx.eval(ps)
+            return None, ps.tolist()
+        step_mod.verify_many = _mock_vm
+        got_mix = step_mod.advance(lns_mix, (STOP_ID,), draft=True)
+    finally:
+        step_mod.verify_many = orig_vm
+    check(seen_draft_kw.get("fsms") == [f_mix, None] and seen_draft_kw.get("bans") is None,
+          f"step.advance mixed B=2 forwards [fsm, None] cleanly ({seen_draft_kw})")
+    check(got_mix[0] == [12, 14, 3] and got_mix[1] == [7, 8, 3],
+          f"step.advance mixed B=2 verifies per-row FSM + unconstrained lanes ({got_mix})")
+
+
 def main() -> None:
     test_read_only_head()
     test_attn_prep_all_offsets()
@@ -1711,6 +2088,7 @@ def main() -> None:
     test_wave4_dflash_v2_and_vision()
     test_wave5_high_roi()
     test_wave6_moe_fusion()
+    test_wave7_indexer_and_constrained_spec()
     print("FAILED: " + ", ".join(FAILS) if FAILS else "all ok")
     sys.exit(1 if FAILS else 0)
 
