@@ -230,7 +230,7 @@ def stored(steppers: dict, tok: Qwen4Tokenizer) -> None:
             f16.prefill(ids[:2900])
             store.save(f16, path)
             took = store.load(st, path).session
-            assert took.cache.layers[3].kv.dtype == mx.int8 and took.cache.layers[3].kidx.dtype == mx.float16
+            assert took.cache.layers[3].kv.dtype == mx.int8 and took.cache.kidx_tail[0].shape == (st.cfg.kpool - 1, st.cfg.idx_dim) and took.cache.kidx_tail[0].dtype == mx.float32
             kl, agree = compare(logp(list(f16.step(ids[2900:2932]))), logp(list(took.step(ids[2900:2932]))))
             print(f"    a float16 file read into the 8-bit cache: KL mean {kl.mean():.2e} from the float16 session over 32 tokens, top-1 {agree}/32")
             if not kl.mean() < 5e-2:

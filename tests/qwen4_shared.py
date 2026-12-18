@@ -168,7 +168,7 @@ def memory_test(st: Stepper, tok: Qwen4Tokenizer, ctx: int) -> int:
     fails += measured("a fork of the kept turn: 256 tokens read, 8 passes", next_request, bufs // 8 + GB, bufs)
     fails += check("all of them on one set of buffers", len({id(x.cache.shared) for x in (s, state["r"], *kept.values())}) == 1)
 
-    def branch():  # an earlier snapshot goes another way: it must copy its rows (once)
+    def branch():  # an earlier snapshot goes another way: shares the frozen prefix zero-copy, allocates only a tiny suffix
         r = kept["prompt"].fork()
         ln = step.Lane(r, choose, 1)
         ln.start(lg)
@@ -183,9 +183,9 @@ def memory_test(st: Stepper, tok: Qwen4Tokenizer, ctx: int) -> int:
     branch()
     mx.synchronize()
     grew = mx.get_active_memory() - a0
-    ok = 0.8 * bufs < grew < 1.2 * bufs + GB and state["b"].cache.shared is not s.cache.shared
+    ok = grew < bufs // 8 + 256 * 2**20 and state["b"].cache.shared is not s.cache.shared and state["b"].cache.prefix_n > 0
     fails += not ok
-    print(f"{'a fork of the earlier snapshot: its own rows, 8 passes':58s} {(time.perf_counter() - t0) * 1e3:8.1f} ms; memory in use grew {grew / GB:5.2f} GB  {'ok' if ok else 'WRONG'}", flush=True)
+    print(f"{'a fork of the earlier snapshot: shared prefix, 8 passes':58s} {(time.perf_counter() - t0) * 1e3:8.1f} ms; memory in use grew {grew / GB:5.2f} GB  {'ok' if ok else 'WRONG'}", flush=True)
     return fails
 
 

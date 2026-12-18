@@ -187,6 +187,7 @@ def main(argv=None) -> None:
     s.add_argument("--guest-cache-gb", type=float, default=8.0, help="memory for the guests' kept sessions (default 8)")
     s.add_argument("--pool-port", type=int, default=None, help="a listener for a second class of guests (a pool of workers): its own limit and kept sessions, after host requests")
     s.add_argument("--pool-parallel", type=int, default=4, help="most pool requests in flight (default 4)")
+    s.add_argument("--pool-cache-gb", type=float, default=None, help="memory for the pool's kept sessions (default: --guest-cache-gb)")
     s.add_argument("--quiet", action="store_true")
 
     c = sub.add_parser("chat", help="talk to the model in the terminal")

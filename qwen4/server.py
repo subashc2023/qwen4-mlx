@@ -185,6 +185,41 @@ def sample(logits: mx.array, s: Sampling, key: mx.array) -> mx.array:
     return sample_rows(logits[None], s, [key])[0]
 
 
+SPEC_SPARSE_MAX = 256
+
+
+def _filtered_dist(logits: mx.array, s: Sampling) -> tuple[mx.array | None, mx.array, mx.array]:
+    """Filtered sampling distribution for logits [n, V]: temperature, top_k, top_p, min_p.
+    Returns (ids [n, K] uint32 or None, probs [n, K or V], masked_lg [n, K or V]).
+    Uses sparse K-element representation when 0 < top_k <= SPEC_SPARSE_MAX and top_k < V, else dense token-id order."""
+    n, V = logits.shape
+    lg = logits.astype(mx.float32) / s.temperature
+    sparse = 0 < s.top_k <= SPEC_SPARSE_MAX and s.top_k < V
+    idx = None
+    if 0 < s.top_k < V:
+        idx = top_k(lg, s.top_k)
+        lg = mx.take_along_axis(lg, idx, axis=-1)
+    order = None
+    if s.top_p < 1.0 or s.min_p > 0.0:
+        order = mx.argsort(-lg, axis=-1)
+        lg = mx.take_along_axis(lg, order, axis=-1)
+        p = mx.softmax(lg, axis=-1)
+        keep = (mx.cumsum(p, axis=-1) - p) < s.top_p
+        if s.min_p > 0.0:
+            keep = keep & (p >= s.min_p * p[:, :1])
+        lg = mx.where(keep, lg, -mx.inf)
+    probs = mx.softmax(lg, axis=-1)
+    if sparse:
+        ids = idx if order is None else mx.take_along_axis(idx, order, axis=-1)
+        return ids.astype(mx.uint32), probs, lg
+    ids = order if idx is None else (idx if order is None else mx.take_along_axis(idx, order, axis=-1))
+    if ids is None:
+        return None, probs, lg
+    p_full = mx.put_along_axis(mx.zeros((n, V), dtype=mx.float32), ids.astype(mx.int32), probs, axis=-1)
+    lg_full = mx.put_along_axis(mx.full((n, V), -mx.inf, dtype=mx.float32), ids.astype(mx.int32), lg, axis=-1)
+    return None, p_full, lg_full
+
+
 class StopText:
     """Finds a request's stop strings in the content it generates, as it streams: a tail that could be the start of
     one is held back until the next text says whether it is."""
@@ -256,6 +291,7 @@ class Kept:
         self.np = np.asarray(tokens, dtype=np.int32)
         self.key = (mark, tuple(tokens))  # its key on a shelf, built once (a tuple does not keep its hash: 0.2 ms at 150k tokens)
         self.own = max(0, nbytes - session.attn_nbytes())  # without the attention buffers, which kept sessions may share
+        self.suffix_attn = session.suffix_attn_nbytes() if hasattr(session, "suffix_attn_nbytes") else (nbytes - self.own)
         self.under: list[Kept] = []  # the other kept sessions a request extending this one could start from instead
 
     def extends(self, o: "Kept") -> bool:
@@ -297,12 +333,18 @@ class Shelf:
         self.max_entries, self.max_bytes = max_entries, max_bytes
 
     def nbytes(self) -> int:
-        """Bytes held: each session's own states, and each set of attention buffers once (the kept sessions of one
-        conversation share theirs, which grow as it goes on)."""
+        """Bytes held: each session's own states, and each set of attention buffers (both suffix and shared
+        read-only prefix) once across all kept sessions."""
         shared: dict[int, int] = {}
         for e in list(self.items.values()):
-            k = id(e.session.cache.shared)
-            shared[k] = max(shared.get(k, 0), e.nbytes - e.own, e.session.attn_nbytes())
+            sh = e.session.cache.shared
+            k = id(sh)
+            cur = e.session.suffix_attn_nbytes() if hasattr(e.session, "suffix_attn_nbytes") else e.session.attn_nbytes()
+            shared[k] = max(shared.get(k, 0), e.suffix_attn, cur)
+            psh = getattr(sh, "prefix_shared", None)
+            if psh is not None:
+                pk = id(psh)
+                shared[pk] = max(shared.get(pk, 0), getattr(sh, "prefix_bytes", 0))
         return sum(e.own for e in list(self.items.values())) + sum(shared.values())
 
     def rebuild(self, e: Kept) -> int:
@@ -330,6 +372,8 @@ class Shelf:
         return max((common(e.np, tokens) for e in self.items.values()), default=0)
 
     def put(self, kind, tokens, session, logits, mark=None) -> None:
+        if hasattr(session, "compact_states"):
+            session.compact_states()
         new = Kept(kind, list(tokens), session, logits, session.nbytes(), mark)
         if new.key in self.items:
             self._remove(new.key)
@@ -480,30 +524,137 @@ class Chooser:
     def __init__(self, sampling: Sampling, seed: int | None, top: int | None = None, keep: bool = False, seen=()):
         """seen: tokens of the answer that are already in the prompt (an unfinished turn going on), for the penalties."""
         self.sampling = sampling
+        self.penalized = bool(sampling.presence or sampling.frequency)
+        # unseeded stochastic unpenalized requests use exact Leviathan speculative rejection sampling; seeded, greedy
+        # and penalized requests keep exact-match coupling so seeded runs stay invariant to batching and draft depth
+        self.speculative = seed is None and sampling.temperature > 0 and not self.penalized
         self.key = mx.random.key(seed if seed is not None else int.from_bytes(uuid.uuid4().bytes[:4], "little"))
         self.top = top  # report each pick's log-probability and entropy with this many alternatives (None: nothing)
         self.keep = keep  # hold on to the logits last chosen from (`lg`), for a session kept mid-turn
         self.lg = self.stats = None
         self._keys = [self.key]
-        self.penalized = bool(sampling.presence or sampling.frequency)
         self.counts: dict[int, int] = {}  # the answer's tokens so far, and how often each is there (with penalties only)
         for t in seen:
             self.counts[t] = self.counts.get(t, 0) + 1
         self._last = None  # the last call's picks and how many of them were kept, not yet in `counts`
+        self._pen: mx.array | None = None
+        self._cnt: mx.array | None = None
+        self._dirty_pen: list[int] = list(self.counts)
+        self._dirty_cnt: list[int] = list(self.counts)
+        self._spec_q: list | None = None
+
+    def draft_reset(self) -> None:
+        self._spec_q = []
+
+    def draft_pick(self, logits_1d: mx.array) -> mx.array:
+        """Sample a draft token from the drafter's filtered distribution and record (d, q(d), q) lazily."""
+        if self._spec_q is None:
+            self._spec_q = []
+        ids, probs, mlg = _filtered_dist(logits_1d[None], self.sampling)
+        self.key, sub = mx.random.split(self.key)
+        pick = mx.random.categorical(mlg[0], key=sub)
+        if ids is not None:
+            d_tok = ids[0][pick].astype(mx.uint32)
+            q_d = probs[0][pick]
+            q_ids, q_p = ids[0], probs[0]
+        else:
+            d_tok = pick.astype(mx.uint32)
+            q_d = probs[0][pick]
+            q_ids, q_p = None, probs[0]
+        self._spec_q.append((d_tok, q_d, q_ids, q_p))
+        return d_tok
+
+    def draft_arrays(self) -> list[mx.array]:
+        """Lazy draft distribution arrays to evaluate alongside the draft tokens (zero extra GPU syncs)."""
+        if not self._spec_q:
+            return []
+        return [a for tup in self._spec_q for a in tup if a is not None]
 
     def _fold(self) -> None:
         if self._last is not None:
             picks, n = self._last
             for t in picks.tolist()[:n]:
                 self.counts[t] = self.counts.get(t, 0) + 1
+                self._dirty_pen.append(t)
+                self._dirty_cnt.append(t)
             self._last = None
+
+    def _sync_pen(self, V: int, need_cnt: bool) -> None:
+        self._fold()
+        s = self.sampling
+        if self._pen is None or self._pen.shape[0] != V:
+            self._pen = mx.zeros((V,), dtype=mx.float32)
+            self._cnt = None
+            self._dirty_pen = list(self.counts)
+            self._dirty_cnt = list(self.counts)
+        if self._dirty_pen:
+            ids = list(dict.fromkeys(self._dirty_pen))
+            self._dirty_pen.clear()
+            idx = mx.array(ids, dtype=mx.int32)
+            c = mx.array([self.counts[t] for t in ids], dtype=mx.float32)
+            self._pen[idx] = s.presence * (c > 0) + s.frequency * c
+        if need_cnt:
+            if self._cnt is None:
+                self._cnt = mx.zeros((V,), dtype=mx.float32)
+                self._dirty_cnt = list(self.counts)
+            if self._dirty_cnt:
+                ids = list(dict.fromkeys(self._dirty_cnt))
+                self._dirty_cnt.clear()
+                self._cnt[mx.array(ids, dtype=mx.int32)] = mx.array([self.counts[t] for t in ids], dtype=mx.float32)
+
+    def _spec_verify(self, lg: mx.array, spec: list) -> mx.array:
+        """Exact Leviathan speculative rejection sampling for k drafted rows + 1 bonus row.
+        Exact even when drafter vocab V_d < V (tokens >= V_d have q(x) = 0, so residual keeps full p(x))."""
+        k = len(spec)
+        V = lg.shape[-1]
+        p_ids, p_p, p_lg = _filtered_dist(lg, self.sampling)
+        out = []
+        for i, (d_i, q_d, q_ids, q_p) in enumerate(spec):
+            self.key, sub_u, sub_c = mx.random.split(self.key, 3)
+            self._keys.append(self.key)
+            if p_ids is not None:
+                pi_ids, pi_p = p_ids[i], p_p[i]
+                p_d = ((pi_ids == d_i).astype(mx.float32) * pi_p).sum()
+                if q_ids is not None:
+                    q_on_p = ((pi_ids[:, None] == q_ids[None, :]).astype(mx.float32) * q_p[None, :]).sum(axis=-1)
+                else:
+                    V_d = q_p.shape[0]
+                    q_on_p = mx.where(pi_ids < V_d, q_p[mx.minimum(pi_ids, V_d - 1)], 0.0)
+                res = mx.maximum(pi_p - q_on_p, 0.0)
+                z = res.sum()
+                dist = mx.where(z > 0, res, pi_p)
+                corr_idx = mx.random.categorical(mx.where(dist > 0, mx.log(mx.maximum(dist, 1e-38)), -mx.inf), key=sub_c)
+                corr = pi_ids[corr_idx].astype(mx.uint32)
+            else:
+                pi_p = p_p[i]
+                p_d = pi_p[d_i]
+                if q_ids is not None:
+                    q_full = mx.put_along_axis(mx.zeros((V,), dtype=mx.float32), q_ids.astype(mx.int32), q_p, axis=-1)
+                    res = mx.maximum(pi_p - q_full, 0.0)
+                else:
+                    V_d = q_p.shape[0]
+                    res = mx.concatenate([mx.maximum(pi_p[:V_d] - q_p, 0.0), pi_p[V_d:]]) if V_d < V else mx.maximum(pi_p - q_p, 0.0)
+                z = res.sum()
+                dist = mx.where(z > 0, res, pi_p)
+                corr = mx.random.categorical(mx.where(dist > 0, mx.log(mx.maximum(dist, 1e-38)), -mx.inf), key=sub_c).astype(mx.uint32)
+            u_i = mx.random.uniform(shape=(), dtype=mx.float32, key=sub_u)
+            acc_i = (p_d > 0) & ((p_d >= q_d) | (u_i * q_d < p_d))
+            out.append(mx.where(acc_i, d_i, corr))
+        self.key, sub_b = mx.random.split(self.key)
+        self._keys.append(self.key)
+        b_pick = mx.random.categorical(p_lg[k], key=sub_b)
+        out.append(p_ids[k][b_pick].astype(mx.uint32) if p_ids is not None else b_pick.astype(mx.uint32))
+        return mx.stack(out)
 
     def __call__(self, lg: mx.array) -> mx.array:
         """A token from each row of lg [n, vocab], each with its own key. With penalties, row j is penalized for the
         answer so far plus the picks of rows 0..j-1: when row j is kept, those picks are the drafts it followed, so the
         tokens are the ones plain steps would have drawn."""
+        spec, self._spec_q = self._spec_q, None
         picks, self._keys = [], [self.key]
-        if not self.penalized:
+        if spec and len(spec) == lg.shape[0] - 1:
+            picks = self._spec_verify(lg, spec)
+        elif not self.penalized:
             subs = []
             for _ in range(lg.shape[0]):
                 self.key, sub = mx.random.split(self.key)
@@ -511,19 +662,24 @@ class Chooser:
                 subs.append(sub)
             picks = sample_rows(lg, self.sampling, subs)
         else:
-            self._fold()
+            V, n_rows = lg.shape[-1], lg.shape[0]
+            self._sync_pen(V, n_rows > 1)
             s = self.sampling
-            n = mx.zeros((lg.shape[-1],), dtype=mx.float32)
-            if self.counts:
-                n[mx.array(list(self.counts), dtype=mx.int32)] = mx.array(list(self.counts.values()), dtype=mx.float32)
-            for row in range(lg.shape[0]):  # one at a time: a row's penalties count the picks before it
+            X = lg.astype(mx.float32) - self._pen
+            for row in range(n_rows):  # one at a time: a row's penalties count the picks before it
                 self.key, sub = mx.random.split(self.key)
                 self._keys.append(self.key)
-                picks.append(sample(lg[row].astype(mx.float32) - (s.presence * (n > 0) + s.frequency * n), self.sampling, sub))
-                if row + 1 < lg.shape[0]:
-                    n = n + (mx.arange(lg.shape[-1]) == picks[-1])
+                if row == 0:
+                    x = X[0]
+                else:
+                    ps = mx.stack(picks).astype(mx.int32)
+                    extra = (ps[:, None] == ps[None, :]).sum(axis=1).astype(mx.float32)
+                    c = self._cnt[ps] + extra
+                    x = X[row]
+                    x[ps] = lg[row][ps].astype(mx.float32) - (s.presence * (c > 0) + s.frequency * c)
+                picks.append(sample(x, s, sub))
             picks = mx.stack(picks)
-            self._last = (picks, lg.shape[0])
+            self._last = (picks, n_rows)
         if self.keep:
             self.lg = lg
         if self.top is not None:  # under the model's own distribution: no temperature, nothing cut off
@@ -580,7 +736,8 @@ class Stream:
 class Engine:
     def __init__(self, stepper, tok: Qwen4Tokenizer, inbox: queue.Queue, cache_entries: int = 16, cache_gb: float = 8.0, log=print,
                  n_draft: int = 1, parallel: int = 4, memory_gb: float | None = None, guest_parallel: int | None = None, guest_cache_gb: float = 8.0, pool_parallel: int | None = None,
-                 cache_dir=None, cache_dir_gb: float = 64.0, cache_dir_min_tokens: int = 2048, cache_dir_on_unload: bool = False, mmproj=None):
+                 cache_dir=None, cache_dir_gb: float = 64.0, cache_dir_min_tokens: int = 2048, cache_dir_on_unload: bool = False, mmproj=None,
+                 pool_cache_gb: float | None = None):
         from . import step
 
         self.unload = threading.Event()  # set (POST /unload) to drop the model as soon as nothing is in flight or waiting
@@ -595,7 +752,7 @@ class Engine:
         self.enc = ChatEncoder(tok)
         self.shelf = Shelf(cache_entries, int(cache_gb * 2**30))
         self.guest_shelf = Shelf(16, int(guest_cache_gb * 2**30))
-        self.pool_shelf = Shelf(16, int(guest_cache_gb * 2**30))  # job.guest == "pool"
+        self.pool_shelf = Shelf(16, int((guest_cache_gb if pool_cache_gb is None else pool_cache_gb) * 2**30))  # job.guest == "pool"
         self.disk = DiskCache(stepper, cache_dir, int(cache_dir_gb * 2**30), cache_dir_min_tokens, log) if cache_dir else None
         self.disk_on_unload = cache_dir_on_unload
         self.memory_limit = int(memory_gb * 2**30) if memory_gb else None
@@ -604,6 +761,8 @@ class Engine:
         self.served = 0
         self.waiting: list[Job] = []
         self.streams: list[Stream] = []
+        self._health: dict = {}
+        self._publish_health()
 
     HEAD_MIN = 1024  # keep the session before a prompt's last message when that saves at least this many tokens
     ROWS_KEPT = 1 << 16  # image rows kept encoded (8 KB each): a conversation's images are read again whenever its prompt is
@@ -632,12 +791,12 @@ class Engine:
     # it saves. QWEN4_DRAFT_LANES overrides it.
     DRAFT_LANES = int(os.environ.get("QWEN4_DRAFT_LANES", 3))
     RESERVE_ANSWER = 4096  # answer tokens the buffers have room for when a prompt is read (they grow by a quarter past it)
+    GUEST_CHUNK = 512  # smaller chunk for guest/pool prompts while a host lane is actively decoding
 
-    @property
-    def health(self) -> dict:
+    def _compute_health(self) -> dict:
         reading = sum(st.lane is None for st in self.streams)
         return {"in_flight": len(self.streams), "reading": reading, "decoding": len(self.streams) - reading, "parallel": self.parallel,
-                "waiting": len(self.waiting) + self.inbox.qsize(), "kept_sessions": len(self.shelf.items),
+                "waiting": len(self.waiting), "kept_sessions": len(self.shelf.items),
                 "kept_gb": round(self.shelf.nbytes() / 2**30, 2), "served": self.served, "memory_gb": round(mx.get_active_memory() / 2**30, 1),
                 "memory": {**memory(), "limit": self.memory_limit},
                 "disk": None if self.disk is None else {"sessions": len(self.disk.items), "bytes": self.disk.nbytes},
@@ -645,6 +804,14 @@ class Engine:
                            "kept": len(self.guest_shelf.items), "kept_bytes": self.guest_shelf.nbytes()},
                 **({"pool": {"in_flight": self._guests_in_flight("pool"), "waiting": sum(j.guest == "pool" for j in self.waiting), "parallel": self.pool_parallel,
                              "kept": len(self.pool_shelf.items), "kept_bytes": self.pool_shelf.nbytes()}} if self.pool_parallel is not None else {})}
+
+    def _publish_health(self) -> None:
+        self._health = self._compute_health()
+
+    @property
+    def health(self) -> dict:
+        h = self._health
+        return {**h, "waiting": h["waiting"] + self.inbox.qsize()}
 
     def warm(self) -> None:
         """Trace what a first request needs before it arrives: the prompt pass, the step of one conversation with
@@ -661,6 +828,7 @@ class Engine:
             step.advance([lane])
         s.step([self.tok.im_end] + self.nl)
         mx.eval(s.step([self.tok.encode("!")[0]]))
+        self._publish_health()
 
     # --- the loop ------------------------------------------------------------------------
 
@@ -681,15 +849,18 @@ class Engine:
             elif idle_exit is not None and (time.perf_counter() - busy >= idle_exit or self.unload.is_set()):
                 self.asked = self.unload.is_set()
                 self.unload.clear()
+                self._publish_health()
                 return True
             elif idle_trim is not None and not trimmed and time.perf_counter() - busy >= idle_trim:
                 trimmed = True
                 cached = mx.get_cache_memory()
                 gc.collect()
                 mx.clear_cache()
+                self._publish_health()
                 if cached >= 1e8:
                     self.log(f"idle {time.perf_counter() - busy:.0f}s: returned {cached / 1e9:.1f} GB of MLX buffer cache; {mx.get_active_memory() / 1e9:.1f} GB still held")
             self._admit()
+            self._publish_health()
             if not self.streams:
                 continue
             budget = 0.0
@@ -697,10 +868,11 @@ class Engine:
                 self._drop(st)
             reading = [st for st in self.streams if st.lane is None]
             if reading:
-                st = min(reading, key=lambda x: len(x.job.tokens) - x.at)
+                st = min(reading, key=lambda x: (bool(x.job.guest), len(x.job.tokens) - x.at))
                 t0 = time.perf_counter()
                 self._guard(st, self._read, st)
                 budget = time.perf_counter() - t0
+                self._publish_health()
             t0 = time.perf_counter()
             while True:  # decode for as long as the chunk took (one round when nothing is being read)
                 lanes = [st for st in self.streams if st.lane is not None]
@@ -710,18 +882,21 @@ class Engine:
                 if time.perf_counter() - t0 >= budget:
                     break
             st = reading = lanes = None  # each holds streams, so sessions: not while waiting for the next request
+            self._publish_health()
+        self._drain_ahead()
         for job in self.waiting + [st.job for st in self.streams]:
             job.out.put(("error", 503, "the server is shutting down"))
         self.waiting, self.streams = [], []
+        self._publish_health()
         return False
 
     def stop(self) -> None:
         self.stopping.set()
 
-    def spill(self) -> tuple[int, int]:
+    def spill(self, abort=None) -> tuple[int, int]:
         """Write the host's kept sessions where a conversation stands to the cache dir: those no kept prompt snapshot
         extends (the end of each conversation's last prompt, and of its last turn when that is `min_tokens` longer),
-        least recently used first. Returns (files written, bytes)."""
+        least recently used first. Returns (files written, bytes). `abort()`: checked between files to cancel early."""
         if self.disk is None:
             return 0, 0
         items = list(self.shelf.items.values())
@@ -730,12 +905,21 @@ class Engine:
                 and not any(len(o.np) > len(e.np) and prefix(e.np, o.np) for o in prompts)]
         written = nbytes = 0
         for e in ends:
+            if abort is not None and abort():
+                break
             if self.disk.wants(e.tokens, e.nbytes) and self.disk.put(e.session, e.logits):
                 written, nbytes = written + 1, nbytes + e.nbytes
         return written, nbytes
 
+    def _drain_ahead(self) -> None:
+        for st in self.streams:
+            st.sess.cancel_ahead()
+        if self.stepper is not None and hasattr(self.stepper.model, "ple_drain"):
+            self.stepper.model.ple_drain()
+
     def close(self) -> None:
         """Let go of the model and every session, so that dropping the engine and the model frees their memory."""
+        self._drain_ahead()
         self.shelf.items.clear()
         self.guest_shelf.items.clear()
         self.pool_shelf.items.clear()
@@ -827,6 +1011,7 @@ class Engine:
             self._drop(st)
 
     def _drop(self, st: Stream) -> None:
+        st.sess.cancel_ahead()
         if st in self.streams:
             self.streams.remove(st)
             self.served += 1
@@ -869,6 +1054,11 @@ class Engine:
         if st.at == len(job.tokens):
             self._guard(st, self._start, st)
 
+    def _chunk_size(self, st: Stream) -> int:
+        if st.job.guest and any(o.lane is not None and not o.job.guest for o in self.streams):
+            return min(st.sess.prefill_chunk, self.GUEST_CHUNK)
+        return st.sess.prefill_chunk
+
     def _read(self, st: Stream) -> None:
         """Read the next chunk of a stream's prompt (up to the next cut); start decoding after the last."""
         job = st.job
@@ -877,8 +1067,9 @@ class Engine:
         self._room()
         # room for the rest of the prompt and the start of the answer at once (a no-op after the first chunk)
         st.sess.reserve(len(job.tokens) - st.at + min(job.max_tokens, self.RESERVE_ANSWER))
-        end = self._chunk_end(st, st.at)
-        nxt = self._chunk_end(st, end) if end < len(job.tokens) else end
+        chunk = self._chunk_size(st)
+        end = self._chunk_end(st, st.at, chunk)
+        nxt = self._chunk_end(st, end, chunk) if end < len(job.tokens) else end
         images = [(p.at - st.at, p.nx, p.ny, self._picture_rows(p)) for p in job.pictures if p.at < end and p.at + p.nx * p.ny > st.at]
         st.logits = st.sess.prefill(job.tokens[st.at : end], ahead=job.tokens[end:nxt] or None, images=images)  # the next chunk's n-gram rows read meanwhile
         st.at = end
@@ -888,9 +1079,10 @@ class Engine:
             self._start(st)
 
     @staticmethod
-    def _chunk_end(st: Stream, at: int) -> int:
+    def _chunk_end(st: Stream, at: int, chunk: int | None = None) -> int:
         """Where the prompt chunk starting at `at` ends: a chunk's length, a cut, or the prompt's end."""
-        return min([c for c in st.cuts if c > at] + [len(st.job.tokens), at + st.sess.prefill_chunk])
+        step = st.sess.prefill_chunk if chunk is None else chunk
+        return min([c for c in st.cuts if c > at] + [len(st.job.tokens), at + step])
 
     def _start(self, st: Stream) -> None:
         job = st.job
@@ -919,6 +1111,8 @@ class Engine:
                 live.append(st)
         if not live:
             return
+        for st in live:  # never draft past max_tokens (keeps resumable partial snapshots aligned and saves wasted work)
+            st.lane.n_draft = min(st.lane.n_draft, max(0, st.job.max_tokens - len(st.generated) - 1))
         try:
             got = self.step.advance([st.lane for st in live], self.tok.stop_ids, draft=len(live) <= self.DRAFT_LANES)
         except Exception as e:  # noqa: BLE001  (the sessions of a failed pass are not usable)
@@ -1083,8 +1277,9 @@ class App:
                  vision: bool = False, image_rows: int = 4096, voices=None):
         self.voices = Path(voices) if voices else None  # where `surgery.voice` names a file
         self._surgeries: OrderedDict[str, object] = OrderedDict()
+        self._surgery_lock = threading.Lock()
         self.vision, self.image_rows = vision, image_rows  # whether messages may hold images, and the most rows one takes
-        self.tok, self.enc = tok, ChatEncoder(tok)
+        self.tok = tok
         self.model_id, self.max_tokens, self.effort, self.api_key, self.log = model_id, max_tokens, effort, api_key, log
         self.engine: Engine | None = None
         self.state, self.memory = "loading", memory()  # what /health says while there is no engine
@@ -1168,7 +1363,10 @@ class App:
                 have = sorted(p.stem for p in self.voices.glob("*.npz")) if self.voices and self.voices.is_dir() else []
                 raise BadRequest(f"no voice {voice!r}" + (f"; there are: {', '.join(have)}" if have else " (the server has no --voices directory, or it is empty)"))
         mark = json.dumps([voice, path.stat().st_mtime_ns if path else 0, sorted(set(layers)), strength, sorted(set(streams)), gain])
-        got = self._surgeries.get(mark)
+        with self._surgery_lock:
+            got = self._surgeries.get(mark)
+            if got is not None:
+                self._surgeries.move_to_end(mark)
         if got is None:
             steer = None
             if path is not None and strength:
@@ -1179,9 +1377,15 @@ class App:
                 steer = np.zeros_like(v, dtype=np.float32)
                 for i in set(layers):
                     steer[i, sorted(set(streams))] = strength * v[i, sorted(set(streams))]
-            got = self._surgeries[mark] = Surgery(steer=steer, ple_gain=gain)
-            while len(self._surgeries) > 8:
-                self._surgeries.popitem(last=False)
+            built = Surgery(steer=steer, ple_gain=gain)
+            with self._surgery_lock:
+                got = self._surgeries.get(mark)
+                if got is None:
+                    got = self._surgeries[mark] = built
+                    while len(self._surgeries) > 8:
+                        self._surgeries.popitem(last=False)
+                else:
+                    self._surgeries.move_to_end(mark)
         return got, mark
 
     def job(self, body, guest: bool = False) -> Job:
@@ -1350,6 +1554,65 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"object": "list", "data": [{"id": app.model_id, "object": "model", "created": app.started, "owned_by": "qwen4"}]})
         self._fail(404, f"no such endpoint: GET {path}")
 
+    def _read_body(self) -> bytes:
+        """Read POST body via Transfer-Encoding: chunked or Content-Length, enforcing MAX_BODY."""
+        te_headers = self.headers.get_all("Transfer-Encoding") or []
+        cl_headers = self.headers.get_all("Content-Length") or []
+        if te_headers and cl_headers:
+            raise BadRequest("cannot send both Transfer-Encoding and Content-Length", 400)
+        if te_headers:
+            codings = [c.strip().lower() for h in te_headers for c in h.split(",") if c.strip()]
+            if not codings:
+                raise BadRequest("empty Transfer-Encoding header", 400)
+            if codings != ["chunked"]:
+                raise BadRequest(f"unsupported Transfer-Encoding: {', '.join(te_headers)}", 501)
+            chunks, total = [], 0
+            while True:
+                line = self.rfile.readline(8192)
+                if not line or not line.endswith(b"\n"):
+                    raise BadRequest("malformed chunked request body", 400)
+                size_hex = line.split(b";", 1)[0].strip()
+                if not re.fullmatch(rb"[0-9a-fA-F]+", size_hex):
+                    raise BadRequest("invalid chunk size", 400)
+                n = int(size_hex, 16)
+                if n == 0:
+                    for _ in range(65):
+                        trailer = self.rfile.readline(8192)
+                        if not trailer or not trailer.endswith(b"\n"):
+                            raise BadRequest("truncated chunked trailer", 400)
+                        if trailer in (b"\r\n", b"\n"):
+                            break
+                    else:
+                        raise BadRequest("too many chunked trailers", 400)
+                    break
+                total += n
+                if total > MAX_BODY:
+                    raise BadRequest(f"the request body must be 1 to {MAX_BODY} bytes", 413)
+                data = self.rfile.read(n)
+                if len(data) != n:
+                    raise BadRequest("truncated chunked request body", 400)
+                end = self.rfile.readline(4)
+                if end not in (b"\r\n", b"\n"):
+                    raise BadRequest("missing chunk terminator", 400)
+                chunks.append(data)
+            if total == 0:
+                raise BadRequest(f"the request body must be 1 to {MAX_BODY} bytes", 400)
+            return b"".join(chunks)
+        if not cl_headers:
+            raise BadRequest("Content-Length is required", 411)
+        if len(cl_headers) > 1:
+            raise BadRequest("duplicate Content-Length headers", 400)
+        raw_cl = cl_headers[0].strip()
+        if not re.fullmatch(r"[0-9]+", raw_cl):
+            raise BadRequest("invalid Content-Length", 400)
+        length = int(raw_cl)
+        if not 0 < length <= MAX_BODY:
+            raise BadRequest(f"the request body must be 1 to {MAX_BODY} bytes", 413)
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise BadRequest("truncated request body", 400)
+        return raw
+
     def do_POST(self):
         path = self.path.split("?")[0].rstrip("/")
         app = self.app
@@ -1366,18 +1629,13 @@ class Handler(BaseHTTPRequestHandler):
                 engine.unload.set()
             return self._send(200, {"state": app.state, "unloading": engine is not None})
         try:
-            length = int(self.headers.get("Content-Length", ""))
-        except ValueError:
-            return self._fail(411, "Content-Length is required")
-        if not 0 < length <= MAX_BODY:
-            return self._fail(413, f"the request body must be 1 to {MAX_BODY} bytes")
-        try:
-            body = json.loads(self.rfile.read(length))
+            raw = self._read_body()
+            body = json.loads(raw)
             job = app.job(body, self.server.guest)
-        except ValueError:
-            return self._fail(400, "the request body is not valid JSON")
         except BadRequest as e:
             return self._fail(e.status, str(e))
+        except ValueError:
+            return self._fail(400, "the request body is not valid JSON")
         app.inbox.put(job)
         try:
             self._respond(job, bool(body.get("stream")), bool((body.get("stream_options") or {}).get("include_usage")))
@@ -1555,7 +1813,8 @@ def serve(args) -> None:
                 engine = Engine(stepper, tok, app.inbox, args.cache_entries, args.cache_gb, log, n_draft=args.draft if args.mtp else 0,
                                 parallel=args.parallel, memory_gb=args.memory_gb, guest_parallel=args.guest_parallel if args.guest_port is not None else None,
                                 pool_parallel=args.pool_parallel if getattr(args, "pool_port", None) is not None else None,
-                                guest_cache_gb=args.guest_cache_gb, cache_dir=args.cache_dir, cache_dir_gb=args.cache_dir_gb,
+                                guest_cache_gb=args.guest_cache_gb, pool_cache_gb=getattr(args, "pool_cache_gb", None),
+                                cache_dir=args.cache_dir, cache_dir_gb=args.cache_dir_gb,
                                 cache_dir_min_tokens=args.cache_dir_min_tokens, cache_dir_on_unload=args.cache_dir_on_unload, mmproj=getattr(args, "mmproj", None))
                 engine.warm()
             except Exception as e:  # noqa: BLE001
@@ -1574,23 +1833,36 @@ def serve(args) -> None:
                 continue
             if first is not None:
                 engine.waiting.append(first)
-            app.engine, app.state = engine, "ready"
             notes = [n for n in ("dense matrices at Q8_0" if args.q8 else "", "n-gram table BF16" if model.w.ple_form == "bf16" else "n-gram table NOT BF16 (the GGUF's own)",
                                  "prompts read fast (float16 products, TF32)" if args.fast_read else "", "8-bit attention cache" if args.kv == "q8" else "", f"MTP drafting, {args.draft} per pass" + (f" among the first {stepper.draft_vocab:,} ids" if stepper.draft_vocab < model.cfg.n_vocab else "") if args.mtp and args.draft else "",
                                  f"{engine.parallel} requests at once") if n]
             print(f"qwen4: loaded in {time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 2**30:.1f} GB"
                   f"{' (' + '; '.join(notes) + ')' if notes else ''}; {listening}", file=sys.stderr, flush=True)
-            idle = engine.run(idle_exit, idle_trim)
-            asked = engine.asked
-            app.engine = None
-            if idle:
-                app.memory, app.state = memory(), "unloading"  # a request from here on waits in the inbox and loads the model again
-            if engine.disk is not None and engine.disk_on_unload:
-                # also when stopped (SIGTERM, a restart): the kept sessions would be lost with the process. A file is
-                # written beside its name and renamed when done, so being killed part-way leaves no half file
-                t1 = time.perf_counter()
-                written, nbytes = engine.spill()
-                print(f"qwen4: wrote {written} kept sessions to the cache dir, {nbytes / 1e9:.1f} GB in {time.perf_counter() - t1:.1f}s", file=sys.stderr, flush=True)
+            while True:
+                app.engine, app.state = engine, "ready"
+                engine._publish_health()
+                idle = engine.run(idle_exit, idle_trim)
+                asked = engine.asked
+                if idle and not asked and not stopping.is_set() and not app.inbox.empty():
+                    continue  # a request arrived right as idle expired: stay loaded
+                app.engine = None
+                if idle:
+                    app.memory, app.state = memory(), "unloading"  # a request from here on waits in the inbox
+                if engine.disk is not None and engine.disk_on_unload:
+                    # also when stopped (SIGTERM, a restart): the kept sessions would be lost with the process. A file is
+                    # written beside its name and renamed when done, so being killed part-way leaves no half file
+                    abort = (lambda: not app.inbox.empty()) if (idle and not asked and not stopping.is_set()) else None
+                    t1 = time.perf_counter()
+                    written, nbytes = engine.spill(abort=abort)
+                    if written or not (abort is not None and abort()):
+                        print(f"qwen4: wrote {written} kept sessions to the cache dir, {nbytes / 1e9:.1f} GB in {time.perf_counter() - t1:.1f}s", file=sys.stderr, flush=True)
+                    if abort is not None and abort():
+                        print("qwen4: cancelled idle unload (a request arrived)", file=sys.stderr, flush=True)
+                        continue
+                if idle and not asked and not stopping.is_set() and not app.inbox.empty():
+                    print("qwen4: cancelled idle unload (a request arrived)", file=sys.stderr, flush=True)
+                    continue
+                break
             if not idle:
                 break
             engine.close()

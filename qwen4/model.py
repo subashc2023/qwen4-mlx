@@ -13,7 +13,7 @@ import mmap
 import threading
 import time
 import weakref
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import mlx.core as mx
@@ -454,9 +454,10 @@ class LinState:
 class AttnState:
     """Buffers with room for `Cache.cap` tokens; rows past `Cache.pos` are not part of the context."""
 
-    kv: mx.array | None = None  # [cap, 2, Hkv, D] keys (normed, rotated) and values, in Cache.kv_dtype (int8: [.., `K.kv_width`], `K.kv8`)
-    kidx: mx.array | None = None  # [cap, idx_dim] raw indexer keys, float32 (float16 beside an int8 kv: `K.kidx_dtype`)
-    pooled: mx.array | None = None  # [cap // kpool, idx_dim] the pooled, normed, rotated key of each complete block
+    kv: mx.array | None = None  # [suffix_cap, 2, Hkv, D] writable suffix (whole cache when prefix_n == 0; int8: [.., `K.kv_width`])
+    pooled: mx.array | None = None  # [suffix_cap // kpool, idx_dim] f32 writable suffix of pooled block keys
+    prefix_kv: mx.array | None = None  # [prefix_n, 2, Hkv, kv_width] read-only zero-copy view, or None iff prefix_n == 0
+    prefix_pooled: mx.array | None = None  # [prefix_n // kpool, idx_dim] f32 read-only zero-copy view, or None iff prefix_n == 0
 
 
 class Shared:
@@ -465,14 +466,21 @@ class Shared:
 
     A conversation only appends: the writer writes rows from its own position on, and every other cache on the
     buffers stands at or before that position and reads only its own rows. So a kept copy of a conversation costs
-    its small states, not the buffers (~32 KB a token), and the conversation goes on without copying them.
+    its small states, not the buffers (~13-23 KB a token), and the conversation goes on without copying them.
     `Qwen4.own` gives a cache that is about to write either the buffers (it is the writer, or there is none and
-    no cache stands past it) or a copy of its own rows.
+    no cache stands past it) or a writable suffix of its own (`detach`), sharing the frozen prefix zero-copy when
+    the shared prefix is at least `Qwen4.PREFIX_MIN` tokens. With `read_only=True`, no cache may ever write or
+    grow `kv`/`pooled` in place.
     """
 
-    def __init__(self, cap: int = 0):
-        self.cap = cap  # tokens the buffers have room for
-        self.writer = None  # weakref to the Cache that may write, if any
+    def __init__(self, cap: int = 0, read_only: bool = False,
+                 prefix_n: int = 0, prefix_shared: "Shared | None" = None, prefix_bytes: int = 0):
+        self.cap = cap  # suffix buffer token capacity (st.kv.shape[0])
+        self.read_only = read_only  # True: no cache may ever write or grow st.kv / st.pooled in place
+        self.prefix_n = prefix_n  # aligned read-only prefix length (multiple of kpool; 0 = single-segment)
+        self.prefix_shared = prefix_shared  # frozen Shared owning backing prefix buffers (for Shelf dedup; None iff prefix_n == 0)
+        self.prefix_bytes = prefix_bytes  # backing nbytes of prefix_shared (accurate even if prefix_kv is a shorter slice)
+        self.writer = None  # weakref to the Cache that may write suffix, if any
         self.members = weakref.WeakSet()
 
 
@@ -488,6 +496,7 @@ class Cache:
     tokens: list[int] = field(default_factory=list)  # every token so far, for the n-gram hash
     layers: list = field(default_factory=list)
     ple_hist: mx.array | None = None  # [(K-1)*ngram, hc*d] the n-gram conv's history
+    kidx_tail: list = field(default_factory=list)  # per attention layer: [kpool - 1, idx_dim] float32 raw indexer keys of the unfinished block
     shared: Shared = field(default_factory=Shared)
     kv_dtype: mx.Dtype = mx.float16
     # the MTP block (when the model has one): its own attention buffers, where row r holds the pair
@@ -495,6 +504,7 @@ class Cache:
     # mtp_hs holds the trunk's residuals of positions mtp_n .. pos - 1 (arrays [k, hc, d], in order),
     # waiting for their next token
     mtp: AttnState | None = None
+    mtp_kidx_tail: mx.array | None = None  # [kpool - 1, idx_dim] float32 raw indexer keys of the MTP block's unfinished block
     mtp_n: int = 0
     mtp_hs: list = field(default_factory=list)
     # the images in the context, in order: (first row, rows across, rows down). Their rows hold the vision
@@ -502,6 +512,7 @@ class Cache:
     images: list = field(default_factory=list)
     finite: mx.array | None = None  # after a chunk read with float16 products (`Qwen4.__call__`, x16): whether
     #   every residual of the chunk is finite, i.e. no product left float16's range (unevaluated; None otherwise)
+    _lin_sliced: bool = False  # True when `accept(a)` with NT > 1 left small states as views into [NT, ...] arrays
 
     def __post_init__(self):
         self.shared.members.add(self)
@@ -535,12 +546,17 @@ class Cache:
         return max((r0 + nx * ny for r0, nx, ny in self.images), default=0)
 
     @property
+    def prefix_n(self) -> int:
+        return self.shared.prefix_n
+
+    @property
     def cap(self) -> int:
-        return self.shared.cap
+        return self.shared.prefix_n + self.shared.cap
 
     @cap.setter
     def cap(self, n: int) -> None:
-        self.shared.cap = n
+        assert n >= self.shared.prefix_n, (n, self.shared.prefix_n)
+        self.shared.cap = n - self.shared.prefix_n
 
     def mtp_pending(self) -> mx.array | None:
         """The pending residuals as one array [pos - mtp_n, hc, d] (None if there are none)."""
@@ -756,6 +772,8 @@ class Qwen4:
         self.mtp = mtp
         self._inv_hc = mx.array(1.0 / self.cfg.hc)
         self._hc_shape = mx.zeros((self.cfg.hc,))
+        self._ple_cond = threading.Condition()
+        self._ple_active = 0
 
     @classmethod
     def from_gguf(cls, path: str, verbose: bool = False, dense_q8: bool = False, mtp_path: str | None = None, lora=None,
@@ -781,81 +799,203 @@ class Qwen4:
         return cls(w, load_mtp(mtp_path, cfg) if mtp_path else None)
 
     MARGIN = 16  # rows kept free at the end of the attention buffers (the decode step writes a few past the context)
+    PREFIX_MIN = 2048  # aligned prefix length at or above which `detach` shares the prefix zero-copy instead of copying it
 
     def new_cache(self, kv_dtype=mx.float16) -> Cache:
         """kv_dtype: float16 (default; llama.cpp keeps its cache in f16 too), float32 (exact) or int8 (8 bits an
         element with a float16 scale per 32, `K.kv8`: about half of float16's bytes)."""
         c = self.cfg
-        layers = []
+        layers, kidx_tail = [], []
         for i in range(c.n_layer):
             if c.recurrent[i]:
                 ch = 2 * c.lin_k_heads * c.lin_dim + c.lin_v_heads * c.lin_dim
                 layers.append(LinState(mx.zeros((c.conv_kernel - 1, ch)), mx.zeros((c.lin_v_heads, c.lin_dim, c.lin_dim))))
             else:
                 layers.append(AttnState())
+                kidx_tail.append(mx.zeros((c.kpool - 1, c.idx_dim), dtype=mx.float32))
         hist = mx.zeros(((c.ple_conv_kernel - 1) * c.ple_ngram, c.hc * c.d))
-        return Cache(layers=layers, ple_hist=hist, kv_dtype=kv_dtype, mtp=AttnState() if self.mtp is not None else None)
+        mtp_tail = mx.zeros((c.kpool - 1, c.idx_dim), dtype=mx.float32) if self.mtp is not None else None
+        return Cache(layers=layers, ple_hist=hist, kidx_tail=kidx_tail, kv_dtype=kv_dtype,
+                     mtp=AttnState() if self.mtp is not None else None, mtp_kidx_tail=mtp_tail)
 
-    def own(self, cache: Cache) -> None:
+    def own(self, cache: Cache, min_n: int = 0) -> None:
         """Before `cache` writes its attention buffers: it stays on the shared ones if it is their writer, or if
         their writer is gone and no other cache on them stands past it (it is then the writer); otherwise it
-        gets buffers of its own (`detach`)."""
+        gets buffers of its own (`detach`). A `read_only` shared set always detaches."""
         sh = cache.shared
+        if sh.read_only:
+            self.detach(cache, min_n=min_n)
+            return
         w = sh.writer() if sh.writer is not None else None
         if w is cache:
             return
         if w is None and all(m.pos <= cache.pos and m.mtp_n <= cache.mtp_n for m in sh.members if m is not cache):
             sh.writer = weakref.ref(cache)
             return
-        self.detach(cache)
+        self.detach(cache, min_n=min_n)
 
-    def detach(self, cache: Cache) -> None:
-        """Give `cache` attention buffers of its own: a copy of its rows, with room for those and no more."""
-        c, n = self.cfg, cache.pos
-        cap = min(cache.cap, -(-(n + self.MARGIN) // 1024) * 1024)
+    def detach(self, cache: Cache, min_n: int = 0, read_only: bool = False) -> None:
+        """Give `cache` attention buffers of its own (or a compact read-only copy when `read_only=True`).
 
-        def own_rows(st: AttnState) -> AttnState:
-            if st.kv is None:
-                assert cache.cap == 0, "the buffers are out of the cache (a pass is running on them)"
-                return AttnState()
-            nb = n // c.kpool
+        For writable detaches (`read_only=False`) past `PREFIX_MIN`, freezes the source buffers read-only and
+        gives `cache` a small writable suffix sharing the prefix zero-copy (strictly 2 segments max). Sized for
+        `min_n` if larger than `cache.pos` so a subsequent `reserve()` does not copy suffix rows a second time."""
+        c, kp = self.cfg, self.cfg.kpool
+        old_sh = cache.shared
+        old_pn = old_sh.prefix_n
+        attn_sts = [st for st in cache.layers if isinstance(st, AttnState)] + ([cache.mtp] if cache.mtp is not None else [])
+
+        if cache.cap == 0:
+            cache.layers = [AttnState() if isinstance(st, AttnState) else st for st in cache.layers]
+            if cache.mtp is not None:
+                cache.mtp = AttnState()
+            old_sh.members.discard(cache)
+            cache.shared = Shared(0, read_only=read_only)
+            cache.shared.members.add(cache)
+            cache.shared.writer = None if read_only else weakref.ref(cache)
+            return
+
+        if read_only:
+            tight = old_pn == 0 and old_sh.cap <= cache.pos + max(cache.pos // 4, 2048)
+            # Case 1a: already compact single-segment read-only
+            if old_sh.read_only and tight:
+                return
+            # Case 1b: zero-copy freeze in place when already tight single-segment >= PREFIX_MIN
+            if tight and cache.pos >= self.PREFIX_MIN and all(st.kv is not None for st in attn_sts):
+                old_sh.read_only = True
+                old_sh.writer = None
+                return
+            # Case 1c: flatten / compact into tight contiguous single-segment read-only buffers
+            cap = min(cache.cap, -(-(cache.pos + self.MARGIN) // 1024) * 1024)
+            if cap < cache.pos + self.MARGIN:
+                cap = -(-(cache.pos + self.MARGIN) // 1024) * 1024
+
+            def flatten_rows(st: AttnState, n: int) -> AttnState:
+                assert st.kv is not None, "the buffers are out of the cache (a pass is running on them)"
+                nb = n // kp
+                if old_pn > 0:
+                    sn, snb = n - old_pn, nb - old_pn // kp
+                    kv_parts = [st.prefix_kv] + ([st.kv[:sn]] if sn else []) + ([mx.zeros((cap - n, *st.kv.shape[1:]), dtype=st.kv.dtype)] if cap > n else [])
+                    p_parts = [st.prefix_pooled] + ([st.pooled[:snb]] if snb else []) + ([mx.zeros((cap // kp - nb, c.idx_dim))] if cap // kp > nb else [])
+                else:
+                    kv_parts = ([st.kv[:n]] if n else []) + ([mx.zeros((cap - n, *st.kv.shape[1:]), dtype=st.kv.dtype)] if cap > n else [])
+                    p_parts = ([st.pooled[:nb]] if nb else []) + ([mx.zeros((cap // kp - nb, c.idx_dim))] if cap // kp > nb else [])
+                new = AttnState(kv_parts[0] if len(kv_parts) == 1 else mx.concatenate(kv_parts),
+                                p_parts[0] if len(p_parts) == 1 else mx.concatenate(p_parts))
+                mx.eval(new.kv, new.pooled)
+                return new
+
+            cache.layers = [flatten_rows(st, cache.pos) if isinstance(st, AttnState) else st for st in cache.layers]
+            if cache.mtp is not None:
+                cache.mtp = flatten_rows(cache.mtp, cache.mtp_n)
+            old_sh.members.discard(cache)
+            cache.shared = Shared(cap, read_only=True)
+            cache.shared.members.add(cache)
+            return
+
+        # Case 2a: already two-segment -> keep frozen prefix zero-copy, copy only suffix rows
+        if old_pn > 0:
+            suf_n = cache.pos - old_pn
+            need_suf = max(cache.pos, min_n) - old_pn + self.MARGIN
+            fit = min(old_sh.cap, -(-max(suf_n + self.MARGIN, 1024) // 1024) * 1024)
+            suf_cap = fit if need_suf <= fit else -(-max(need_suf, fit + fit // 4, 1024) // 1024) * 1024
+
+            def copy_suffix(st: AttnState, n: int) -> AttnState:
+                assert st.kv is not None, "the buffers are out of the cache (a pass is running on them)"
+                sn, snb = n - old_pn, n // kp - old_pn // kp
+                skv = mx.concatenate([st.kv[:sn], mx.zeros((suf_cap - sn, *st.kv.shape[1:]), dtype=st.kv.dtype)]) if sn else mx.zeros((suf_cap, *st.kv.shape[1:]), dtype=st.kv.dtype)
+                sp = mx.concatenate([st.pooled[:snb], mx.zeros((suf_cap // kp - snb, c.idx_dim))]) if snb else mx.zeros((suf_cap // kp, c.idx_dim))
+                mx.eval(skv, sp)
+                return AttnState(skv, sp, st.prefix_kv, st.prefix_pooled)
+
+            cache.layers = [copy_suffix(st, cache.pos) if isinstance(st, AttnState) else st for st in cache.layers]
+            if cache.mtp is not None:
+                cache.mtp = copy_suffix(cache.mtp, cache.mtp_n)
+            old_sh.members.discard(cache)
+            cache.shared = Shared(suf_cap, read_only=False, prefix_n=old_pn,
+                                  prefix_shared=old_sh.prefix_shared, prefix_bytes=old_sh.prefix_bytes)
+            cache.shared.members.add(cache)
+            cache.shared.writer = weakref.ref(cache)
+            return
+
+        # Case 2b: single-segment >= PREFIX_MIN -> freeze source buffers read-only and split onto a small suffix
+        base_pos = min(cache.pos, cache.mtp_n) if cache.mtp is not None else cache.pos
+        cand_pn = (base_pos // kp) * kp
+        if cand_pn >= self.PREFIX_MIN:
+            assert all(st.kv is not None for st in attn_sts), "the buffers are out of the cache (a pass is running on them)"
+            prefix_bytes = sum(a.nbytes for st in attn_sts for a in (st.kv, st.pooled) if a is not None)
+            old_sh.read_only = True
+            old_sh.writer = None
+            need_suf = max(cache.pos, min_n) - cand_pn + self.MARGIN
+            suf_cap = -(-max(need_suf, 1024) // 1024) * 1024
+            pb = cand_pn // kp
+
+            def split_rows(st: AttnState, n: int) -> AttnState:
+                pref_kv = st.kv[:cand_pn]
+                pref_pooled = st.pooled[:pb]
+                sn, snb = n - cand_pn, n // kp - pb
+                skv = mx.concatenate([st.kv[cand_pn:n], mx.zeros((suf_cap - sn, *st.kv.shape[1:]), dtype=st.kv.dtype)]) if sn else mx.zeros((suf_cap, *st.kv.shape[1:]), dtype=st.kv.dtype)
+                sp = mx.concatenate([st.pooled[pb : n // kp], mx.zeros((suf_cap // kp - snb, c.idx_dim))]) if snb else mx.zeros((suf_cap // kp, c.idx_dim))
+                mx.eval(pref_kv, pref_pooled, skv, sp)
+                return AttnState(skv, sp, pref_kv, pref_pooled)
+
+            cache.layers = [split_rows(st, cache.pos) if isinstance(st, AttnState) else st for st in cache.layers]
+            if cache.mtp is not None:
+                cache.mtp = split_rows(cache.mtp, cache.mtp_n)
+            old_sh.members.discard(cache)
+            cache.shared = Shared(suf_cap, read_only=False, prefix_n=cand_pn,
+                                  prefix_shared=old_sh, prefix_bytes=prefix_bytes)
+            cache.shared.members.add(cache)
+            cache.shared.writer = weakref.ref(cache)
+            return
+
+        # Case 2c: small single-segment (< PREFIX_MIN) -> copy rows whole without freezing old_sh
+        fit = min(cache.cap, -(-(cache.pos + self.MARGIN) // 1024) * 1024)
+        if min_n + self.MARGIN <= fit:
+            cap = fit
+        else:
+            cap = -(-max(min_n + self.MARGIN, fit + fit // 4, 1024) // 1024) * 1024
+
+        def own_rows(st: AttnState, n: int) -> AttnState:
+            assert st.kv is not None, "the buffers are out of the cache (a pass is running on them)"
+            nb = n // kp
             new = AttnState(mx.concatenate([st.kv[:n], mx.zeros((cap - n, *st.kv.shape[1:]), dtype=st.kv.dtype)]),
-                            mx.concatenate([st.kidx[:n], mx.zeros((cap - n, c.idx_dim), dtype=st.kidx.dtype)]),
-                            mx.concatenate([st.pooled[:nb], mx.zeros((cap // c.kpool - nb, c.idx_dim))]))
-            mx.eval(new.kv, new.kidx, new.pooled)
+                            mx.concatenate([st.pooled[:nb], mx.zeros((cap // kp - nb, c.idx_dim))]))
+            mx.eval(new.kv, new.pooled)
             return new
 
-        cache.layers = [own_rows(st) if isinstance(st, AttnState) else st for st in cache.layers]
+        cache.layers = [own_rows(st, cache.pos) if isinstance(st, AttnState) else st for st in cache.layers]
         if cache.mtp is not None:
-            cache.mtp = own_rows(cache.mtp)
-        cache.shared.members.discard(cache)
-        cache.shared = Shared(cap)
+            cache.mtp = own_rows(cache.mtp, cache.mtp_n)
+        old_sh.members.discard(cache)
+        cache.shared = Shared(cap, read_only=False)
         cache.shared.members.add(cache)
         cache.shared.writer = weakref.ref(cache)
 
     def ensure_room(self, cache: Cache, n: int) -> None:
-        """Make the attention buffers the cache's to write (`own`), and grow them to hold n tokens (by a quarter at
-        least, in steps of 1,024 rows). Everything that writes the buffers calls this first."""
-        self.own(cache)
+        """Make the attention buffers the cache's to write (`own`), and grow the writable buffer (the suffix when
+        two-segment) to hold n total tokens (by a quarter at least, in steps of 1,024 rows). Everything that writes
+        the buffers calls this first."""
+        self.own(cache, n)
         if n + self.MARGIN <= cache.cap:
             return
-        c = self.cfg
-        cap = -(-max(n + self.MARGIN, cache.cap + cache.cap // 4, 1024) // 1024) * 1024
+        c, pn = self.cfg, cache.prefix_n
+        old_suf = cache.shared.cap
+        suf_cap = -(-max(n - pn + self.MARGIN, old_suf + old_suf // 4, 1024) // 1024) * 1024
+        add = suf_cap - old_suf
         for st in cache.layers + ([cache.mtp] if cache.mtp is not None else []):
             if not isinstance(st, AttnState):
                 continue
-            add = cap - cache.cap
-            fresh = (mx.zeros((add, 2, c.n_kv_head, K.kv_width(c.head_dim, cache.kv_dtype)), dtype=cache.kv_dtype), mx.zeros((add, c.idx_dim), dtype=K.kidx_dtype(cache.kv_dtype)),
+            fresh = (mx.zeros((add, 2, c.n_kv_head, K.kv_width(c.head_dim, cache.kv_dtype)), dtype=cache.kv_dtype),
                      mx.zeros((add // c.kpool, c.idx_dim)))
             if st.kv is None:
-                st.kv, st.kidx, st.pooled = fresh
+                st.kv, st.pooled = fresh
             else:
                 st.kv = mx.concatenate([st.kv, fresh[0]])
-                st.kidx = mx.concatenate([st.kidx, fresh[1]])
-                st.pooled = mx.concatenate([st.pooled, fresh[2]])
+                st.pooled = mx.concatenate([st.pooled, fresh[1]])
             del fresh
-            mx.eval(st.kv, st.kidx, st.pooled)
-        cache.cap = cap
+            mx.eval(st.kv, st.pooled)
+        cache.shared.cap = suf_cap
 
     # --- hyper-connections ------------------------------------------------
 
@@ -954,6 +1094,20 @@ class Qwen4:
         for p, n in zip((at + pages[a] * pg).tolist(), ((pages[b - 1] - pages[a] + 1) * pg).tolist()):
             _madvise(p, n, mmap.MADV_WILLNEED)
 
+    def _ple_lock(self) -> threading.Condition:
+        cond = getattr(self, "_ple_cond", None)
+        if cond is None:
+            cond = self._ple_cond = threading.Condition()
+            self._ple_active = 0
+        return cond
+
+    def ple_drain(self) -> None:
+        """Wait until every background n-gram fetch for this model has finished (so unloading drops all refs to `self`)."""
+        cond = self._ple_lock()
+        with cond:
+            while self._ple_active > 0:
+                cond.wait()
+
     def ple_fetch(self, rows: np.ndarray, hinted: int = 0) -> Future:
         """Start gathering and dequantizing table rows [T, n_heads]; the future's result is [T, n_heads * ple_dim] float32
         (numpy). The rows' pages are asked for first (`ple_hint`; those of rows[:hinted] were just asked for already).
@@ -972,15 +1126,41 @@ class Qwen4:
             Qwen4._ple_pool = ThreadPoolExecutor(self.PLE_THREADS, thread_name_prefix="qwen4-ple")
             Qwen4._ple_hinter = ThreadPoolExecutor(1, thread_name_prefix="qwen4-ple-hint")
         pool, out = Qwen4._ple_pool, Future()
+        cancel_ev = threading.Event()
+        out.add_done_callback(lambda f: cancel_ev.set() if f.cancelled() else None)
+        cond = self._ple_lock()
+        with cond:
+            self._ple_active += 1
+
+        def finish():
+            with cond:
+                self._ple_active -= 1
+                if self._ple_active == 0:
+                    cond.notify_all()
+
+        def read_part(p):
+            if cancel_ev.is_set():
+                return None
+            return self._ple_part(p)
 
         # no task waits on another (the last part to finish joins them), so no number of fetches at once can leave
         # the pool's threads all waiting
         def start():
+            if cancel_ev.is_set() or out.cancelled():
+                finish()
+                return
             try:
                 self.ple_hint(rows[hinted:])
-                parts = [pool.submit(self._ple_part, p) for p in np.array_split(flat, n)]
+                if cancel_ev.is_set() or out.cancelled():
+                    finish()
+                    return
+                parts = [pool.submit(read_part, p) for p in np.array_split(flat, n)]
             except BaseException as e:
-                out.set_exception(e)
+                try:
+                    out.set_exception(e)
+                except InvalidStateError:
+                    pass
+                finish()
                 return
             left, lock = [n], threading.Lock()
 
@@ -990,14 +1170,28 @@ class Qwen4:
                     if left[0]:
                         return
                 try:
-                    out.set_result(np.concatenate([f.result() for f in parts]).reshape(T, -1))
+                    if not (cancel_ev.is_set() or out.cancelled()):
+                        vals = [f.result() for f in parts]
+                        if not (cancel_ev.is_set() or out.cancelled()) and all(v is not None for v in vals):
+                            out.set_result(np.concatenate(vals).reshape(T, -1))
+                except InvalidStateError:
+                    pass
                 except BaseException as e:
-                    out.set_exception(e)
+                    try:
+                        out.set_exception(e)
+                    except InvalidStateError:
+                        pass
+                finally:
+                    finish()
 
             for f in parts:
                 f.add_done_callback(done)
 
-        Qwen4._ple_hinter.submit(start)
+        try:
+            Qwen4._ple_hinter.submit(start)
+        except BaseException:
+            finish()
+            raise
         return out
 
     def ple_embed(self, rows: np.ndarray, hinted: int = 0) -> mx.array:
@@ -1052,14 +1246,19 @@ class Qwen4:
         o = _norm_gate(o, L["ssm_norm"], z.reshape(T, nv, D))
         return L["ssm_out"] @ o.reshape(T, nv * D)
 
-    def sparse_attn(self, L: dict, x: mx.array, st: AttnState, pos0: int, rope_off: int = 0, f16: bool = False, cache: Cache | None = None) -> mx.array:
+    def sparse_attn(self, L: dict, x: mx.array, st: AttnState, pos0: int, tail: mx.array, rope_off: int = 0, f16: bool = False,
+                    cache: Cache | None = None) -> tuple[mx.array, mx.array]:
         """Sparse attention of T tokens written at cache rows pos0..pos0+T-1 and rotated to the position of row
-        + rope_off (`cache.rope_at`; the row itself without a cache).
+        + rope_off (`cache.rope_at`; the row itself without a cache). tail [kpool - 1, idx_dim] holds the raw
+        indexer keys of the unfinished block before pos0; returns (output, new_tail).
         f16: a chunk's attention in float16 where that is faster (as PROMPT_ATTN_F16)."""
         c = self.cfg
         T = x.shape[0]
-        H, Hkv, D = c.n_head, c.n_kv_head, c.head_dim
+        H, Hkv, D, kp = c.n_head, c.n_kv_head, c.head_dim, c.kpool
         n = pos0 + T
+        pn = cache.prefix_n if cache is not None else 0
+        pb = pn // kp
+        assert pos0 >= pn, (pos0, pn)
         at = (lambda rows: mx.array(cache.rope_at(rows))) if cache is not None and cache.images else mx.array
         pos = at(np.arange(pos0, n) + rope_off)
 
@@ -1072,35 +1271,54 @@ class Qwen4:
         v = (L["attn_v"] @ x).reshape(T, Hkv, D)
         q8 = st.kv.dtype == mx.int8
         kvn = mx.stack([k, v], axis=1)
-        st.kv[pos0:n] = K.kv8(kvn) if q8 else kvn.astype(st.kv.dtype)
+        st.kv[pos0 - pn : n - pn] = K.kv8(kvn) if q8 else kvn.astype(st.kv.dtype)
 
-        # indexer keys: raw keys cached; each complete block pooled, normed and rotated to its first member
-        st.kidx[pos0:n] = (L["indexer.k_proj"] @ x).astype(st.kidx.dtype)
-        b0, b1 = pos0 // c.kpool, n // c.kpool
+        # indexer keys: pool complete blocks from the prior tail + new raw keys; keep only the new unfinished block's tail
+        r0, r1 = pos0 % kp, n % kp
+        b0, b1 = pos0 // kp, n // kp
+        raw = (L["indexer.k_proj"] @ x).astype(mx.float32)
+        comb = mx.concatenate([tail[:r0], raw], axis=0) if r0 else raw
         if b1 > b0:
-            blocks = st.kidx[b0 * c.kpool : b1 * c.kpool].astype(mx.float32).reshape(b1 - b0, c.kpool, c.idx_dim).mean(axis=1)
-            blocks = rope(rms_norm(blocks, L["indexer.k_norm"])[:, None, :], at(np.arange(b0, b1) * c.kpool + rope_off), c.rope_dims, c.rope_base)[:, 0]
-            st.pooled[b0:b1] = blocks
+            blocks = comb[: (b1 - b0) * kp].reshape(b1 - b0, kp, c.idx_dim).mean(axis=1)
+            blocks = rope(rms_norm(blocks, L["indexer.k_norm"])[:, None, :], at(np.arange(b0, b1) * kp + rope_off), c.rope_dims, c.rope_base)[:, 0]
+            st.pooled[b0 - pb : b1 - pb] = blocks
+        if r1 == 0:
+            new_tail = mx.zeros((kp - 1, c.idx_dim), dtype=mx.float32)
+        elif r1 < kp - 1:
+            new_tail = mx.concatenate([comb[comb.shape[0] - r1 :], mx.zeros((kp - 1 - r1, c.idx_dim), dtype=mx.float32)], axis=0)
+        else:
+            new_tail = _tail(comb, r1)
 
-        budget = c.idx_top_k // c.kpool
+        budget = c.idx_top_k // kp
         f16 = (f16 or PROMPT_ATTN_F16) and T >= 64 and st.kv.dtype != mx.float32  # a prompt chunk, not a few tokens
-        if n // c.kpool <= budget or (f16 and n <= MASKED_ATTN_MAX):
+        if n // kp <= budget or (f16 and n <= MASKED_ATTN_MAX):
             # plain causal while no token sees more than `budget` complete blocks (every block is kept), then (float16
             # only) with a mask of each token's selected blocks: more work than reading only those keys, but faster up
             # to ~32k of context (at 12k, 13 ms a layer against attn_many's 28)
-            mask = "causal" if n // c.kpool <= budget else _visible(self._select(L, x, st, pos0, T, pos), pos0, n, c.kpool)[None, None]
+            mask = "causal" if n // kp <= budget else _visible(self._select(L, x, st, pos0, T, pos, pn), pos0, n, kp)[None, None]
             dt = mx.float16 if f16 else mx.float32
-            seen = K.kv8_floats(st.kv[:n], D, dt) if q8 else st.kv[:n].astype(dt)  # the cache as the decode step reads it
+            if pn > 0:
+                suf = st.kv[: n - pn]
+                if q8:
+                    seen = mx.concatenate([K.kv8_floats(st.prefix_kv, D, dt), K.kv8_floats(suf, D, dt)], axis=0)
+                else:
+                    seen = mx.concatenate([st.prefix_kv.astype(dt), suf.astype(dt)], axis=0)
+            else:
+                seen = K.kv8_floats(st.kv[:n], D, dt) if q8 else st.kv[:n].astype(dt)  # the cache as the decode step reads it
             kk = seen[:, 0].transpose(1, 0, 2)[None]
             vv = seen[:, 1].transpose(1, 0, 2)[None]
             o = mx.fast.scaled_dot_product_attention(q.astype(dt).transpose(1, 0, 2)[None], kk, vv, scale=D**-0.5, mask=mask)
             o = o[0].transpose(1, 0, 2).astype(mx.float32) * mx.sigmoid(gate)
         else:
-            sel = self._select(L, x, st, pos0, T, pos)
-            o = K.attn_many(q, st.kv, mx.array([pos0], dtype=mx.uint32), qg.reshape(T, H * 2 * D), sel, H, Hkv, D, c.kpool, budget)
-        return L["attn_output"].mm(o.reshape(T, H * D))
+            sel = self._select(L, x, st, pos0, T, pos, pn)
+            if pn > 0:
+                o = K.attn_many(q, st.kv, mx.array([pos0], dtype=mx.uint32), qg.reshape(T, H * 2 * D), sel, H, Hkv, D, kp, budget,
+                                st.prefix_kv, mx.array([pn], dtype=mx.uint32))
+            else:
+                o = K.attn_many(q, st.kv, mx.array([pos0], dtype=mx.uint32), qg.reshape(T, H * 2 * D), sel, H, Hkv, D, kp, budget)
+        return L["attn_output"].mm(o.reshape(T, H * D)), new_tail
 
-    def _select(self, L: dict, x: mx.array, st: AttnState, pos0: int, T: int, pos: mx.array) -> mx.array:
+    def _select(self, L: dict, x: mx.array, st: AttnState, pos0: int, T: int, pos: mx.array, pn: int = 0) -> mx.array:
         """The top blocks by indexer score for each of T tokens [T, budget] (uint32; blocks a token cannot see yet
         rank last and are skipped by the attention). pos: the tokens' rotary positions."""
         c = self.cfg
@@ -1108,7 +1326,11 @@ class Qwen4:
         nb = (pos0 + T) // c.kpool
         qi = (L["indexer.q_proj"] @ x).reshape(T, c.idx_heads, c.idx_dim)
         qi = rope(rms_norm(qi, L["indexer.q_norm"]), pos, c.rope_dims, c.rope_base)
-        keys = st.pooled[:nb].T
+        if pn > 0:
+            pb = pn // c.kpool
+            keys = (st.prefix_pooled if nb == pb else mx.concatenate([st.prefix_pooled, st.pooled[: nb - pb]], axis=0)).T
+        else:
+            keys = st.pooled[:nb].T
         rows = max(1, min(T, (1 << 28) // (c.idx_heads * nb)))  # tokens per pass: dot products of at most ~1 GB
         out = []
         for s in range(0, T, rows):
@@ -1215,6 +1437,7 @@ class Qwen4:
             x = mx.concatenate(parts + [x[at:]])
             assert x.shape[0] == T
         R = mx.broadcast_to(x[:, None, :], (T, c.hc, c.d))
+        ai = 0
         for i, L in enumerate(self.w.layers):
             if i == c.ple_layer:
                 if e is None:
@@ -1222,7 +1445,11 @@ class Qwen4:
                 R = self.ple(L, R, e, cache)
             y, inj = self.hc_mix(R, L["hc_attn"])
             st = cache.layers[i]
-            y = self.linear_attn(L, y, st) if c.recurrent[i] else self.sparse_attn(L, y, st, cache.pos, f16=f16_attn, cache=cache)
+            if c.recurrent[i]:
+                y = self.linear_attn(L, y, st)
+            else:
+                y, cache.kidx_tail[ai] = self.sparse_attn(L, y, st, cache.pos, cache.kidx_tail[ai], f16=f16_attn, cache=cache)
+                ai += 1
             R = self.hc_combine(R, y, inj)
             y, inj = self.hc_mix(R, L["hc_ffn"])
             R = self.hc_combine(R, self.moe(L, y, None if tap is None else (lambda p, k, i=i: tap.router(i, p, k))), inj)
@@ -1247,13 +1474,14 @@ class Qwen4:
         inp = mx.concatenate([mx.broadcast_to(en[:, None, :], (T, c.hc, c.d)), hn], axis=-1)
         return (M["eh_proj"] @ inp.reshape(T * c.hc, 2 * c.d)).reshape(T, c.hc, c.d)
 
-    def mtp_layer(self, R: mx.array, st: AttnState, row0: int, cache: Cache | None = None) -> mx.array:
+    def mtp_layer(self, R: mx.array, st: AttnState, row0: int, tail: mx.array, cache: Cache | None = None) -> tuple[mx.array, mx.array]:
         """The MTP block's attention and MoE over pairs at rows row0.. (the positions of rows row0 + 1 ..)."""
         L = self.mtp
         y, inj = self.hc_mix(R, L["hc_attn"])
-        R = self.hc_combine(R, self.sparse_attn(L, y, st, row0, rope_off=1, cache=cache), inj)
+        y, tail = self.sparse_attn(L, y, st, row0, tail, rope_off=1, cache=cache)
+        R = self.hc_combine(R, y, inj)
         y, inj = self.hc_mix(R, L["hc_ffn"])
-        return self.hc_combine(R, self.moe(L, y), inj)
+        return self.hc_combine(R, self.moe(L, y), inj), tail
 
     def mtp_catch_up(self, cache: Cache) -> None:
         """Run the MTP block over every pair whose next token the cache holds (all pending residuals but the last)."""
@@ -1268,7 +1496,8 @@ class Qwen4:
         for s in range(0, n, 2048):  # at most a chunk at a time (a prompt pass hands over one chunk; plain steps pile up)
             e = min(s + 2048, n)
             R = self.mtp_input(toks[s:e], H[s:e])
-            mx.eval(self.mtp_layer(R, st, row0 + s, cache), st.kv, st.kidx, st.pooled)
+            R, cache.mtp_kidx_tail = self.mtp_layer(R, st, row0 + s, cache.mtp_kidx_tail, cache)
+            mx.eval(R, st.kv, st.pooled, cache.mtp_kidx_tail)
         cache.mtp_n += n
         cache.mtp_hs = [_tail(H, H.shape[0] - n)]
         mx.eval(cache.mtp_hs)

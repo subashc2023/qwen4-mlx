@@ -201,11 +201,13 @@ def main():
             kidx = mx.random.normal((cap, ID))
             IQO = H * 2 * DH + 2 * HKV * DH
             kidx[p0 : p0 + NT] = projA[:, IQO + IH * ID :]
+            b0 = p0 // KP
+            rem0 = p0 % KP
+            tail_in = mx.concatenate([kidx[b0 * KP : p0], mx.zeros((KP - 1 - rem0, ID))], axis=0) if rem0 else mx.zeros((KP - 1, ID))
             pos = mx.array([p0], dtype=mx.uint32)
             qn, kn, iqn, ikn = (mx.random.normal((n,)) * 0.1 + 1 for n in (DH, DH, ID, ID))
             for kvdt in (mx.float32, mx.float16, mx.int8):
-                kx = kidx.astype(K.kidx_dtype(kvdt))  # float16 beside the 8-bit cache
-                q_, kvn, iq, pooled = K.attn_prep(projA, kx, pos, mx.array([0], dtype=mx.uint32), inv, qn, kn, iqn, ikn, H, HKV, DH, IH, ID, KP, kvdt)
+                q_, kvn, iq, pooled, tail_out = K.attn_prep(projA, tail_in, pos, mx.array([0], dtype=mx.uint32), inv, qn, kn, iqn, ikn, H, HKV, DH, IH, ID, KP, kvdt)
                 if kvdt == mx.int8:  # the 8-bit form: codes and scales, read back as the attention kernels read them
                     assert kvn.shape == (NT, 2, HKV, K.kv_width(DH, kvdt)) and kvn.dtype == mx.int8, (kvn.shape, kvn.dtype)
                     raw = kvn
@@ -234,14 +236,17 @@ def main():
                     check(f"kv8 scales @{p0}", mx.contiguous(mine[..., DH:]).view(mx.float16), mx.contiguous(raw[..., DH:]).view(mx.float16), 1e-3)
                     zero = K.kv8(mx.zeros((2, DH)))
                     check_same("kv8 of zeros", K.kv8_floats(zero, DH), np.zeros((2, DH), dtype=np.float32))
-                allk = kx.astype(mx.float32)
-                b0 = p0 // KP
                 for i in range(pooled.shape[0]):
                     b = b0 + i
                     if (b + 1) * KP <= p0 + NT:
-                        blk = allk[b * KP : (b + 1) * KP].mean(0)
+                        blk = kidx[b * KP : (b + 1) * KP].mean(0)
                         ref = rope(rms(blk, ikn)[None, None], mx.array([b * KP]), 64, 1e7)[0, 0]
                         check(f"attn_prep pooled blk {b}", pooled[i], ref)
+                for tk in range(NT):
+                    p1 = p0 + tk + 1
+                    rem1 = p1 % KP
+                    ref_tail = mx.concatenate([kidx[p1 - rem1 : p1], mx.zeros((KP - 1 - rem1, ID))], axis=0) if rem1 else mx.zeros((KP - 1, ID))
+                    check_same(f"attn_prep tail @{p0} +{tk + 1}", tail_out[tk], ref_tail)
 
             # attention over a cache, dense and sparse; a float16 cache and an 8-bit one
             for kvdt in (mx.float16, mx.int8):

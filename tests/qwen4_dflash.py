@@ -219,7 +219,7 @@ def speed(args, model, st, tok, enc, D):
 def check(args):
     """`DFlash2.context` and `.hidden` against the forward pass written out step by step (SGLang's serving code,
     `srt/models/dflash.py`, as read in `qwen4/dflash.py`'s docstring), in float32 with plain products."""
-    D = dflash.DFlash2(args.dflash)
+    D = dflash.DFlash2(args.dflash, q8=args.q8)
     w = {k: v.astype(mx.float32) for k, v in mx.load(str(Path(args.dflash) / "model.safetensors")).items()}
     rms = dflash.rms
     B, n, L0, H, G, DH, d = D.block, 300, 5000, D.H, D.HKV, D.DH, D.d
@@ -274,7 +274,8 @@ def check(args):
     F, x0 = mx.random.normal((n, len(D.taps) * d)), mx.random.normal((B, d))
     got = D.hidden(x0, mx.arange(L0, L0 + B), got_ctx, D.mask(n, L0))
     err = float(mx.abs(got - ref).max() / mx.abs(ref).max())
-    print(f"context keys and values: rel err {worst:.2e}   block after five layers: rel err {err:.2e}")
+    l2 = float(mx.sqrt(((got - ref) ** 2).mean()) / mx.sqrt((ref ** 2).mean()))
+    print(f"context keys and values: rel err {worst:.2e}   block after five layers: rel err {err:.2e} (l2 {l2:.2e})")
     # the window: a row further than `window` positions on does not see a context row
     m = np.array(D.mask(D.window - 1, 10_000))
     assert m.shape == (B, D.window - 1 + B) and np.isinf(m[3, :3]).all() and m[3, 3] == 0 and np.isinf(m[0, D.window - 1 + 1]) and m[5, D.window - 1 + 5] == 0
@@ -286,8 +287,8 @@ def check(args):
         score[e, (e * 2) % 3 if e else 0, (e * 2 + 2) % 3] = 1  # the row of the slot before's pick -> this slot's pick
     out, sure = D.walk(cand, score)
     assert out == [int(cand[e, (e * 2 + 2) % 3]) for e in range(7)], out
-    ok = worst < 2e-3 and err < 2e-3
-    print("all ok" if ok else "FAILED")
+    ok = (worst < 3e-2 and err < 1.2e-1 and l2 < 8e-2) if args.q8 else (worst < 2e-3 and err < 2e-3)
+    print(f"all ok ({D.nbytes / 2**30:.2f} GB, q8={args.q8})" if ok else "FAILED")
     raise SystemExit(0 if ok else 1)
 
 
@@ -296,6 +297,7 @@ def main():
     ap.add_argument("gguf")
     ap.add_argument("part", choices=["check", "taps", "speed"])
     ap.add_argument("--dflash", default=str(dflash.DEFAULT_DIR))
+    ap.add_argument("--q8", action="store_true", help="hold DFlash2 projection weights at Q8_0")
     ap.add_argument("--gen", type=int, default=200)
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--cands", default="mix:0,mix:-1,mix:1,nmean:0,out:0,mean:0", help="taps: the ways to try, how:layer offset")
@@ -306,7 +308,7 @@ def main():
     st = Stepper(model)
     tok = Qwen4Tokenizer()
     enc = ChatEncoder(tok)
-    D = dflash.DFlash2(args.dflash)
+    D = dflash.DFlash2(args.dflash, q8=args.q8)
     print(f"drafter: {D.nbytes / 2**30:.2f} GB, taps after layers {D.taps}, blocks of {D.block}", flush=True)
     {"taps": taps, "speed": speed}[args.part](args, model, st, tok, enc, D)
 

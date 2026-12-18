@@ -4,7 +4,11 @@ import mlx.core as mx
 
 # Recent Apple GPUs multiply float32 matrices at about half precision unless told otherwise
 # (relative error ~8e-4 instead of ~2e-6), enough to change which experts a MoE router picks.
-mx.config.update("MLX_ENABLE_TF32", 0)
+def set_exact_matmul(exact: bool = True) -> None:
+    mx.config.update("MLX_ENABLE_TF32", 0 if exact else 1)
+
+
+set_exact_matmul(True)
 
 
 def limit_memory(cache_gb: float = 16.0, fraction: float = 0.75) -> None:

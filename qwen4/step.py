@@ -102,7 +102,12 @@ class Stepper:
         self.n_sel = c.idx_top_k // c.kpool
         half = c.rope_dims // 2
         self.inv_freq = c.rope_base ** (-mx.arange(0, half, dtype=mx.float32) * 2 / c.rope_dims)  # as model.rope
-        self.iko = c.n_head * 2 * c.head_dim + 2 * c.n_kv_head * c.head_dim + c.idx_heads * c.idx_dim  # indexer keys in proj
+        # static non-empty dummy prefix buffers for single-segment sessions (prefix_n == 0): keeps one unified
+        # mx.compile signature without aliasing st.kv/st.pooled (which would break MLX refcount-1 in-place donation)
+        self._zero_u32 = mx.array([0], dtype=mx.uint32)
+        self._dummy_kv = mx.zeros((c.kpool, 2, c.n_kv_head, K.kv_width(c.head_dim, kv_dtype)), dtype=kv_dtype)
+        self._dummy_pooled = mx.zeros((1, c.idx_dim), dtype=mx.float32)
+        mx.eval(self._zero_u32, self._dummy_kv, self._dummy_pooled)
         self._fns = {}
         self.compile = True
         self.set_draft_vocab(self.DRAFT_VOCAB)
@@ -113,8 +118,8 @@ class Stepper:
         `surgery` it takes three more inputs (`surgery.rows_of`); without, it is the graph it always was."""
         key = (nts, sparse, surgery) if surgery else (nts, sparse)
         if key not in self._fns:
-            def step(ids, e, pos, shift, states, rb=None, sv=None, bb=None, nts=nts, sparse=sparse):
-                return self.forward(ids, e, pos, shift, states, nts, sparse, rb, sv, bb)
+            def step(ids, e, pos, shift, pref_n, states, rb=None, sv=None, bb=None, nts=nts, sparse=sparse):
+                return self.forward(ids, e, pos, shift, pref_n, states, nts, sparse, rb, sv, bb)
 
             self._fns[key] = mx.compile(step) if self.compile else step
         return self._fns[key]
@@ -122,8 +127,8 @@ class Stepper:
     def mtp_fn(self, nts: tuple, sparse: tuple):
         key = ("mtp", nts, sparse)
         if key not in self._fns:
-            def step(ids, h, pos, shift, states, nts=nts, sparse=sparse):
-                return self.mtp_forward(ids, h, pos, shift, states, nts, sparse)
+            def step(ids, h, pos, shift, pref_n, states, nts=nts, sparse=sparse):
+                return self.mtp_forward(ids, h, pos, shift, pref_n, states, nts, sparse)
 
             self._fns[key] = mx.compile(step) if self.compile else step
         return self._fns[key]
@@ -152,38 +157,37 @@ class Stepper:
         lo, fac = K.hc_pre(R, norm, down)
         return K.hc_post(R, normf, fac, lo, up, self.cfg.hc_rank), lo
 
-    def _attn(self, L, R, sts: list, pos: list, shift: list, nts: tuple, sparse: tuple, rope_off: int = 0, bias: list | None = None):
+    def _attn(self, L, R, sts: list, pos: list, shift: list, pref_n: list, nts: tuple, sparse: tuple, rope_off: int = 0, bias: list | None = None):
         """Hyper-connection mixer, the projections of every row, each session's sparse attention over its own
-        buffers sts[b] = [kv, kidx, pooled], then the output projection and residual of every row."""
+        buffers sts[b] = [kv, kidx_tail, pooled, pref_kv, pref_pooled], then the output projection and residual."""
         c = self.cfg
         y, lo = self._mix(R, L["hc_attn"])
         proj = K.matvec(L["proj"], y)
         B = len(nts)
         outs, new = [], []
         for b, span in enumerate(self._spans(nts)):
-            o, st = self._attn_core(L, self._part(proj, span, B), sts[b], pos[b], shift[b], sparse[b], rope_off, None if bias is None else bias[b])
+            o, st = self._attn_core(L, self._part(proj, span, B), sts[b], pos[b], shift[b], pref_n[b], sparse[b], rope_off, None if bias is None else bias[b])
             outs.append(o)
             new.append(st)
         return K.out_combine(L["out"], self._join(outs), R, lo, c.hc_rank), new
 
-    def _attn_core(self, L, proj, st, pos, shift, sparse: bool, rope_off: int, bias=None):
+    def _attn_core(self, L, proj, st, pos, shift, pref_n, sparse: bool, rope_off: int, bias=None):
         """One session's attention: its rows of the projections in, the attention output of those rows out."""
         c = self.cfg
-        kv, kidx, pooled = st
-        mine = proj[:, self.iko :]
-        kidx = mx.slice_update(kidx, mine if kidx.dtype == mine.dtype else mine.astype(kidx.dtype), pos, axes=(0,))
-        q, kvn, iq, pooled_new = K.attn_prep(proj, kidx, pos, shift, self.inv_freq, *L["norms"], c.n_head, c.n_kv_head, c.head_dim,
-                                             c.idx_heads, c.idx_dim, c.kpool, self.kv_dtype, rope_off)
-        kv = mx.slice_update(kv, kvn, pos, axes=(0,))
-        pooled = mx.slice_update(pooled, pooled_new, pos // c.kpool, axes=(0,))
+        kv, tail, pooled, pref_kv, pref_pooled = st
+        q, kvn, iq, pooled_new, tail_out = K.attn_prep(proj, tail, pos, shift, self.inv_freq, *L["norms"], c.n_head, c.n_kv_head, c.head_dim,
+                                                       c.idx_heads, c.idx_dim, c.kpool, self.kv_dtype, rope_off)
+        local_pos = pos - pref_n
+        kv = mx.slice_update(kv, kvn, local_pos, axes=(0,))
+        pooled = mx.slice_update(pooled, pooled_new, local_pos // c.kpool, axes=(0,))
         sel = None
         if sparse:
-            sc = K.index_scores(iq, pooled, pos, c.kpool)
+            sc = K.index_scores(iq, pooled, pos, c.kpool, pref_pooled, pref_n)
             if bias is not None:  # surgery: a passage pulled into the selection, or kept out of it
                 sc = sc + bias
             sel = mx.argpartition(-sc, self.n_sel - 1, axis=-1)[:, : self.n_sel].astype(mx.uint32)
-        o = K.attn(q, kv, pos, proj, sel, c.n_head, c.n_kv_head, c.head_dim, c.kpool, self.n_sel)
-        return o, [kv, kidx, pooled]
+        o = K.attn(q, kv, pos, proj, sel, c.n_head, c.n_kv_head, c.head_dim, c.kpool, self.n_sel, pref_kv, pref_n)
+        return o, [kv, tail_out, pooled]
 
     def _ffn(self, L, R, rb=None):
         c = self.cfg
@@ -212,11 +216,12 @@ class Stepper:
 
     # --- the passes -----------------------------------------------------------------
 
-    def forward(self, ids: mx.array, e: mx.array, pos: list, shift: list, states: list, nts: tuple, sparse: tuple, rb=None, sv=None, bb=None):
+    def forward(self, ids: mx.array, e: mx.array, pos: list, shift: list, pref_n: list, states: list, nts: tuple, sparse: tuple, rb=None, sv=None, bb=None):
         """B sessions' tokens as the rows of one pass: session b feeds nts[b] tokens, its rows following the
         previous session's. ids [N] uint32; e [N, 2048] the n-gram rows; pos[b] [1] uint32 the cache row of
         session b's first token, shift[b] [1] uint32 how far its rotary position is below the row (`Cache.shift`:
-        0 without images); states[b] = [ple_hist, [[conv_hist, S] per recurrent layer], [[kv, kidx, pooled]
+        0 without images); pref_n[b] [1] uint32 the read-only prefix length (0 for single-segment);
+        states[b] = [ple_hist, [[conv_hist, S] per recurrent layer], [[kv, kidx_tail, pooled, pref_kv, pref_pooled]
         per attention layer]].
 
         Returns logits [N, vocab], the residual streams after the last layer [N, HC, D], the B new states,
@@ -255,7 +260,7 @@ class Stepper:
                 li += 1
                 R = K.out_combine(L["out"], self._join(outs), R, lo, c.hc_rank)
             else:
-                R, new = self._attn(L, R, [a[ai] for a in att], pos, shift, nts, sparse, bias=bb)
+                R, new = self._attn(L, R, [a[ai] for a in att], pos, shift, pref_n, nts, sparse, bias=bb)
                 for b in range(B):
                     att[b][ai] = new[b]
                 ai += 1
@@ -264,9 +269,9 @@ class Stepper:
                 R = R + sv[i]
         return self._head(R, self.sw.out_hc), R, [[ple[b], lin[b], att[b]] for b in range(B)], [mx.concatenate(tapped, axis=-1)] if tapped else []
 
-    def mtp_forward(self, ids: mx.array, h: mx.array, pos: list, shift: list, sts: list, nts: tuple, sparse: tuple):
+    def mtp_forward(self, ids: mx.array, h: mx.array, pos: list, shift: list, pref_n: list, sts: list, nts: tuple, sparse: tuple):
         """The MTP block over B sessions' pairs (h [N, HC, D], ids [N]; session b's nts[b] pairs at its rows pos[b]..,
-        positions one later), each session over its own buffers sts[b] = [kv, kidx, pooled].
+        positions one later), each session over its own buffers sts[b] = [kv, kidx_tail, pooled, pref_kv, pref_pooled].
 
         Returns the logits of each session's last pair [B, vocab] (the draft for the position after it), the
         block's residual streams [N, HC, D] (a chained draft reads a session's last one as its h), and the new buffers.
@@ -277,7 +282,8 @@ class Stepper:
         hn = mx.fast.rms_norm(h, None, K.EPS) * M["hnorm"]
         inp = mx.concatenate([mx.broadcast_to(en[:, None, :], (N, c.hc, c.d)), hn], axis=-1).reshape(N * c.hc, 2 * c.d)
         R = K.matvec([M["eh_proj"]], inp).reshape(N, c.hc, c.d)
-        R, sts = self._attn(M, R, sts, pos, shift, nts, sparse, rope_off=1)
+        R, sts = self._attn(M, R, sts, pos, shift, pref_n, nts, sparse, rope_off=1)
+        sts = [[kv, tail_out[-1], pooled] for kv, tail_out, pooled in sts]
         R = self._ffn(M, R)
         if len(nts) == 1:
             last = R[-1:]
@@ -312,11 +318,16 @@ class Session:
 
     def _take(self) -> list:
         c = self.cache
+        dkv, dp = self.stepper._dummy_kv, self.stepper._dummy_pooled
         lin, att = [], []
+        ai = 0
         for st in c.layers:
             if isinstance(st, AttnState):
-                att.append([st.kv, st.kidx, st.pooled])
-                st.kv = st.kidx = st.pooled = None
+                att.append([st.kv, c.kidx_tail[ai], st.pooled,
+                            dkv if st.prefix_kv is None else st.prefix_kv,
+                            dp if st.prefix_pooled is None else st.prefix_pooled])
+                st.kv = st.pooled = None
+                ai += 1
             else:
                 lin.append([st.conv, st.S])
                 st.conv = st.S = None
@@ -333,29 +344,63 @@ class Session:
         c = self.cache
         sh = c.shared
         s.cache = Cache(pos=c.pos, tokens=list(c.tokens), layers=[st if isinstance(st, AttnState) else copy.copy(st) for st in c.layers],
-                        ple_hist=c.ple_hist, shared=sh, kv_dtype=c.kv_dtype, mtp=c.mtp, mtp_n=c.mtp_n, mtp_hs=list(c.mtp_hs), images=list(c.images))
-        if not keep and sh.writer is not None and sh.writer() is c:
+                        ple_hist=c.ple_hist, kidx_tail=list(c.kidx_tail), shared=sh, kv_dtype=c.kv_dtype,
+                        mtp=c.mtp, mtp_kidx_tail=c.mtp_kidx_tail, mtp_n=c.mtp_n, mtp_hs=list(c.mtp_hs), images=list(c.images),
+                        _lin_sliced=c._lin_sliced)
+        if not keep and not sh.read_only and sh.writer is not None and sh.writer() is c:
             sh.writer = weakref.ref(s.cache)
         s.surgery = self.surgery
         return s
 
+    def compact_states(self) -> None:
+        """Detach sliced small states (`accept` with NT > 1 leaves `LinState.S` as a view into `[NT, HV, D, D]`,
+        pinning `(NT - 1) * 60 MB` of dead speculative state per kept session) into owned arrays before keeping."""
+        c = self.cache
+        if not c._lin_sliced:
+            return
+        # Gather unconditionally allocates a fresh out.nbytes() buffer in MLX (single-arg concatenate/copy share storage)
+        own = lambda x: x[mx.arange(x.shape[0])]  # noqa: E731
+        arrs = []
+        for st in c.layers:
+            if not isinstance(st, AttnState):
+                st.conv = own(st.conv)
+                st.S = own(st.S)
+                arrs.extend((st.conv, st.S))
+        if c.ple_hist is not None:
+            c.ple_hist = own(c.ple_hist)
+            arrs.append(c.ple_hist)
+        c.kidx_tail = [own(t) for t in c.kidx_tail]
+        arrs.extend(c.kidx_tail)
+        mx.eval(arrs)
+        c._lin_sliced = False
+
     def snapshot(self, apart: bool = False) -> "Session":
         """A copy to keep while this session goes on writing: it shares the attention buffers and costs only the
-        small states. With `apart` it copies its rows instead, so that it does not hold on to the buffers of a
-        conversation that outgrows it (a short common head of many conversations)."""
+        small states. With `apart` it copies its rows into read-only buffers instead, so that it does not hold on
+        to the buffers of a conversation that outgrows it (a short common head of many conversations)."""
+        self.compact_states()
         s = self.fork(keep=True)
         if apart:
-            self.model.detach(s.cache)
+            self.model.detach(s.cache, read_only=True)
         return s
+
+    def suffix_attn_nbytes(self) -> int:
+        """Bytes of the writable attention buffers (suffix only when two-segment)."""
+        sts = self.cache.layers + ([self.cache.mtp] if self.cache.mtp is not None else [])
+        return sum(a.nbytes for st in sts if isinstance(st, AttnState) for a in (st.kv, st.pooled) if a is not None)
+
+    def prefix_attn_nbytes(self) -> int:
+        """Bytes of the shared read-only prefix attention views (0 when single-segment)."""
+        sts = self.cache.layers + ([self.cache.mtp] if self.cache.mtp is not None else [])
+        return sum(a.nbytes for st in sts if isinstance(st, AttnState) for a in (st.prefix_kv, st.prefix_pooled) if a is not None)
 
     def attn_nbytes(self) -> int:
         """Bytes of the attention buffers, which sessions forked from one another share."""
-        sts = self.cache.layers + ([self.cache.mtp] if self.cache.mtp is not None else [])
-        return sum(a.nbytes for st in sts if isinstance(st, AttnState) for a in (st.kv, st.kidx, st.pooled) if a is not None)
+        return self.suffix_attn_nbytes() + self.prefix_attn_nbytes()
 
     def nbytes(self) -> int:
         """Bytes of the arrays this session holds (shared ones counted in full)."""
-        arrs = [self.cache.ple_hist] + list(self.cache.mtp_hs)
+        arrs = [self.cache.ple_hist, self.cache.mtp_kidx_tail] + list(self.cache.kidx_tail) + list(self.cache.mtp_hs)
         for st in self.cache.layers + ([self.cache.mtp] if self.cache.mtp is not None else []):
             arrs += [a for a in vars(st).values() if isinstance(a, mx.array)]
         seen, n = set(), 0
@@ -364,6 +409,13 @@ class Session:
                 seen.add(id(a))
                 n += a.nbytes
         return n
+
+    def cancel_ahead(self) -> None:
+        """Cancel any prefetched n-gram future held by this session."""
+        got = self._ahead
+        self._ahead = None
+        if got is not None:
+            got[2].cancel()
 
     def reserve(self, n: int) -> None:
         """Make room in the attention buffers for n more tokens now, at once. Grown chunk by chunk, a long prompt's
@@ -395,6 +447,8 @@ class Session:
             if got is not None and got[0] == cache.pos and got[1] == ch:
                 fut = got[2]
             else:
+                if got is not None:
+                    got[2].cancel()
                 fut = model.ple_fetch(model.ple_rows_after(cache.tokens, ch))
             e = mx.array(fut.result())
             # the next chunk's rows: hinted and gathered off this thread (`ple_fetch` returns at once) while the GPU runs
@@ -407,20 +461,24 @@ class Session:
                 lin = [st for st in cache.layers if not isinstance(st, AttnState)]
                 x16 = self.stepper.read_x16
                 # what the chunk replaces (the attention rows it writes are only written again)
-                before = (cache.pos, len(cache.tokens), cache.ple_hist, [(st.conv, st.S) for st in lin], cache.mtp_n, list(cache.mtp_hs)) if x16 else None
+                before = (cache.pos, len(cache.tokens), cache.ple_hist, list(cache.kidx_tail), [(st.conv, st.S) for st in lin],
+                          cache.mtp_n, list(cache.mtp_hs), cache.mtp_kidx_tail) if x16 else None
                 logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows, x16=x16)  # runs the chunk (with the MTP block, inside)
-                mx.eval(logits, cache.ple_hist, [(st.conv, st.S) for st in lin], cache.finite)  # the states too: unevaluated, they keep the chunk's activations alive
+                tails = list(cache.kidx_tail) + ([cache.mtp_kidx_tail] if cache.mtp_kidx_tail is not None else [])
+                mx.eval(logits, cache.ple_hist, tails, [(st.conv, st.S) for st in lin], cache.finite)  # the states too: unevaluated, they keep the chunk's activations alive
                 if cache.finite is not None and not cache.finite.item():
                     # a float16 product left float16's range (never seen: the largest values are 30 times inside it):
                     # the chunk again, from where it began, with float32 products
-                    cache.pos, n_tok, cache.ple_hist, states, cache.mtp_n, cache.mtp_hs = before
+                    cache.pos, n_tok, cache.ple_hist, cache.kidx_tail, states, cache.mtp_n, cache.mtp_hs, cache.mtp_kidx_tail = before
                     del cache.tokens[n_tok:]
                     for st, (conv, S) in zip(lin, states):
                         st.conv, st.S = conv, S
                     self.stepper.x16_overflows += 1
                     logits = model(ch, cache, last_only=True, e=e, f16_attn=self.stepper.fast_read, rows=rows)
-                    mx.eval(logits, cache.ple_hist, [(st.conv, st.S) for st in lin])
+                    tails = list(cache.kidx_tail) + ([cache.mtp_kidx_tail] if cache.mtp_kidx_tail is not None else [])
+                    mx.eval(logits, cache.ple_hist, tails, [(st.conv, st.S) for st in lin])
                 before = cache.finite = None
+                cache._lin_sliced = False
             if nxt:
                 self._ahead = (cache.pos, list(nxt), nxt_fut)
         return logits[-1]
@@ -462,17 +520,19 @@ class Session:
 
     def accept(self, a: int) -> None:
         """Keep the first a (1..NT) tokens of the last `verify`."""
-        NT, new = self._pending
+        NT, new, tails = self._pending
         assert 1 <= a <= NT
         self._pending = None
         i = a - 1
         c = self.cache
         c.ple_hist = new[0][i]
+        c.kidx_tail = [t[i] for t in tails]
         lin = iter(new[1])
         for st in c.layers:
             if not isinstance(st, AttnState):
                 h, S = next(lin)
                 st.conv, st.S = h[i], S[i]
+        c._lin_sliced = NT > 1
         self.cache.pos += a
         del self.cache.tokens[self.cache.pos :]
         if self.cache.mtp is not None:
@@ -497,35 +557,49 @@ class Session:
         n, row0 = len(toks), c.mtp_n
         assert H is not None and H.shape[0] == n, (None if H is None else H.shape, n)
         self.model.ensure_room(c, row0 + n + k)
-        st = [c.mtp.kv, c.mtp.kidx, c.mtp.pooled]
-        c.mtp.kv = c.mtp.kidx = c.mtp.pooled = None
+        dkv, dp = self.stepper._dummy_kv, self.stepper._dummy_pooled
+        st = [c.mtp.kv, c.mtp_kidx_tail, c.mtp.pooled,
+              dkv if c.mtp.prefix_kv is None else c.mtp.prefix_kv,
+              dp if c.mtp.prefix_pooled is None else c.mtp.prefix_pooled]
+        c.mtp.kv = c.mtp.pooled = None
         sparse = (row0 + n) // self.cfg.kpool > self.stepper.n_sel
         return toks, H, mx.array([row0], dtype=mx.uint32), st, sparse
 
-    def draft(self, token: int, k: int) -> list[int]:
+    def draft(self, token: int, k: int, pick=None) -> list[int]:
         """k tokens the MTP block guesses will follow `token` (the next token, not yet fed to the session).
 
         The block first reads the pairs it is owed, which also gives the first guess (`draft_many`); then each
         further guess reads the block's own output with the previous guess. Only the block's rows change; the
         guessed pairs' rows (past mtp_n) are rewritten by the next call with the main model's residuals.
+        pick: optional speculative picker providing `draft_pick(logits_1d)` and `draft_arrays()`.
         """
-        first, R = _draft_first([self], [token], k, lazy=k > 1)
+        first, R = _draft_first([self], [token], k, lazy=k > 1, picks=[pick] if pick is not None else None)
         if k == 1:
             return first
         c, cfg = self.cache, self.cfg
-        st = [c.mtp.kv, c.mtp.kidx, c.mtp.pooled]
-        c.mtp.kv = c.mtp.kidx = c.mtp.pooled = None
+        # c.mtp_kidx_tail holds the committed tail at c.mtp_n (from _draft_first); the chained guesses below thread
+        # a speculative tail in `st[1]` and never overwrite c.mtp_kidx_tail
+        dkv, dp = self.stepper._dummy_kv, self.stepper._dummy_pooled
+        pkv = dkv if c.mtp.prefix_kv is None else c.mtp.prefix_kv
+        pp = dp if c.mtp.prefix_pooled is None else c.mtp.prefix_pooled
+        pn_arr = self.stepper._zero_u32 if c.prefix_n == 0 else mx.array([c.prefix_n], dtype=mx.uint32)
+        st = [c.mtp.kv, c.mtp_kidx_tail, c.mtp.pooled, pkv, pp]
+        c.mtp.kv = c.mtp.pooled = None
         d = first.astype(mx.uint32).reshape(1)  # not evaluated: the guesses are chained in one graph, evaluated once
         out = [d]
         for j in range(1, k):
             r = c.mtp_n + j - 1
-            logits, R, new = self.stepper.mtp_fn((1,), ((r + 1) // cfg.kpool > self.stepper.n_sel,))(d, R[-1:], [mx.array([r], dtype=mx.uint32)], [self._shift(r, 1)], [st])
-            st = new[0]
-            d = mx.argmax(logits[-1]).astype(mx.uint32).reshape(1)
+            logits, R, new = self.stepper.mtp_fn((1,), ((r + 1) // cfg.kpool > self.stepper.n_sel,))(
+                d, R[-1:], [mx.array([r], dtype=mx.uint32)], [self._shift(r, 1)], [pn_arr], [st])
+            st = [new[0][0], new[0][1], new[0][2], pkv, pp]
+            del new
+            d = (pick.draft_pick(logits[-1]) if pick is not None else mx.argmax(logits[-1])).astype(mx.uint32).reshape(1)
             out.append(d)
-        c.mtp.kv, c.mtp.kidx, c.mtp.pooled = st
+        c.mtp.kv, c.mtp.pooled = st[0], st[2]
+        del st
         drafts = mx.concatenate(out)
-        mx.eval(drafts, st)
+        extra = pick.draft_arrays() if pick is not None else ()
+        mx.eval(drafts, c.mtp.kv, c.mtp.pooled, c.mtp_kidx_tail, *extra)
         return drafts.tolist()
 
 
@@ -537,8 +611,8 @@ def verify_many(sessions: list[Session], tokens: list[list[int]], choose: list |
     evaluation as the pass (one wait for the GPU, not two), and (logits, picks as a list of ints, sessions' rows
     one after another) is returned."""
     stepper = sessions[0].stepper
-    for s in sessions:  # before any takes its buffers out: one that shares another's copies its rows from them
-        s.model.own(s.cache)
+    for s, toks in zip(sessions, tokens):  # before any takes its buffers out: one that shares another's copies its rows from them
+        s.model.own(s.cache, s.cache.pos + len(toks))
     if len(sessions) > 1:  # every session's n-gram rows asked for before any is read: their pages come in together
         for s, toks in zip(sessions, tokens):
             c, (at, n), g = s.cache, s._hinted, s.cfg.ple_ngram
@@ -553,62 +627,100 @@ def verify_many(sessions: list[Session], tokens: list[list[int]], choose: list |
         pos.append(p)
         sparse.append(sp)
         states.append(st)
-    nts = tuple(len(t) for t in tokens)
-    ids = mx.array([t for toks in tokens for t in toks], dtype=mx.uint32)
-    shift = [s._shift(s.cache.pos) for s in sessions]
-    if any(s.surgery is not None for s in sessions):
-        extra = surgery_.rows_of([s.surgery for s in sessions], nts, stepper.cfg, [st[2][0][2].shape[0] for st in states])
-        logits, R, new, F = stepper.fn(nts, tuple(sparse), True)(ids, Stepper._join(es), pos, shift, states, *extra)
+    del st
+    B = len(sessions)
+    # canonical lane order collapses 2^B order-dependent mx.compile graphs to B + 1
+    order = sorted(range(B), key=lambda b: (not sparse[b], -len(tokens[b])))
+    if order != list(range(B)):
+        s_sessions = [sessions[b] for b in order]
+        s_tokens = [tokens[b] for b in order]
+        es = [es[b] for b in order]
+        pos = [pos[b] for b in order]
+        sparse = [sparse[b] for b in order]
+        states = [states[b] for b in order]
     else:
-        logits, R, new, F = stepper.fn(nts, tuple(sparse))(ids, Stepper._join(es), pos, shift, states)
-    del states, st  # the old buffers must have no other owner (the loop's `st` too), or their updates copy instead of writing in place
-    B, spans = len(sessions), Stepper._spans(nts)
-    out = [Stepper._part(logits, span, B) for span in spans]
+        s_sessions, s_tokens = sessions, tokens
+    nts = tuple(len(t) for t in s_tokens)
+    ids = mx.array([t for toks in s_tokens for t in toks], dtype=mx.uint32)
+    shift = [s._shift(s.cache.pos) for s in s_sessions]
+    pref_n = [stepper._zero_u32 if s.cache.prefix_n == 0 else mx.array([s.cache.prefix_n], dtype=mx.uint32) for s in s_sessions]
+    if any(s.surgery is not None for s in s_sessions):
+        extra = surgery_.rows_of([s.surgery for s in s_sessions], nts, stepper.cfg, [st[2][0][2].shape[0] + st[2][0][4].shape[0] for st in states])
+        logits, R, new, F = stepper.fn(nts, tuple(sparse), True)(ids, Stepper._join(es), pos, shift, pref_n, states, *extra)
+    else:
+        logits, R, new, F = stepper.fn(nts, tuple(sparse))(ids, Stepper._join(es), pos, shift, pref_n, states)
+    del states  # the old buffers must have no other owner, or their updates copy instead of writing in place
+    spans = Stepper._spans(nts)
+    s_out = [Stepper._part(logits, span, B) for span in spans]
+    out = [None] * B
+    for k_i, b in enumerate(order):
+        out[b] = s_out[k_i]
     picks = None
     if choose is not None:
         ps = [ch(lg) for ch, lg in zip(choose, out)]
         picks = ps[0] if len(ps) == 1 else mx.concatenate(ps)
     mx.eval(logits, R, new, F, *([picks] if picks is not None else []))
-    for s, span, nw in zip(sessions, spans, new):
+    for s, span, nw in zip(s_sessions, spans, new):
         att = iter(nw[2])  # the attention buffers go back at once: other sessions may stand on them
-        for st in s.cache.layers:
-            if isinstance(st, AttnState):
-                st.kv, st.kidx, st.pooled = next(att)
-        s._pending = (span[1], nw[:2])
+        tails = []
+        for st_l in s.cache.layers:
+            if isinstance(st_l, AttnState):
+                st_l.kv, tail_out, st_l.pooled = next(att)
+                tails.append(tail_out)
+        s._pending = (span[1], nw[:2], tails)
         s.last_residual = Stepper._part(R, span, B)
         s.last_taps = Stepper._part(F[0], span, B) if F else None
     return out if choose is None else (out, picks.tolist())
 
 
-def _draft_first(sessions: list[Session], tokens: list[int], k: int = 1, lazy: bool = False):
+def _draft_first(sessions: list[Session], tokens: list[int], k: int = 1, lazy: bool = False, picks: list | None = None):
     """Each session's first MTP guess after its next token, in one pass of the block; returns the guesses and
     the block's residual streams (for a chained guess when there is one session). lazy: the guesses as an
     mx.array, not evaluated (a chained guess builds on them, and all are evaluated together)."""
     stepper = sessions[0].stepper
     for s in sessions:  # as in verify_many
-        s.model.own(s.cache)
+        s.model.own(s.cache, s.cache.pos + k)
     ins = [s._draft_inputs(t, k) for s, t in zip(sessions, tokens)]
+    B = len(sessions)
+    order = sorted(range(B), key=lambda b: (not ins[b][4], -len(ins[b][0])))
+    if order != list(range(B)):
+        s_sessions = [sessions[b] for b in order]
+        ins = [ins[b] for b in order]
+    else:
+        s_sessions = sessions
     nts = tuple(len(x[0]) for x in ins)
     ids = mx.array([t for x in ins for t in x[0]], dtype=mx.uint32)
     H = Stepper._join([x[1] for x in ins])
     sts = [x[3] for x in ins]
-    shift = [s._shift(s.cache.mtp_n, 1) for s in sessions]
-    logits, R, new = stepper.mtp_fn(nts, tuple(x[4] for x in ins))(ids, H, [x[2] for x in ins], shift, sts)
+    shift = [s._shift(s.cache.mtp_n, 1) for s in s_sessions]
+    pref_n = [stepper._zero_u32 if s.cache.prefix_n == 0 else mx.array([s.cache.prefix_n], dtype=mx.uint32) for s in s_sessions]
+    logits, R, new = stepper.mtp_fn(nts, tuple(x[4] for x in ins))(ids, H, [x[2] for x in ins], shift, pref_n, sts)
     del sts, ins  # the old buffers must have no other owner, or their updates copy instead of writing in place
-    drafts = mx.argmax(logits, axis=-1)
+    inv = [0] * B
+    for k_i, b in enumerate(order):
+        inv[b] = k_i
+    if picks is None or all(p is None for p in picks):
+        drafts = mx.argmax(logits, axis=-1)
+        if order != list(range(B)):
+            drafts = drafts[mx.array(inv, dtype=mx.uint32)]
+        extra = []
+    else:
+        drafts = mx.stack([picks[b].draft_pick(logits[inv[b]]) if picks[b] is not None else mx.argmax(logits[inv[b]]).astype(mx.uint32)
+                           for b in range(B)])
+        extra = [a for p in picks if p is not None for a in p.draft_arrays()]
     if not lazy:
-        mx.eval(drafts, new)
-    for s, n, st in zip(sessions, nts, new):
+        mx.eval(drafts, new, *extra)
+    for s, n, st in zip(s_sessions, nts, new):
         c = s.cache
         c.mtp_n += n
         c.mtp_hs = []
-        c.mtp.kv, c.mtp.kidx, c.mtp.pooled = st
+        c.mtp.kv, c.mtp_kidx_tail, c.mtp.pooled = st
     return (drafts if lazy else drafts.tolist()), R
 
 
-def draft_many(sessions: list[Session], tokens: list[int]) -> list[int]:
+def draft_many(sessions: list[Session], tokens: list[int], picks: list | None = None) -> list[int]:
     """`Session.draft(token, 1)` for several sessions in one pass of the MTP block."""
-    return _draft_first(sessions, tokens)[0]
+    return _draft_first(sessions, tokens, picks=picks)[0]
 
 
 class Lane:
@@ -644,11 +756,16 @@ def advance(lanes: list[Lane], stop_ids=(), draft: bool = True) -> list[list[int
         ln.sess._hinted = (len(c.tokens), 1)  # verify does not ask for them again
     drafts: dict[int, list[int]] = {}
     drafting = [ln for ln in lanes if draft and ln.n_draft > 0]
+    spec = lambda ln: ln.choose if getattr(ln.choose, "speculative", False) else None
+    for ln in drafting:
+        p = spec(ln)
+        if p is not None:
+            p.draft_reset()
     if len(drafting) == 1 and len(lanes) == 1:
         ln = drafting[0]
-        drafts[id(ln)] = ln.sess.draft(ln.t, ln.n_draft)
+        drafts[id(ln)] = ln.sess.draft(ln.t, ln.n_draft, pick=spec(ln))
     elif drafting:
-        for ln, d in zip(drafting, draft_many([ln.sess for ln in drafting], [ln.t for ln in drafting])):
+        for ln, d in zip(drafting, draft_many([ln.sess for ln in drafting], [ln.t for ln in drafting], picks=[spec(ln) for ln in drafting])):
             drafts[id(ln)] = [d]
     fed = [[ln.t] + drafts.get(id(ln), []) for ln in lanes]
     _, ys_all = verify_many([ln.sess for ln in lanes], fed, [ln.choose for ln in lanes])

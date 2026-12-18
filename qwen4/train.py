@@ -135,9 +135,10 @@ def new_factors(model: Qwen4, rank: int = 32, seed: int = 0) -> dict:
 
 
 class Forward:
-    def __init__(self, model: Qwen4, chunk: int = CHUNK):
+    def __init__(self, model: Qwen4, chunk: int = CHUNK, checkpoint: bool = False):
         self.model = model
         self.chunk = chunk
+        self.checkpoint = checkpoint
         c = model.cfg
         self.max_tokens = c.idx_top_k  # past it (+ 3) the indexer picks blocks
 
@@ -217,6 +218,17 @@ class Forward:
         o = o.transpose(0, 3, 1, 2, 4).reshape(N, H, D) * mx.sigmoid(gate)
         return self._apply(L, fac, scale, i, "attn_output", o.reshape(N, H * D))
 
+    def _layer(self, i: int, L: dict, R: mx.array, fac: dict | None, scale: float, B: int, T: int,
+               e: mx.array | None, pick: mx.array | None) -> mx.array:
+        m, c = self.model, self.model.cfg
+        if e is not None:
+            R = self._ple(L, R, e, B, T)
+        y, inj = m.hc_mix(R, L["hc_attn"])
+        y = self._linear(L, fac, scale, i, y, B, T) if c.recurrent[i] else self._sparse(L, fac, scale, i, y, B, T)
+        R = m.hc_combine(R, y, inj)
+        y, inj = m.hc_mix(R, L["hc_ffn"])
+        return m.hc_combine(R, m.moe(L, y, pick=pick), inj)
+
     def residual(self, tokens: list[list[int]], fac: dict | None = None, scale: float = 1.0, picks: list | None = None) -> mx.array:
         """The residual streams after the last layer [B * T, hc, d] for B sequences of T tokens each.
         picks: a list that is filled with each layer's choice of experts if empty, and gives them if not (the loss is
@@ -228,17 +240,28 @@ class Forward:
         x = m.w.tok_embd.rows(mx.array([t for seq in tokens for t in seq]))
         R = mx.broadcast_to(x[:, None, :], (N, c.hc, c.d))
         for i, L in enumerate(m.w.layers):
-            if i == c.ple_layer:
-                e = m.ple_embed(np.concatenate([m.ple_rows_of(list(seq), 0, T) for seq in tokens]))
-                R = self._ple(L, R, e, B, T)
-            y, inj = m.hc_mix(R, L["hc_attn"])
-            y = self._linear(L, fac, scale, i, y, B, T) if c.recurrent[i] else self._sparse(L, fac, scale, i, y, B, T)
-            R = m.hc_combine(R, y, inj)
-            y, inj = m.hc_mix(R, L["hc_ffn"])
+            e = m.ple_embed(np.concatenate([m.ple_rows_of(list(seq), 0, T) for seq in tokens])) if i == c.ple_layer else None
             if picks is not None and len(picks) <= i:
+                if e is not None:
+                    R = self._ple(L, R, e, B, T)
+                y, inj = m.hc_mix(R, L["hc_attn"])
+                y = self._linear(L, fac, scale, i, y, B, T) if c.recurrent[i] else self._sparse(L, fac, scale, i, y, B, T)
+                R = m.hc_combine(R, y, inj)
+                y, inj = m.hc_mix(R, L["hc_ffn"])
                 m.moe(L, y, tap=lambda p, idx: picks.append(idx))
                 mx.eval(picks[i])
-            R = m.hc_combine(R, m.moe(L, y, pick=picks[i] if picks is not None else None), inj)
+                R = m.hc_combine(R, m.moe(L, y, pick=picks[i]), inj)
+                continue
+            pick = picks[i] if picks is not None else None
+            if self.checkpoint and fac is not None:
+                kinds = ("attn_qkv_gate", "ssm_out") if c.recurrent[i] else ("attn_q", "attn_k", "attn_v", "attn_output")
+                fac_i = {f"blk.{i}.{k}.weight": fac[f"blk.{i}.{k}.weight"] for k in kinds if f"blk.{i}.{k}.weight" in fac}
+                if fac_i:
+                    R = mx.checkpoint(lambda r, f, _i=i, _L=L, _e=e, _p=pick: self._layer(_i, _L, r, f, scale, B, T, _e, _p))(R, fac_i)
+                else:
+                    R = mx.checkpoint(lambda r, _i=i, _L=L, _e=e, _p=pick: self._layer(_i, _L, r, None, scale, B, T, _e, _p))(R)
+            else:
+                R = self._layer(i, L, R, fac, scale, B, T, e, pick)
         return R
 
     def logits(self, tokens: list[list[int]], fac: dict | None = None, scale: float = 1.0, picks: list | None = None) -> mx.array:

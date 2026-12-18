@@ -163,6 +163,18 @@ def check_model(args):
           f"along a direction {slope:.5f}, the loss's difference {fd:.5f}; factors with no gradient {zero}")
     assert zero == 0 and abs(held - float(val)) < 1e-5 and abs(slope - fd) < 0.05 * abs(fd) + 1e-4, (slope, fd, held)
 
+    mx.reset_peak_memory()
+    fwd_ckpt = Forward(model, checkpoint=True)
+    t0 = time.perf_counter()
+    cval, cgrad = mx.value_and_grad(lambda f: ce(fwd_ckpt, short, f))(fac)
+    mx.eval(cval, cgrad)
+    cdt = time.perf_counter() - t0
+    gdiff = max(float(mx.abs(grad[n][k] - cgrad[n][k]).max()) for n in fac for k in "AB")
+    gnorm = max(float(mx.abs(grad[n][k]).max()) for n in fac for k in "AB")
+    print(f"  checkpointed: loss {float(cval):.4f}, |dgrad| max {gdiff:.2e} (rel {gdiff / max(gnorm, 1e-12):.2e}), "
+          f"{cdt:.1f} s, peak memory {mx.get_peak_memory() / 2**30:.1f} GB")
+    assert abs(float(cval) - float(val)) < 1e-5 and gdiff < 1e-4 * max(gnorm, 1.0), (float(cval), float(val), gdiff)
+
     if have:
         del model, fwd
         gc.collect()

@@ -91,10 +91,9 @@ def main():
     add("out_combine (attention)", 10, [lambda d, L=L: K.out_combine(L["out"], D(o_l, d), R, lo, c.hc_rank) for L in att], nbytes(att[0]["out"]))
 
     def attn_layer(d, L, s):
-        kv, kidx, pooled = s
+        kv, tail, pooled = s
         proj = D(proj_a, d)
-        kidx = mx.slice_update(kidx, proj[:, st.iko:], pos, axes=(0,))
-        q, kvn, iq, pn = K.attn_prep(proj, kidx, pos, mx.array([0], dtype=mx.uint32), st.inv_freq, *L["norms"], c.n_head, c.n_kv_head, c.head_dim, c.idx_heads, c.idx_dim, c.kpool, st.kv_dtype)
+        q, kvn, iq, pn, _ = K.attn_prep(proj, tail, pos, mx.array([0], dtype=mx.uint32), st.inv_freq, *L["norms"], c.n_head, c.n_kv_head, c.head_dim, c.idx_heads, c.idx_dim, c.kpool, st.kv_dtype)
         kv = mx.slice_update(kv, kvn, pos, axes=(0,))
         pooled = mx.slice_update(pooled, pn, pos // c.kpool, axes=(0,))
         return K.attn(q, kv, pos, proj, None, c.n_head, c.n_kv_head, c.head_dim, c.kpool, st.n_sel) + 0 * pooled[0, 0]

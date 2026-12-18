@@ -61,27 +61,30 @@ def tap_of(model, k: int, R: mx.array, how: str = TAP) -> mx.array:
 @dataclass
 class _Conv:
     base: mx.array  # [side, tap, d]
-    proj: K.BF  # [side * tap * groups, d]
+    proj: object  # K.BF or Q8 [side * tap * groups, d]
 
 
 @dataclass
 class _Layer:
-    """The matrices as the checkpoint has them (BF16, read by the engine's kernels: `K.matvec`); norms in float32."""
+    """The matrices as BF16 (`K.BF`, read by `K.matvec`) or Q8_0 (`Q8`, read by `mx.quantized_matmul`); norms in float32."""
 
     in_norm: mx.array
     post_norm: mx.array
-    q: K.BF
-    k: K.BF
-    v: K.BF
-    o: K.BF
+    q: object
+    k: object
+    v: object
+    o: object
     q_norm: mx.array
     k_norm: mx.array
-    gate: K.BF
-    up: K.BF
-    down: K.BF
+    gate: object
+    up: object
+    down: object
     attn_conv: _Conv
     mlp_conv: _Conv
-    kv32: mx.array  # [k ; v] in float32, for a prompt's worth of context at once
+    kv32: mx.array | None  # [k ; v] in float32 when BF16, for a prompt's worth of context at once
+    qkv: object = None  # fused [q; k; v] Q8 when q8=True
+    gu: object = None  # fused [gate; up] Q8 when q8=True
+    kv: object = None  # fused [k; v] Q8 when q8=True (slices qkv with zero extra bytes)
 
 
 class Taps:
@@ -105,17 +108,20 @@ class Taps:
 
 
 class DFlash2:
-    def __init__(self, path: Path | str = DEFAULT_DIR):
+    def __init__(self, path: Path | str = DEFAULT_DIR, q8: bool = False):
         path = Path(path)
         cfg = json.loads((path / "config.json").read_text())
         d = cfg["dflash_config"]
         assert cfg["architectures"] == ["DFlash2DraftModel"] and cfg["is_causal"] and not cfg.get("use_gemma_norm") and d["attention_mode"] == "gqa"
         assert d.get("final_logit_softcapping") is None and d.get("output_multiplier", 1.0) == 1.0 and d.get("attention_value_scale") is None
+        self.q8 = q8
         self.taps = tuple(d["target_layer_ids"])
         self.block, self.mask_id = d["block_size"], d["mask_token_id"]
         self.top_k, self.window, self.group = d["selector_top_k"], cfg["sliding_window"], d["conv_group_size"]
         self.H, self.HKV, self.DH, self.d = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"], cfg["hidden_size"]
         w = mx.load(str(path / "model.safetensors"))
+        if q8:
+            from .model import Q8, quantize_q8
 
         arrs = []
 
@@ -123,7 +129,15 @@ class DFlash2:
             arrs.append(w[name].astype(mx.float32))
             return arrs[-1]
 
-        def m(name):  # a matrix, as the kernels read BF16
+        def q8_arr(mat):
+            assert mat.dtype == mx.bfloat16, mat.dtype
+            q = quantize_q8(mat)
+            arrs.extend((q.w, q.scales, q.biases))
+            return q
+
+        def m(name):  # a matrix, as the kernels read BF16 (or Q8 when q8=True)
+            if q8:
+                return q8_arr(w[name])
             assert w[name].dtype == mx.bfloat16, w[name].dtype
             arrs.append(w[name].view(mx.uint16))
             return K.BF(arrs[-1])
@@ -131,22 +145,39 @@ class DFlash2:
         def conv(p):
             return _Conv(f(p + ".base_kernel"), m(p + ".kernel_projection.weight"))
 
-        self.fc, self.fc32 = m("fc.weight"), f("fc.weight")
+        if q8:
+            self.fc = q8_arr(w["fc.weight"])
+            self.fc32 = None
+        else:
+            self.fc, self.fc32 = m("fc.weight"), f("fc.weight")
         self.hidden_norm, self.norm = f("hidden_norm.weight"), f("norm.weight")
         self.layers = []
         for i in range(cfg["num_hidden_layers"]):
             p = f"layers.{i}."
-            self.layers.append(_Layer(f(p + "input_layernorm.weight"), f(p + "post_attention_layernorm.weight"),
-                                      m(p + "self_attn.q_proj.weight"), m(p + "self_attn.k_proj.weight"), m(p + "self_attn.v_proj.weight"),
-                                      m(p + "self_attn.o_proj.weight"), f(p + "self_attn.q_norm.weight"), f(p + "self_attn.k_norm.weight"),
-                                      m(p + "mlp.gate_proj.weight"), m(p + "mlp.up_proj.weight"), m(p + "mlp.down_proj.weight"),
-                                      conv(p + "attention_conv"), conv(p + "mlp_conv"),
-                                      mx.concatenate([f(p + "self_attn.k_proj.weight"), f(p + "self_attn.v_proj.weight")])))
+            if q8:
+                qkv = q8_arr(mx.concatenate([w[p + "self_attn.q_proj.weight"], w[p + "self_attn.k_proj.weight"], w[p + "self_attn.v_proj.weight"]]))
+                q_rows = self.H * self.DH
+                kv = Q8(qkv.w[q_rows:], qkv.scales[q_rows:], qkv.biases[q_rows:])  # shares buffers with qkv
+                gu = q8_arr(mx.concatenate([w[p + "mlp.gate_proj.weight"], w[p + "mlp.up_proj.weight"]]))
+                self.layers.append(_Layer(f(p + "input_layernorm.weight"), f(p + "post_attention_layernorm.weight"),
+                                          None, None, None, m(p + "self_attn.o_proj.weight"),
+                                          f(p + "self_attn.q_norm.weight"), f(p + "self_attn.k_norm.weight"),
+                                          None, None, m(p + "mlp.down_proj.weight"),
+                                          conv(p + "attention_conv"), conv(p + "mlp_conv"), None, qkv=qkv, gu=gu, kv=kv))
+            else:
+                km, vm = m(p + "self_attn.k_proj.weight"), m(p + "self_attn.v_proj.weight")
+                kv32 = mx.concatenate([f(p + "self_attn.k_proj.weight"), f(p + "self_attn.v_proj.weight")])
+                arrs.append(kv32)
+                self.layers.append(_Layer(f(p + "input_layernorm.weight"), f(p + "post_attention_layernorm.weight"),
+                                          m(p + "self_attn.q_proj.weight"), km, vm,
+                                          m(p + "self_attn.o_proj.weight"), f(p + "self_attn.q_norm.weight"), f(p + "self_attn.k_norm.weight"),
+                                          m(p + "mlp.gate_proj.weight"), m(p + "mlp.up_proj.weight"), m(p + "mlp.down_proj.weight"),
+                                          conv(p + "attention_conv"), conv(p + "mlp_conv"), kv32))
         self.hp = f("candidate_selector.hidden_projection.weight")
         self.A = w["candidate_selector.predecessor_codebook"]  # rows: the token chosen before (BF16; a few rows are read a pass)
         self.B = w["candidate_selector.successor_codebook"]  # rows: the candidate
         self.inv_freq = cfg["rope_theta"] ** (-mx.arange(0, self.DH, 2, dtype=mx.float32) / self.DH)
-        arrs += [L.kv32 for L in self.layers] + [self.A, self.B, self.inv_freq]
+        arrs += [self.A, self.B, self.inv_freq]
         mx.eval(arrs)
         self.nbytes = sum(a.nbytes for a in arrs)
 
@@ -169,16 +200,21 @@ class DFlash2:
 
     def _conv_in(self, C: _Conv, u: mx.array):
         """The convolution before a sublayer, and the kernel for the one after it (both from the sublayer's normed input)."""
-        dl = K.matvec([C.proj], u).reshape(u.shape[0], 2, 2, self.d // self.group)
+        dl = (C.proj @ u if self.q8 else K.matvec([C.proj], u)).reshape(u.shape[0], 2, 2, self.d // self.group)
         return self._conv(u, dl[:, 0], C.base[0]), dl[:, 1]
 
     def context(self, F: mx.array, pos0: int) -> list:
         """The main model's taps F [N, 5 * d] of positions pos0.. as each layer's keys and values, (K, V) [N, HKV, DH]."""
         N, n = F.shape[0], self.HKV * self.DH
-        few = N <= 16  # a pass's new tokens: the kernels; a prompt: MLX's products
-        C = rms(K.matvec([self.fc], F) if few else F @ self.fc32.T, self.hidden_norm)
-        pos = mx.arange(pos0, pos0 + N)
-        kv = K.matvec([x for L in self.layers for x in (L.k, L.v)], C) if few else mx.concatenate([C @ L.kv32.T for L in self.layers], axis=-1)
+        if self.q8:
+            C = rms(self.fc @ F, self.hidden_norm)
+            pos = mx.arange(pos0, pos0 + N)
+            kv = mx.concatenate([L.kv @ C for L in self.layers], axis=-1)
+        else:
+            few = N <= 16  # a pass's new tokens: the kernels; a prompt: MLX's products
+            C = rms(K.matvec([self.fc], F) if few else F @ self.fc32.T, self.hidden_norm)
+            pos = mx.arange(pos0, pos0 + N)
+            kv = K.matvec([x for L in self.layers for x in (L.k, L.v)], C) if few else mx.concatenate([C @ L.kv32.T for L in self.layers], axis=-1)
         out = []
         for i, L in enumerate(self.layers):
             k, v = kv[:, 2 * i * n : (2 * i + 1) * n], kv[:, (2 * i + 1) * n : (2 * i + 2) * n]
@@ -200,7 +236,7 @@ class DFlash2:
         B, H, G, DH = x.shape[0], self.H, self.HKV, self.DH
         for L, (cK, cV) in zip(self.layers, ctx):  # (K is the kernels module here: the keys are `keys`)
             u, d_out = self._conv_in(L.attn_conv, rms(x, L.in_norm))
-            qkv = K.matvec([L.q, L.k, L.v], u)
+            qkv = L.qkv @ u if self.q8 else K.matvec([L.q, L.k, L.v], u)
             q = self.rope(rms(qkv[:, : H * DH].reshape(B, H, DH), L.q_norm), pos)
             k = self.rope(rms(qkv[:, H * DH : (H + G) * DH].reshape(B, G, DH), L.k_norm), pos)
             v = qkv[:, (H + G) * DH :].reshape(B, G, DH)
@@ -208,12 +244,14 @@ class DFlash2:
             vals = mx.concatenate([cV, v]).transpose(1, 0, 2)[:, None]  # [G, 1, n, DH]
             qg = q.reshape(B, G, H // G, DH).transpose(1, 2, 0, 3)  # [G, H/G, B, DH]: key head g serves query heads g * H/G ..
             p = mx.softmax((qg @ keys) * DH**-0.5 + mask, axis=-1)
-            a = K.matvec([L.o], (p @ vals).transpose(2, 0, 1, 3).reshape(B, H * DH))
+            ao = (p @ vals).transpose(2, 0, 1, 3).reshape(B, H * DH)
+            a = L.o @ ao if self.q8 else K.matvec([L.o], ao)
             x = x + self._conv(a, d_out, L.attn_conv.base[1])
             u, d_out = self._conv_in(L.mlp_conv, rms(x, L.post_norm))
-            gu = K.matvec([L.gate, L.up], u)
+            gu = L.gu @ u if self.q8 else K.matvec([L.gate, L.up], u)
             g, up = gu[:, : gu.shape[1] // 2], gu[:, gu.shape[1] // 2 :]
-            m = K.matvec([L.down], g * mx.sigmoid(g) * up)
+            act = g * mx.sigmoid(g) * up
+            m = L.down @ act if self.q8 else K.matvec([L.down], act)
             x = x + self._conv(m, d_out, L.mlp_conv.base[1])
         return rms(x, self.norm)
 
@@ -269,10 +307,20 @@ class Drafting:
     main model has taken in (older ones are out of every block's sight), in buffers of a fixed size so the block's
     pass is traced once."""
 
-    def __init__(self, D: DFlash2, stepper):
+    def __init__(self, D: DFlash2, stepper, use_draft_vocab: bool = True):
+        from .model import Q8
+
         self.D, self.model, self.n = D, stepper.model, 0
         assert all(stepper.cfg.recurrent[k + 1] for k in D.taps), "the step hands back a tap where the next layer's read is made: a recurrent layer"
-        self.head = stepper.sw.output
+        out_m = stepper.model.w.output
+        n = stepper.sw.draft_output.shape[0] if use_draft_vocab else stepper.sw.output.shape[0]
+        if isinstance(out_m, Q8):
+            # At NT = block - 1 (7 rows), MLX's quantized_matmul uses matrix units (~4.5x faster than K.matvec Q8M)
+            self._head_fn = lambda hs, w=out_m.w[:n], s=out_m.scales[:n], b=out_m.biases[:n]: mx.quantized_matmul(
+                hs, w, s, b, transpose=True, group_size=32, bits=8)
+        else:
+            head = stepper.sw.draft_output if use_draft_vocab else stepper.sw.output
+            self._head_fn = lambda hs, h=head: K.matvec([h], hs)
         W = D.window - 1
         self.ctx = [mx.zeros((W, D.HKV, D.DH)) for _ in range(2 * len(D.layers))]  # K, V of each layer
         self._fn = mx.compile(self._block)
@@ -293,7 +341,7 @@ class Drafting:
         D = self.D
         x = self.model.w.tok_embd.rows(ids).astype(mx.float32)
         h = D.hidden(x, pos, [(ctx[2 * i], ctx[2 * i + 1]) for i in range(len(D.layers))], mask)
-        return D.lattice(h, ids[:1], lambda hs: K.matvec([self.head], hs))
+        return D.lattice(h, ids[:1], self._head_fn)
 
     def draft(self, anchor: int) -> tuple[list[int], list[float]]:
         """Seven guesses for what follows `anchor` (the next token, not yet fed to the main model), and the

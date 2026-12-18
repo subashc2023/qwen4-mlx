@@ -58,12 +58,6 @@ def kv_width(DH: int, kv_dtype) -> int:
     return DH + 2 * (DH // KV8_BLOCK) if kv_dtype == mx.int8 else DH
 
 
-def kidx_dtype(kv_dtype):
-    """The raw indexer keys beside a key/value cache of kv_dtype: float32, or float16 beside the 8-bit cache (they
-    are read once more, when their block of KPOOL is complete and its pooled key is made)."""
-    return mx.float16 if kv_dtype == mx.int8 else mx.float32
-
-
 def kv8(x: mx.array) -> mx.array:
     """Vectors [..., DH] in the 8-bit form [..., kv_width]: per block of 32, scale = float16(max |x| / 127) and
     codes = round(x / scale), as the decode step's kernel writes them (`attn_prep`)."""
@@ -83,19 +77,36 @@ def kv8_floats(q: mx.array, DH: int, dtype=mx.float32) -> mx.array:
     return (q[..., :DH].astype(dtype).reshape(*lead, DH // KV8_BLOCK, KV8_BLOCK) * s[..., None]).reshape(*lead, DH)
 
 
-def _kv_rows(kv: mx.array, HKV: int, DH: int) -> tuple[str, str, str, str]:
+def _kv_rows(kv: mx.array, HKV: int, DH: int, two_seg: bool = False) -> tuple[str, str, str, str]:
     """How an attention kernel reads cache row `row`, key/value head `g`: a tag for the kernel's name, the
-    declarations, and element lane + 32 * m of the key and of the value as float expressions."""
+    declarations, and element lane + 32 * m of the key and of the value as float expressions.
+    When `two_seg` is set, expects `pn` (uint) and input buffer `pref_kv` in scope."""
     if kv.dtype == mx.int8:
         VS = kv_width(DH, mx.int8)
-        decl = f"""const device char* kr = (const device char*)kv + ((row * 2 + 0) * {HKV} + g) * {VS};
-            const device char* vr = (const device char*)kv + ((row * 2 + 1) * {HKV} + g) * {VS};
+        if two_seg:
+            decl = f"""bool in_p = row < pn;
+            size_t ridx = in_p ? size_t(row) : size_t(row - pn);
+            const device char* base_kv = (const device char*)(in_p ? pref_kv : kv);
+            const device char* kr = base_kv + ((ridx * 2 + 0) * {HKV} + g) * {VS};
+            const device char* vr = base_kv + ((ridx * 2 + 1) * {HKV} + g) * {VS};
+            const device half* ks = (const device half*)(kr + {DH});
+            const device half* vs = (const device half*)(vr + {DH});"""
+        else:
+            decl = f"""const device char* kr = (const device char*)kv + ((size_t(row) * 2 + 0) * {HKV} + g) * {VS};
+            const device char* vr = (const device char*)kv + ((size_t(row) * 2 + 1) * {HKV} + g) * {VS};
             const device half* ks = (const device half*)(kr + {DH});
             const device half* vs = (const device half*)(vr + {DH});"""
         return "q8", decl, "float(ks[m]) * float(kr[lane + 32 * m])", "float(vs[m]) * float(vr[lane + 32 * m])"
     t = "half" if kv.dtype == mx.float16 else "float"
-    decl = f"""const device {t}* kr = kv + ((row * 2 + 0) * {HKV} + g) * {DH};
-            const device {t}* vr = kv + ((row * 2 + 1) * {HKV} + g) * {DH};"""
+    if two_seg:
+        decl = f"""bool in_p = row < pn;
+            size_t ridx = in_p ? size_t(row) : size_t(row - pn);
+            const device {t}* base_kv = in_p ? pref_kv : kv;
+            const device {t}* kr = base_kv + ((ridx * 2 + 0) * {HKV} + g) * {DH};
+            const device {t}* vr = base_kv + ((ridx * 2 + 1) * {HKV} + g) * {DH};"""
+    else:
+        decl = f"""const device {t}* kr = kv + ((size_t(row) * 2 + 0) * {HKV} + g) * {DH};
+            const device {t}* vr = kv + ((size_t(row) * 2 + 1) * {HKV} + g) * {DH};"""
     return t, decl, "float(kr[lane + 32 * m])", "float(vr[lane + 32 * m])"
 
 
@@ -773,17 +784,17 @@ def experts_down_combine_once(h: mx.array, ids: mx.array, wts: mx.array, shg: mx
 # --------------------------------------------------------------------------- sparse attention
 
 
-def attn_prep(proj: mx.array, kidx: mx.array, pos: mx.array, shift: mx.array, inv_freq: mx.array, qn: mx.array, kn: mx.array, iqn: mx.array, ikn: mx.array,
+def attn_prep(proj: mx.array, tail: mx.array, pos: mx.array, shift: mx.array, inv_freq: mx.array, qn: mx.array, kn: mx.array, iqn: mx.array, ikn: mx.array,
               H: int, HKV: int, DH: int, IH: int, ID: int, KPOOL: int, kv_dtype, rope_off: int = 0) -> tuple:
     """Norms, RoPE and the cache rows of NT new tokens at positions pos[0] + (0..NT-1).
 
     proj [NT, H*2*DH (q|gate per head) + 2*HKV*DH (k, v) + IH*ID (indexer q) + ID (indexer k)].
-    kidx [cap, ID] the raw indexer keys (float32, or float16: `kidx_dtype`), the new tokens' already written (rows pos[0] + k; the caller
-    copies them from proj first, so that only that copy reads the buffer before it changes and the
-    update happens in place).
-    Returns q [NT, H, DH], kv [NT, 2, HKV, kv_width] (kv_dtype; int8 is the 8-bit form of `kv8`), iq [NT, IH, ID] and pooled [NB, ID]: the
-    pooled, normed, rotated key of each block from pos[0] // KPOOL on that the new tokens touch (with
-    the members present so far; a block counts only once complete).
+    tail [KPOOL - 1, ID] float32: the raw indexer keys of the pos[0] % KPOOL tokens already in the
+    unfinished block before pos[0] (rows past pos[0] % KPOOL are unused).
+    Returns q [NT, H, DH], kv [NT, 2, HKV, kv_width] (kv_dtype; int8 is the 8-bit form of `kv8`), iq [NT, IH, ID],
+    pooled [NB, ID] (the pooled, normed, rotated key of each block from pos[0] // KPOOL on that the new tokens
+    touch; a block counts only once complete), and tail_out [NT, KPOOL - 1, ID] float32 (the unfinished block's
+    raw indexer keys as they stand after each token, so partial `accept(a)` keeps `tail_out[a - 1]`).
     pos counts cache rows; a token's rotation is by its row + rope_off - shift[0] (the MTP layer's row r holds
     position r + 1; shift [1] uint32 is what the images before took off the count, `Cache.shift`). A block's key is
     rotated to its first member's position, so every block the new tokens touch must start after the last image.
@@ -793,7 +804,7 @@ def attn_prep(proj: mx.array, kidx: mx.array, pos: mx.array, shift: mx.array, in
     VO = KO + HKV * DH
     IQO = VO + HKV * DH
     IKO = IQO + IH * ID
-    assert P == IKO + ID and DH % 32 == 0 and ID % 32 == 0
+    assert P == IKO + ID and DH % 32 == 0 and ID % 32 == 0 and KPOOL >= 2 and tail.shape == (KPOOL - 1, ID)
     NB = (NT + KPOOL - 2) // KPOOL + 1
     NV = H + 2 * HKV + IH  # vectors per token
     MD = DH // 32
@@ -819,6 +830,7 @@ def attn_prep(proj: mx.array, kidx: mx.array, pos: mx.array, shift: mx.array, in
     uint vi = thread_position_in_grid.y;
     uint k = thread_position_in_grid.z;
     uint p0 = pos[0];
+    uint b0p = (p0 / {KPOOL}) * {KPOOL};
     // rope on elements lane (m = 0) and lane + 32 (m = 1) of the first 64 dims
     if (vi < {NV}) {{
         uint ptok = p0 + k + {rope_off} - shift[0];
@@ -857,44 +869,69 @@ def attn_prep(proj: mx.array, kidx: mx.array, pos: mx.array, shift: mx.array, in
             for (uint m = 0; m < {MD}; ++m) v[m] = pk[{VO} + g * {DH} + lane + 32 * m];
             {store(1)}
         }}
-    }} else if (k == 0) {{
-        // pooled key of block b
-        uint b = p0 / {KPOOL} + (vi - {NV});
-        float v[{MI}];
-        for (uint m = 0; m < {MI}; ++m) v[m] = 0.0f;
-        for (uint j = 0; j < {KPOOL}; ++j) {{
-            uint pj = b * {KPOOL} + j;
-            if (pj < p0 + {NT}) {{
-                for (uint m = 0; m < {MI}; ++m) v[m] += kidx[pj * {ID} + lane + 32 * m];
+    }} else if (vi < {NV + NB}) {{
+        if (k == 0) {{
+            // pooled key of block b
+            uint b = p0 / {KPOOL} + (vi - {NV});
+            float v[{MI}];
+            for (uint m = 0; m < {MI}; ++m) v[m] = 0.0f;
+            for (uint j = 0; j < {KPOOL}; ++j) {{
+                uint pj = b * {KPOOL} + j;
+                if (pj < p0 + {NT}) {{
+                    if (pj < p0) {{
+                        for (uint m = 0; m < {MI}; ++m) v[m] += tail[(pj - b0p) * {ID} + lane + 32 * m];
+                    }} else {{
+                        for (uint m = 0; m < {MI}; ++m) v[m] += proj[(pj - p0) * {P} + {IKO} + lane + 32 * m];
+                    }}
+                }}
+            }}
+            float ss = 0.0f;
+            for (uint m = 0; m < {MI}; ++m) {{ v[m] = v[m] / {KPOOL}.0f; ss += v[m] * v[m]; }}
+            float f = metal::rsqrt(simd_sum(ss) / {ID}.0f + {EPS});
+            for (uint m = 0; m < {MI}; ++m) v[m] = v[m] * f * ikn[lane + 32 * m];
+            float ang = float(b * {KPOOL} + {rope_off} - shift[0]) * inv_freq[lane];
+            float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang);
+            float a = v[0], c = v[1];
+            v[0] = a * cs - c * sn; v[1] = c * cs + a * sn;
+            for (uint m = 0; m < {MI}; ++m) pooled[(vi - {NV}) * {ID} + lane + 32 * m] = v[m];
+        }}
+    }} else {{
+        // updated unfinished-block raw indexer keys after accepting k + 1 tokens
+        uint p1 = p0 + k + 1;
+        uint rem = p1 % {KPOOL};
+        uint base = p1 - rem;
+        for (uint j = 0; j < {KPOOL - 1}; ++j) {{
+            uint dst = (k * {KPOOL - 1} + j) * {ID} + lane;
+            if (j < rem) {{
+                uint pj = base + j;
+                if (pj < p0) {{
+                    for (uint m = 0; m < {MI}; ++m) tail_out[dst + 32 * m] = tail[(pj - b0p) * {ID} + lane + 32 * m];
+                }} else {{
+                    for (uint m = 0; m < {MI}; ++m) tail_out[dst + 32 * m] = proj[(pj - p0) * {P} + {IKO} + lane + 32 * m];
+                }}
+            }} else {{
+                for (uint m = 0; m < {MI}; ++m) tail_out[dst + 32 * m] = 0.0f;
             }}
         }}
-        float ss = 0.0f;
-        for (uint m = 0; m < {MI}; ++m) {{ v[m] = v[m] / {KPOOL}.0f; ss += v[m] * v[m]; }}
-        float f = metal::rsqrt(simd_sum(ss) / {ID}.0f + {EPS});
-        for (uint m = 0; m < {MI}; ++m) v[m] = v[m] * f * ikn[lane + 32 * m];
-        float ang = float(b * {KPOOL} + {rope_off} - shift[0]) * inv_freq[lane];
-        float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang);
-        float a = v[0], c = v[1];
-        v[0] = a * cs - c * sn; v[1] = c * cs + a * sn;
-        for (uint m = 0; m < {MI}; ++m) pooled[(vi - {NV}) * {ID} + lane + 32 * m] = v[m];
     }}
 """
     kern = _kernel(("aprep", NT, H, HKV, DH, IH, ID, KPOOL, str(kv_dtype).split(".")[-1], rope_off),
-                   ["proj", "kidx", "pos", "shift", "inv_freq", "qn", "kn", "iqn", "ikn"], ["q", "kv", "iq", "pooled"], src)
-    return tuple(kern(inputs=[proj, kidx, pos, shift, inv_freq, qn, kn, iqn, ikn], grid=(32, NV + NB, NT), threadgroup=(32, 1, 1),
-                      output_shapes=[(NT, H, DH), (NT, 2, HKV, VS), (NT, IH, ID), (NB, ID)],
-                      output_dtypes=[_F32, kv_dtype, _F32, _F32]))
+                   ["proj", "tail", "pos", "shift", "inv_freq", "qn", "kn", "iqn", "ikn"], ["q", "kv", "iq", "pooled", "tail_out"], src)
+    return tuple(kern(inputs=[proj, tail, pos, shift, inv_freq, qn, kn, iqn, ikn], grid=(32, NV + NB + 1, NT), threadgroup=(32, 1, 1),
+                      output_shapes=[(NT, H, DH), (NT, 2, HKV, VS), (NT, IH, ID), (NB, ID), (NT, KPOOL - 1, ID)],
+                      output_dtypes=[_F32, kv_dtype, _F32, _F32, _F32]))
 
 
 ATTN_CHUNK = 64  # keys per threadgroup in the first attention pass
 
 
 def attn(q: mx.array, kv: mx.array, pos: mx.array, proj: mx.array, sel: mx.array | None, H: int, HKV: int, DH: int, KPOOL: int,
-         n_sel: int) -> mx.array:
+         n_sel: int, pref_kv: mx.array | None = None, pref_n: mx.array | None = None) -> mx.array:
     """Attention of NT new tokens over the cache, times sigmoid(gate): o [NT, H*DH].
 
     kv [cap, 2, HKV, kv_width] holds every token so far including the new ones (floats, or the 8-bit form, read
-    as it lies: codes times their block's scale). Without sel, token at rank r
+    as it lies: codes times their block's scale). When `pref_kv` and `pref_n` are given, rows `< pref_n[0]` are
+    read from `pref_kv` and rows `>= pref_n[0]` from `kv[row - pref_n[0]]`. Without sel, token at rank r
     attends to cache rows 0..r (at most n_sel*KPOOL + KPOOL - 1 of them). With sel [NT, n_sel] (block
     indices), it attends to those blocks that are complete by r, and to the (r + 1) % KPOOL tokens of
     its own unfinished block.
@@ -907,7 +944,11 @@ def attn(q: mx.array, kv: mx.array, pos: mx.array, proj: mx.array, sel: mx.array
     MD = DH // 32
     scale = DH**-0.5
     sparse = sel is not None
-    kv_t, kv_decl, kv_k, kv_v = _kv_rows(kv, HKV, DH)
+    two_seg = pref_kv is not None
+    if two_seg:
+        assert pref_n is not None and pref_kv.dtype == kv.dtype
+    kv_t, kv_decl, kv_k, kv_v = _kv_rows(kv, HKV, DH, two_seg)
+    pn_decl = "    uint pn = pref_n[0];\n" if two_seg else ""
     if sparse:
         keys = f"""
         uint r = p0 + k;
@@ -942,7 +983,7 @@ def attn(q: mx.array, kv: mx.array, pos: mx.array, proj: mx.array, sel: mx.array
     uint k = threadgroup_position_in_grid.z;        // token
     uint head = g * {G} + hq;
     uint p0 = pos[0];
-{keys}
+{pn_decl}{keys}
     float qv[{MD}], o[{MD}];
     for (uint m = 0; m < {MD}; ++m) {{ qv[m] = q[(k * {H} + head) * {DH} + lane + 32 * m] * {scale}; o[m] = 0.0f; }}
     float mx = -INFINITY, l = 0.0f;
@@ -962,9 +1003,9 @@ def attn(q: mx.array, kv: mx.array, pos: mx.array, proj: mx.array, sel: mx.array
     for (uint m = 0; m < {MD}; ++m) part[pi * {DH} + lane + 32 * m] = o[m];
     if (lane == 0) {{ ml[pi * 2] = mx; ml[pi * 2 + 1] = l; }}
 """
-    names = ["q", "kv", "pos"] + (["sel"] if sparse else [])
-    inputs = [q, kv, pos] + ([sel] if sparse else [])
-    k1 = _kernel(("attn1", NT, H, HKV, DH, KPOOL, n_sel, sparse, kv_t), names, ["part", "ml"], src)
+    names = ["q", "kv", "pos"] + (["sel"] if sparse else []) + (["pref_kv", "pref_n"] if two_seg else [])
+    inputs = [q, kv, pos] + ([sel] if sparse else []) + ([pref_kv, pref_n] if two_seg else [])
+    k1 = _kernel(("attn1", NT, H, HKV, DH, KPOOL, n_sel, sparse, kv_t, two_seg), names, ["part", "ml"], src)
     part, ml = k1(inputs=inputs, grid=(NCH * 32 * G, HKV, NT), threadgroup=(32 * G, 1, 1),
                   output_shapes=[(NT * H * NCH, DH), (NT * H * NCH, 2)], output_dtypes=[_F32, _F32])
     src2 = f"""
@@ -995,11 +1036,11 @@ def attn(q: mx.array, kv: mx.array, pos: mx.array, proj: mx.array, sel: mx.array
 
 
 def attn_many(q: mx.array, kv: mx.array, pos: mx.array, gate_src: mx.array, sel: mx.array | None, H: int, HKV: int, DH: int, KPOOL: int,
-              n_sel: int) -> mx.array:
+              n_sel: int, pref_kv: mx.array | None = None, pref_n: mx.array | None = None) -> mx.array:
     """`attn` for many tokens (a prompt chunk): one pass per (token, head), no partial results to merge.
 
     gate_src [NT, P]: the gate of head h at columns h*2*DH + DH .. (the q|gate projection, or `proj`).
-    The selection and visibility rules are `attn`'s.
+    The selection, visibility, and optional two-segment prefix rules are `attn`'s.
     """
     NT = q.shape[0]
     P = gate_src.shape[1]
@@ -1010,7 +1051,11 @@ def attn_many(q: mx.array, kv: mx.array, pos: mx.array, gate_src: mx.array, sel:
     MD = DH // 32
     scale = DH**-0.5
     sparse = sel is not None
-    kv_t, kv_decl, kv_k, kv_v = _kv_rows(kv, HKV, DH)
+    two_seg = pref_kv is not None
+    if two_seg:
+        assert pref_n is not None and pref_kv.dtype == kv.dtype
+    kv_t, kv_decl, kv_k, kv_v = _kv_rows(kv, HKV, DH, two_seg)
+    pn_decl = "    uint pn = pref_n[0];\n" if two_seg else ""
     if sparse:
         setup = f"""
     uint nvis = (r + 1) / {KPOOL};
@@ -1056,7 +1101,7 @@ def attn_many(q: mx.array, kv: mx.array, pos: mx.array, gate_src: mx.array, sel:
     uint k = threadgroup_position_in_grid.z;
     uint head = g * {G} + hq;
     uint r = pos[0] + k;
-{setup}
+{pn_decl}{setup}
     float qv[{MD}], o[{MD}];
     for (uint m = 0; m < {MD}; ++m) {{ qv[m] = q[(k * {H} + head) * {DH} + lane + 32 * m] * {scale}; o[m] = 0.0f; }}
     float mx = -INFINITY, l = 0.0f;
@@ -1067,23 +1112,29 @@ def attn_many(q: mx.array, kv: mx.array, pos: mx.array, gate_src: mx.array, sel:
         out[(k * {H} + head) * {DH} + e] = o[m] / l * sigm(gate[e]);
     }}
 """
-    names = ["q", "kv", "pos", "gate_src"] + (["sel"] if sparse else [])
-    inputs = [q, kv, pos, gate_src] + ([sel] if sparse else [])
-    kern = _kernel(("attnmany", H, HKV, DH, KPOOL, n_sel, sparse, kv_t, P), names, ["out"], src)
+    names = ["q", "kv", "pos", "gate_src"] + (["sel"] if sparse else []) + (["pref_kv", "pref_n"] if two_seg else [])
+    inputs = [q, kv, pos, gate_src] + ([sel] if sparse else []) + ([pref_kv, pref_n] if two_seg else [])
+    kern = _kernel(("attnmany", H, HKV, DH, KPOOL, n_sel, sparse, kv_t, P, two_seg), names, ["out"], src)
     return kern(inputs=inputs, grid=(32 * G, HKV, NT), threadgroup=(32 * G, 1, 1), output_shapes=[(NT, H * DH)], output_dtypes=[_F32])[0]
 
 
 ISCORE_REGS = 48  # floats of queries a lane keeps in registers (64 spill: 2-3x slower)
 
 
-def index_scores(iq: mx.array, pooled: mx.array, pos: mx.array, KPOOL: int) -> mx.array:
+def index_scores(iq: mx.array, pooled: mx.array, pos: mx.array, KPOOL: int,
+                 pref_pooled: mx.array | None = None, pref_n: mx.array | None = None) -> mx.array:
     """Indexer scores [NT, nb_cap]: sum over heads of relu(q_h . K_b) / sqrt(ID), -inf for blocks not yet visible.
 
     A SIMD group takes a block at a time and scores it for all NT rows, so the pooled keys (61 MB a layer at 400k)
     are read once, not once a row; the groups stride over the blocks, which lets a few rows' queries stay in
-    registers. The capacity is read at run time (`pooled_shape`): a growing buffer needs no new kernel."""
+    registers. The capacity is read at run time (`pooled_shape`): a growing buffer needs no new kernel.
+    When `pref_pooled` and `pref_n` are given, blocks `< pref_n[0] // KPOOL` are read from `pref_pooled` and
+    subsequent blocks from `pooled[b - pref_nb]`."""
     NT, IH, ID = iq.shape
-    NBC = pooled.shape[0]
+    two_seg = pref_pooled is not None
+    if two_seg:
+        assert pref_n is not None
+    NBC = (pref_pooled.shape[0] + pooled.shape[0]) if two_seg else pooled.shape[0]
     MI = ID // 32
     regs = NT * IH * MI <= ISCORE_REGS
     if regs:
@@ -1092,15 +1143,24 @@ def index_scores(iq: mx.array, pooled: mx.array, pos: mx.array, KPOOL: int) -> m
         qref = f"qv[(k * {IH} + h) * {MI} + m]"
     else:
         qdecl, qref = "", f"iq[(k * {IH} + h) * {ID} + lane + 32 * m]"
+    if two_seg:
+        hdr = f"""uint pref_nb = pref_n[0] / {KPOOL};
+    uint nbc = pref_pooled_shape[0] + pooled_shape[0], p0 = pos[0];
+    uint nany = metal::min((p0 + {NT}) / {KPOOL}, pref_nb + uint(pooled_shape[0]));  // blocks the last row sees"""
+        load_kb = f"""const device float* psrc = (b < pref_nb) ? (pref_pooled + size_t(b) * {ID}) : (pooled + size_t(b - pref_nb) * {ID});
+        for (uint m = 0; m < {MI}; ++m) kb[m] = psrc[lane + 32 * m];"""
+    else:
+        hdr = f"""uint nbc = pooled_shape[0], p0 = pos[0];
+    uint nany = (p0 + {NT}) / {KPOOL};  // blocks the last row sees"""
+        load_kb = f"for (uint m = 0; m < {MI}; ++m) kb[m] = pooled[size_t(b) * {ID} + lane + 32 * m];"
     src = f"""
     uint lane = thread_index_in_simdgroup;
-    uint nbc = pooled_shape[0], p0 = pos[0];
-    uint nany = (p0 + {NT}) / {KPOOL};  // blocks the last row sees
+    {hdr}
     {qdecl}
     for (uint b = thread_position_in_grid.y; b < nbc; b += threads_per_grid.y) {{
         if (b >= nany) {{ for (uint k = lane; k < {NT}; k += 32) out[k * nbc + b] = -INFINITY; continue; }}
         float kb[{MI}];
-        for (uint m = 0; m < {MI}; ++m) kb[m] = pooled[b * {ID} + lane + 32 * m];
+        {load_kb}
         for (uint k = 0; k < {NT}; ++k) {{
             if (b >= (p0 + k + 1) / {KPOOL}) {{ if (lane == 0) out[k * nbc + b] = -INFINITY; continue; }}
             float tot = 0.0f;
@@ -1113,9 +1173,11 @@ def index_scores(iq: mx.array, pooled: mx.array, pos: mx.array, KPOOL: int) -> m
         }}
     }}
 """
-    kern = _kernel(("iscore", NT, IH, ID, KPOOL), ["iq", "pooled", "pos"], ["out"], src)
+    names = ["iq", "pooled", "pos"] + (["pref_pooled", "pref_n"] if two_seg else [])
+    inputs = [iq, pooled, pos] + ([pref_pooled, pref_n] if two_seg else [])
+    kern = _kernel(("iscore", NT, IH, ID, KPOOL, two_seg), names, ["out"], src)
     ng = -(-min(NBC, max(2048, NBC // 8)) // 8) * 8  # ~8 blocks a group, enough groups for a short cache
-    return kern(inputs=[iq, pooled, pos], grid=(32, ng, 1), threadgroup=(32, 8, 1), output_shapes=[(NT, NBC)], output_dtypes=[_F32])[0]
+    return kern(inputs=inputs, grid=(32, ng, 1), threadgroup=(32, 8, 1), output_shapes=[(NT, NBC)], output_dtypes=[_F32])[0]
 
 
 def head_scores(d: mx.array, IH: int, div: float) -> mx.array:

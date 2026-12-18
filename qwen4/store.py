@@ -101,24 +101,44 @@ def fingerprint(model) -> dict:
     return fp
 
 
-def _rows(c, n: int, st: AttnState) -> dict:
-    """The first n positions' rows of an attention state's buffers (the pooled row of the block holding position n - 1 too)."""
+class _Split:
+    """Two-segment tensor (read-only prefix + writable suffix) streamed to disk without concatenating in RAM."""
+
+    def __init__(self, a: mx.array, b: mx.array):
+        assert a.dtype == b.dtype and a.shape[1:] == b.shape[1:]
+        self.parts = (a, b)
+        self.dtype = a.dtype
+        self.shape = (a.shape[0] + b.shape[0], *a.shape[1:])
+        self.nbytes = a.nbytes + b.nbytes
+
+
+def _rows(c, n: int, st: AttnState, tail: mx.array, pn: int = 0) -> dict:
+    """The first n positions' rows of an attention state's buffers (only the unfinished block's raw indexer keys)."""
     kp = c.kpool
-    return {"kv": st.kv[:n], "kidx": st.kidx[:n], "pooled": st.pooled[: min(st.pooled.shape[0], n // kp + 1)]}
+    if pn > 0:
+        pb = pn // kp
+        kv = st.prefix_kv if n == pn else _Split(st.prefix_kv, st.kv[: n - pn])
+        pooled = st.prefix_pooled if n // kp == pb else _Split(st.prefix_pooled, st.pooled[: n // kp - pb])
+        return {"kv": kv, "kidx": tail[: n % kp], "pooled": pooled}
+    return {"kv": st.kv[:n], "kidx": tail[: n % kp], "pooled": st.pooled[: n // kp]}
 
 
 def _arrays(session) -> dict:
     model, cache = session.model, session.cache
     c = model.cfg
+    pn = cache.prefix_n
     out = {"ple_hist": cache.ple_hist}
+    ai = 0
     for i, st in enumerate(cache.layers):
         if isinstance(st, LinState):
             out[f"L{i}.conv"], out[f"L{i}.S"] = st.conv, st.S
-        elif cache.cap:
-            for k, v in _rows(c, cache.pos, st).items():
-                out[f"L{i}.{k}"] = v
+        else:
+            if cache.cap:
+                for k, v in _rows(c, cache.pos, st, cache.kidx_tail[ai], pn).items():
+                    out[f"L{i}.{k}"] = v
+            ai += 1
     if cache.mtp is not None and cache.cap:
-        for k, v in _rows(c, cache.mtp_n, cache.mtp).items():
+        for k, v in _rows(c, cache.mtp_n, cache.mtp, cache.mtp_kidx_tail, pn).items():
             out[f"mtp.{k}"] = v
         hs = cache.mtp_pending()
         if hs is not None:
@@ -135,7 +155,7 @@ def save(session, path, meta: dict | None = None, logits: mx.array | None = None
     arrays = _arrays(session)
     if logits is not None:
         arrays["logits"] = logits.reshape(-1).astype(mx.float32)
-    mx.eval(*arrays.values())
+    mx.eval(*(p for a in arrays.values() for p in (a.parts if isinstance(a, _Split) else (a,))))
     header, offset = {}, 0
     for name, a in arrays.items():
         n = a.nbytes
@@ -153,7 +173,9 @@ def save(session, path, meta: dict | None = None, logits: mx.array | None = None
             f.write(struct.pack("<Q", len(head)))
             f.write(head)
             for a in arrays.values():
-                f.write(memoryview(mx.contiguous(a) if not _row_contiguous(a) else a).cast("B"))
+                for p in (a.parts if isinstance(a, _Split) else (a,)):
+                    if p.nbytes:
+                        f.write(memoryview(mx.contiguous(p) if not _row_contiguous(p) else p).cast("B"))
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -251,21 +273,58 @@ def load(stepper, path) -> Loaded:
             mx.eval(a)
             return a
 
+        def read_tail(name, n):
+            """The unfinished block's raw indexer keys [kpool - 1, idx_dim] float32: accepts both new tail-only
+            files ([n % kpool, idx_dim] F32) and legacy full-history v1 files ([n, idx_dim] F32 or F16)."""
+            e = entries[name]
+            a, b = e["data_offsets"]
+            if base + b > size:
+                raise ValueError(f"{name}: the file is cut short")
+            shape, dt = e["shape"], e["dtype"]
+            kp = c.kpool
+            rem = n % kp
+            if len(shape) != 2 or shape[1] != c.idx_dim or shape[0] not in (n, rem):
+                raise ValueError(f"{name}: unexpected kidx shape {shape} for pos {n}")
+            if dt not in ("F32", "F16"):
+                raise ValueError(f"{name}: unsupported kidx dtype {dt}")
+            row_bytes = c.idx_dim * (4 if dt == "F32" else 2)
+            if b - a != shape[0] * row_bytes:
+                raise ValueError(f"{name}: byte size mismatch")
+            if rem == 0:
+                return mx.zeros((kp - 1, c.idx_dim), dtype=mx.float32)
+            skip = (shape[0] - rem) * row_bytes
+            if dt == "F32":
+                out = empty((kp - 1, c.idx_dim), mx.float32)
+                pending.append((out, base + a + skip, rem * row_bytes))
+                return out
+            raw = os.pread(f.fileno(), rem * row_bytes, base + a + skip)
+            if len(raw) != rem * row_bytes:
+                raise ValueError(f"{name}: the file is cut short")
+            part = mx.array(np.frombuffer(raw, dtype=np.float16).reshape(rem, c.idx_dim)).astype(mx.float32)
+            out = part if rem == kp - 1 else mx.concatenate([part, mx.zeros((kp - 1 - rem, c.idx_dim), dtype=mx.float32)], axis=0)
+            mx.eval(out)
+            return out
+
         sess = Session(stepper)
         cache = sess.cache
         cache.pos, cache.cap, cache.mtp_n = info["pos"], info["cap"], info["mtp_n"]
         cache.tokens = list(info["tokens"])
         cache.images = [tuple(im) for im in info.get("images", [])]
         cache.ple_hist = read("ple_hist")
-        states = [(f"L{i}", st) for i, st in enumerate(cache.layers)] + ([("mtp", cache.mtp)] if cache.mtp is not None else [])
-        for name, st in states:
+        ai = 0
+        for i, st in enumerate(cache.layers):
             if isinstance(st, LinState):
-                st.conv, st.S = read(f"{name}.conv"), read(f"{name}.S")
-            elif cache.cap:  # check() let a float cache into the 8-bit one only
-                st.kv = grown(f"{name}.kv", cache.cap, stepper.kv_dtype, kv_form)
-                kidx = K.kidx_dtype(stepper.kv_dtype)
-                st.kidx = grown(f"{name}.kidx", cache.cap, kidx, lambda a: a.astype(kidx))
-                st.pooled = grown(f"{name}.pooled", cache.cap // c.kpool)
+                st.conv, st.S = read(f"L{i}.conv"), read(f"L{i}.S")
+            else:
+                if cache.cap:  # check() let a float cache into the 8-bit one only
+                    st.kv = grown(f"L{i}.kv", cache.cap, stepper.kv_dtype, kv_form)
+                    cache.kidx_tail[ai] = read_tail(f"L{i}.kidx", cache.pos)
+                    st.pooled = grown(f"L{i}.pooled", cache.cap // c.kpool)
+                ai += 1
+        if cache.mtp is not None and cache.cap:
+            cache.mtp.kv = grown("mtp.kv", cache.cap, stepper.kv_dtype, kv_form)
+            cache.mtp_kidx_tail = read_tail("mtp.kidx", cache.mtp_n)
+            cache.mtp.pooled = grown("mtp.pooled", cache.cap // c.kpool)
         cache.mtp_hs = [read("mtp.hs")] if "mtp.hs" in entries else []
         logits = read("logits") if "logits" in entries else None
         fill()
